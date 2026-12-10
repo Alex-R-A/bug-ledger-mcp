@@ -1,0 +1,526 @@
+# Bug Ledger Technical Reference
+
+Ledger gives LLMs one shared place to record code-audit findings, tasks and
+supporting evidence. It is a local MCP server: your LLM app connects to it and
+uses its tools to file, review, search and track work.
+
+## What Ledger checks
+
+A new bug report must point to an existing source file and a valid line range or
+matching code snippet. It must describe the failure, the expected behavior,
+reproduction steps, evidence and a proposed fix. Ledger records who submitted
+it, when, and which model the caller says it used.
+
+These checks do not prove that a report is correct. Ledger does not run the
+reproduction, independently verify a finding, or automatically merge duplicate
+reports. Verdicts are the reviewing LLM's assessment. Model labels are
+self-reported, not proof of identity or capability.
+
+Source checks also do not freeze the checkout. Keep code changes coordinated
+while agents are investigating it.
+
+## What you can do
+
+- **Review findings together.** Keep the report, verdict, resolution, appended
+  notes and history in one place. Add evidence to an existing bug when another
+  agent encounters it again. Append affected file locations without replacing
+  the original anchors, excerpts or hashes.
+- **Search across audits.** Search bugs in all ledgers or selected ones by text, tags,
+  file, directory, status, severity, verdict, filing time, assignment or blocker.
+  Bug text search includes appended notes and offers optional whole-word matching.
+  Directory searches include descendants. Reporter filters identify one agent's work.
+- **See remaining work and recent activity.** Get combined summaries, actionable
+  bug counts, pending tasks, or filings, closures and reopenings since a time.
+- **Investigate duplicates.** Find overlapping code locations or similar titles
+  within or across ledgers, start from one known report, or check a draft title
+  and locations before filing. Draft checks include closed ledgers with the same
+  original project key by default. They do not include other ledgers linked to a
+  project; list those ledgers and search them separately. The results are
+  candidates for review, not proof that two reports describe the same defect.
+  Reviewed duplicates can point to a canonical report in another ledger while
+  retaining both reports and their evidence. Resolving the canonical report
+  does not automatically close its duplicates.
+- **Organize related work.** Move bugs and tasks between ledgers and add simple
+  related-to links. Links follow moves; a retained link can show that an item was
+  removed. One-way bug references can point from an open audit to a closed one
+  without changing the archived finding. These are not dependency or scheduling rules.
+- **Keep context and larger evidence.** Append ledger notes, use nested task
+  lists, and attach text evidence of up to 16 MiB without creating fake tasks
+  for each chunk. Find attachment metadata by name, content hash or declared role
+  across selected ledgers, including evidence retained after a task was removed.
+  Optional language and owner filters narrow the results. Tasks can also carry structured data.
+- **Queue work for later.** Choose FIFO (oldest first) or LIFO (newest first,
+  also called FILO). Entries can hold instructions or links to existing bugs
+  and list items, plus optional structured data. Links can cross ledgers.
+  Taking an entry reserves it; finishing it does not close or complete its linked record.
+- **Track an audit's file coverage.** Maintain a file inventory, assign files and
+  mark them examined. This is separate from fixing the bugs found in them.
+- **Maintain projects.** Give projects names, descriptions and appended notes.
+  Link a ledger to several projects, and share child projects between parents.
+  Cycles are rejected; descendant ledger reads return each ledger once.
+- **Report Ledger feedback.** Manually submit a Ledger bug report or feature
+  request to a shared inbox, separate from repository audit findings.
+
+Tags are free-form labels, such as `pipeline` or `api`. Case and word separators
+are normalized so variants of the same label match. Tag counts cover bugs and
+tasks. Assignments and blocker fields help coordination, but do not reserve work
+or prevent another agent from changing it.
+
+Task searches cover task text and tags. Structured task data and attachment
+contents are not included in text searches.
+
+Queues are separate from task lists and their totals. Entries stay visible as
+waiting, reserved, parked or finished. Park waiting work with a reason to exclude
+it from taking; resume returns it to its original position and retains the last
+parking attribution. Both operations require the latest queue revision. Reserved
+and finished work cannot be parked. A stopped worker's reservation can be released
+explicitly, returning the entry to its original place; reservations do not
+expire automatically. Coordinate recovery with the worker, because a queue
+cannot stop code edits already in progress. FIFO/LIFO controls which waiting
+entry is taken next, not the order workers finish. Unfinished queue entries
+also prevent closing their owning ledger.
+
+Agents use a new request ID for each enqueue or take, and reuse the same ID and
+arguments when retrying an uncertain response. Even an empty take has a recorded
+outcome; checking again requires a new ID. Finished entries and reservation
+receipts are retained. References follow moved records, and removed list items
+remain visible as unavailable.
+Recorded queue outcomes can be recovered after ledger closure without changing
+the archive. New work still requires an open ledger. Retrying JSON data permits
+reordered object keys; array order and actual values must remain the same.
+
+First-class project links do not redefine a ledger's original `project_key`.
+`project_summary` and existing project-key searches keep that grouping. Use
+`find_projects` to discover project records and `list_project_ledgers` for explicit
+membership, optionally including descendants. Project metadata and membership
+changes use revision checks.
+Project and membership discovery preserve raw legacy keys. Oversized metadata
+becomes an explicit `kind=truncated` identity stub with `omitted_fields`, plus
+the project revision for project records. Use `get_project` or `ledger_summary`
+for complete metadata on a known record.
+
+Use `report_mcp_feedback` only when an agent chooses to report a problem or request
+with Ledger itself. It requires the caller's actor and model labels and a request
+ID; these are declarations, not authenticated identity. The inbox records the
+server build and schema, not private database paths or automatic argument dumps.
+`list_mcp_feedback` returns metadata; `get_mcp_feedback` returns the report and
+paged status history. Triage records a reason and requires the latest revision.
+A feedback item labelled bug is a report, not an independently confirmed defect.
+
+MCP enum inputs accept case, surrounding whitespace and word separator variants,
+including feedback kinds/statuses and attachment context/reference kinds.
+Results use the advertised canonical enum values; actor and model labels stay literal.
+
+## A typical audit
+
+1. Create a ledger for an audit of a particular repository. A project groups
+   related ledgers, including ledgers for different repositories.
+2. Have finder agents search existing reports before filing new ones. A report
+   normally starts open and pending review; a finder may also record its own
+   initial verdict.
+3. Have a reviewer confirm, narrow or refute the report. Independent review is a
+   choice in your workflow, not something Ledger can establish automatically.
+4. Record the resolution: fixed, already fixed, or won't fix. Reopen it if more
+   work is needed, and reconcile duplicate reports with the canonical finding.
+5. Use summaries and searches to decide what needs attention next. Close a ledger
+   when the audit is complete; closing rejects ordinary writes until reopened.
+
+Choose a ledger's bug prefix to identify the audit, such as `REVIEW-OCT25`, rather
+than a category such as API or GUI. One ledger can contain all kinds of bugs.
+Ledgers created through MCP get an `AUDIT-...` prefix if none is supplied.
+New IDs look like `B-REVIEW-OCT25-001`; copy the full returned ID and ledger ID.
+Old unprefixed IDs remain supported, but can receive a new local number when
+moved. Bug moves preserve evidence and history; they do not move source files,
+and the target repository root must enclose the recorded absolute paths.
+Moving a bug does not check file existence or recapture evidence.
+
+## Reading reports without misleading counts
+
+A report's **verdict** records the reviewer's judgment. Its **resolution**
+records whether it was fixed, declined, or is still unresolved. A duplicate
+link identifies which report owns the work. A refuted or duplicate report can
+remain unresolved on its own.
+
+The combined summary's **open** count includes those unresolved refuted and
+duplicate reports. Use **actionable open** for remaining bug work: open reports
+that are neither refuted nor duplicates. This includes reports still pending
+review. Pending tasks are tracked separately. The usual `list_bugs` view defaults
+to actionable findings; an explicit complete view can include the others.
+
+Search results show whether a report is actionable and whether its recorded
+verifier is the reporter. Follow a duplicate's canonical link for any remaining
+bug work. Queue entries have their own work state. `remaining_work` and
+`ledger_summary` separately count unfinished queue entries that block sealing.
+
+To monitor changes, take a cursor from `summarize_ledgers` and poll
+`list_bug_changes`. Its `triage_changes` stream shows duplicate and refutation
+edits alongside the separate filing and resolution stream.
+
+Use `ledger_summary` for a ledger's severity totals instead of reading every
+report. A reporter-filtered compact search can provide current severity and
+status for one agent's findings. Reporter and filing-time fields are optional
+compact projections. `search_tasks.completed_since` directly finds tasks that
+are currently done and were completed since a time; it needs no full-list scan.
+
+An initial verdict is self-verification. Filing responses expose this explicitly;
+the label confirmed does not imply that a second agent reviewed the report.
+
+A closed-since search returns bugs that are closed now and whose latest actual
+closure meets the date filter. A bug later reopened is excluded. An activity
+report instead counts recorded transitions, so one bug can contribute more than
+one closure or reopening. After a move, current totals follow current ownership;
+activity remains attributed to the ledger where it happened.
+
+For that current closed cohort, use `search_bugs` with `status:"closed"`,
+`resolved_since` set to the cutoff, `view:"compact"` and `fields:["resolution"]`.
+The response keeps the qualified bug identity. In `summarize_ledgers`,
+`closure_events_by_resolution` counts historical transitions, while
+`distinct_currently_closed` counts current bugs by their latest actual closure
+and current resolution. Check `counts_complete` and its missing-history and
+identity diagnostics before treating the distinct counts as complete.
+
+Large reads have pagination or response budgets, sometimes with a first-record
+exception. Agents can fetch a known task, a bounded field, or exact bug references
+across ledgers without loading an entire hierarchy.
+
+`read_bug_field` fetches one stored report field or one selected note in bounded,
+hash-checked chunks, without checking source files or loading unrelated evidence.
+Continue with its returned offset and hash. Note numbers refer to the current
+ordered notes, rather than permanent note IDs. The output limit does not remove
+the cost of hashing the complete selected value.
+
+`read_bug_fields` selects up to 32 fields from one bug in one stored snapshot,
+with up to 16 path segments per selection. Each selection retains its input
+position and returns a chunk or a field-local
+lookup, changed-hash or offset error. Malformed selections and corrupt storage
+fail the call. The total UTF-8 result budget includes identities, hashes and
+markers, defaults to 16 KiB and accepts at most 1 MiB. Per-field `max_chars_per_field`
+defaults to 4000. It and the single-field `max_chars` accept 2 through 40000 UTF-16
+code units. `read_list_item_field` and `read_attachment` use that same chunk range.
+If a field's non-null `next_offset` equals its `offset`, the budget fitted only
+its metadata. Increase `max_bytes` or request fewer selections before continuing;
+repeating the same read unchanged cannot make progress.
+If one selection still cannot progress or fit at the maximum budget, use
+`read_bug_field` for that field instead.
+Typed-field hashes cover the full JSON value; attachment hashes cover raw UTF-8
+text. Offsets refer to returned text and never split a surrogate pair.
+
+For small bug reads, use `get_compact_bugs`, or `search_bugs` with `view:compact`.
+These return selected metadata under a strict budget, defaulting to 16 KiB of
+serialized result data. That includes continuation and lookup results, but not
+the surrounding MCP message. Large records become explicit stubs; full evidence
+remains available through the full readers. Exact compact reads retain input
+positions and never read current files. Compact file and directory searches
+still resolve filesystem aliases, without reading or hashing file contents.
+Use `actionable_only:true` in searches to exclude refuted and duplicate reports.
+Whole-word search distinguishes currency from concurrency but does not stem
+words or judge meaning. Location-based similarity compares physical paths;
+matching relative names in different repositories do not establish a shared file.
+
+`get_compact_bugs` accepts 1-100 known bug references across one or more ledgers.
+Split larger inputs into batches of at most 100; keep each batch's ordered
+references and fields unchanged when following its cursor. A larger byte budget
+does not increase that input-count limit. Use `get_bugs_by_reference` for full
+report bodies from mixed ledgers.
+
+For stored-only bug reads, use `get_bugs` with both `include_excerpts:false` and
+`check_files:false`. `get_bugs_by_reference` supports the same flags. Omitting
+excerpts alone still permits current-file reads and hashes. Work-list reads
+support `include_data:false` to omit their structured data payloads.
+
+For task discovery, `search_tasks` also accepts `include_resolution:false` to
+omit completion bodies. Its optional `max_bytes` limit bounds the complete
+successful result data, including totals and the continuation cursor, from 1 to
+1048576 UTF-8 bytes. These options work independently; existing defaults remain.
+A task that cannot fit on its own is returned as an explicit identity stub with
+`truncated:true`. Use `read_list_item_field` to read its content or resolution in
+chunks. Continue with `next_cursor`; a budget too small even for an identity and
+continuation returns `BUDGET_TOO_SMALL`. The surrounding MCP message is excluded
+from this limit.
+
+Ordinary bug locations retain the file's report-time SHA-256 checksum. Reads
+compare the whole file and captured range separately. For a sanitized report,
+set `metadata_only:true` on the line-range location. Ledger records the path
+and unverified coordinates without opening the source, hashing it or storing an
+excerpt. Use `search_bugs` with `bug_id` to find exact current addresses across
+ledgers, including every match for a repeated legacy ID.
+
+`list_bug_notes` reads the latest few notes directly. Set `include_text:false`
+for an index of IDs, authors, times and sizes. Use `read_bug_note` with the
+returned ID for bounded text, or use `["notes","0","text"]` to select the first
+note by its current position. New `append_bug_note` calls return a stable ID
+that follows the bug on a move. An old retry can still return its original
+response without that ID.
+
+Use `include_bug_resolution:true` with `list_queue_items` to see the current
+resolution of linked bugs alongside their queue states. For shorter help, use
+`how_to_use_this_mcp` with `section:index` or a section name from the index.
+
+Attachment reads verify the body against its recorded hash and lengths when
+loading it. Unchanged continuation reads may reuse a validated body cache;
+they do not promise a fresh full-content hash for every chunk. Optional producer
+metadata records roles, language, qualified inputs and declared compatibility.
+Role, language and compatibility labels each allow at most 128 UTF-16 code units;
+longer compatibility explanations belong in attachment content.
+These declarations do not verify compatibility or authorize execution.
+`add_attachment.expected_context` checks that the qualified destination matches
+the caller's intended ledger, bug or item.
+
+`resolve_bug` can include a `work_patch` to set or clear `assigned_to`,
+`work_state` and `blocking_reason` in the same revision as the closure. Use
+`correct_bug` for audited exceptional corrections. Setting its verdict to
+confirmed, partial or refuted requires both `verdict_rationale` and
+`counter_evidence` in the same changes object. Changing either reasoning field
+also requires supplying the verdict. Resetting to pending rejects
+those companions and clears the prior reasoning. The returned `changed` names
+logical change groups; it is not a complete list of every history field written.
+
+For exact arguments, limits and recovery instructions, have the connected LLM
+call `how_to_use_this_mcp` and consult the tool descriptions from that server.
+
+## One database, possibly several server processes
+
+The database is the SQLite file holding your bugs, tasks and evidence. Configure
+every LLM app to use the same explicit, absolute `LEDGER_DB` path. Two files with
+the same name in different directories are separate databases.
+
+An app launches Ledger as a local process and controls its lifetime and reuse.
+Different apps or sessions may run separate processes. They share records through
+the database file. This version uses a local connection, not an HTTP service.
+
+When an app connects, `server_info` reports the actual database path, database
+schema version and compiled build. Check these before allowing it to write.
+The installer checks supported global settings, but app or project overrides
+can select different settings.
+
+Without an explicit path, Ledger uses a versioned file under `~/.ledger`. An
+older versioned default makes startup refuse implicit selection rather than
+quietly create a new empty database. Startup does not upgrade or replace an
+existing database.
+
+## Connect an LLM app
+
+Ledger requires Node.js 22 or newer and a local filesystem on macOS or Linux.
+Source capture also requires macOS kernel support for `O_RESOLVE_BENEATH` and
+`O_NOFOLLOW_ANY`, or Linux 5.6 or newer with `openat2` permitted by its sandbox.
+Other operating systems and kernels lacking these facilities are unsupported;
+capture refuses to fall back to pathname checks. The included installer supports `claude`, `codex`,
+`antigravity` (Gemini Antigravity, `agy`) and `opencode`. It also accepts
+`gemini` for the older Gemini CLI, which Antigravity replaces.
+
+After `npm install -g bug-ledger-mcp`, run `bug-ledger-mcp setup <client>`. The
+package has no install script: it bundles its dependencies and ships prebuilt
+native helpers in `prebuilds/<platform>-<arch>/` for macOS and glibc Linux on
+arm64 and x64, with checksums in `prebuilds/SHA256SUMS`. `bug-ledger-mcp
+build-native` compiles the helpers from the included C source into the
+package's `dist/`, and a helper in `dist/` is used in preference to the prebuilt
+one. Setup stops, naming that command, when neither exists for this platform. It
+creates the database if it does not exist, at `--database` when given, else
+`LEDGER_DB`, else the versioned default under `~/.ledger`, and then runs the
+installer described below with the installed server and that database. Setup
+refuses to run from an `npx` cache, because npm may delete that copy. The rest
+of this section describes installing from a source checkout.
+
+If Ledger already works in another supported app, add a missing registration
+from this checkout, with its dependencies installed:
+
+```sh
+npm run mcp:install -- claude
+```
+
+Substitute the app name. The installer reuses the existing server and database
+paths when the saved global registrations agree. It leaves an existing Ledger
+entry unchanged and refuses conflicting or unverifiable settings. It does not
+build code, create a database, deploy an update or restart an app.
+
+For a first installation, build a copy that no running client uses.
+
+The build needs a C compiler, platform development headers and this Node
+distribution's `include/node` headers. On macOS, its SDK must expose the required
+open flags. Set `NODE_INCLUDE_DIR` if the Node headers are stored elsewhere;
+`CC` may select the compiler executable. No headers or dependencies are downloaded
+by the native build. `npm run build` compiles the native helper and TypeScript
+from a private source snapshot before replacing `dist`. Keep the resulting
+`dist/native-capture.node` and `dist/db-file-helper` beside the compiled JavaScript,
+and build separately for each operating system and architecture. A helper in
+`dist/` takes precedence over `prebuilds/`. Runtime never builds a missing helper.
+The native implementation and the full test suite run on macOS (arm64) and on
+Linux arm64 (Debian 12, gcc 12, in Docker). The macOS x64 prebuilt helpers have
+been run under Rosetta. On Linux x64, under QEMU 10.2 user-mode emulation in
+Docker (older QEMU lacks `openat2`), the prebuilt helpers capture source and
+refuse `../` and symlink escapes, and the capture and database-guard tests
+pass. The full suite has not passed there: emulation is slow enough that tests
+with process or build time limits time out. No native x64 Linux machine has
+been used.
+
+Build a separate checkout from the one used by running clients. Replacing the
+output directory briefly makes it unavailable. If a build is interrupted during
+that replacement, inspect `.ledger-build` for a `previous-dist` directory before
+removing its `lock` directory or restarting the build. Preserve any recovered
+output before cleanup. A failed build does not intentionally replace `dist`.
+
+```sh
+npm install
+npm run build
+LEDGER_DB="/absolute/path/to/shared-ledger.db" node scripts/mcp-call.mjs server_info
+```
+
+Replace the database path with the single file you intend all apps to share.
+The helper starts the compiled server, calls `server_info`, prints the result
+and exits. A fresh installation can initialize a new database. If startup
+refuses an existing database, do not delete it to get past the refusal; keep
+the file and its `-wal` and `-shm` companions and report the error.
+
+For direct file uploads in a trusted local MCP connection, set
+`LEDGER_ATTACHMENT_DIR` in the Ledger server's environment to an existing
+absolute directory reserved for evidence and restart that server.
+`add_attachment_from_file` accepts a relative `path`, the file's
+`expected_sha256`, and a stable `request_id`, along with the usual attachment
+owner and name. It returns the stored byte count and SHA-256. The file must be
+regular UTF-8 text of at most 16 MiB. Use ordinary files inside that directory
+and keep the same arguments to retry even after removing the staging file.
+
+For shell access, the helper can upload directly from disk and print
+the resulting attachment metadata. Use the saved server path and the current
+database path from `server_info`. In the JSON, supply the usual `add_attachment`
+metadata and a stable `request_id`. Replace the example ledger ID with the
+destination ledger's actual ID.
+
+```sh
+LEDGER_MCP_SERVER="/absolute/path/to/installed/dist/index.js" \
+LEDGER_DB="/absolute/path/to/current-ledger.db" \
+node scripts/mcp-call.mjs add_attachment \
+  '{"ledger_id":"L-example","name":"evidence.txt","actor_id":"reviewer","request_id":"evidence-01"}' \
+  --content-file "/absolute/path/to/evidence.txt"
+```
+
+The client reads up to 16 MiB of UTF-8 and verifies the returned hash and byte
+count. Use `--expect-sha256` and `--expect-bytes` when the artifact already has a
+known checksum or size. Keep the metadata and file bytes identical on a retry.
+
+Once the built server and initialized database are ready, register their paths:
+
+```sh
+npm run mcp:install -- claude --server "/absolute/path/to/ledger/dist/index.js" --database "/absolute/path/to/shared-ledger.db"
+```
+
+Use the actual compiled server file from that built copy. Both files must exist.
+New registrations require the configured database to exist when the server starts.
+Installation checks file access and the database's Ledger header, but does not
+verify database integrity, server compatibility or connectivity. Connect the
+app and check `server_info` before starting work. Close the app before changing
+its settings. For file-based installations, the installer retains the displaced
+settings in a private recovery directory and prints its path. If another app
+changes settings during installation, compare that copy with the current file
+before replacing either. An app that keeps an already-open settings file may
+write to the retained copy later, so review it before deleting it. Codex uses
+its own `codex mcp add` command rather than this file-based recovery. The file
+can be briefly absent while it is replaced, so a running app may observe it as
+missing.
+
+Keep the installed copy unchanged while clients use it.
+
+## Updates and backups
+
+Editing source, building a server, choosing its path in app settings, restarting
+an app, and upgrading a database are separate actions. Restarting an app does
+not choose a newer release or change its database path. It reconnects using its
+saved settings and the code at the configured server path.
+
+Develop and test in a separate checkout. Prepare a verified release, then choose
+when to update saved server paths and reconnect clients. Do not rebuild files
+that new connections may still be using.
+
+Treat existing data as valuable. Take a fresh, consistent backup of the current
+database identified by `server_info`, not an old backup that omits recent work.
+Use a SQLite-aware backup procedure that includes committed data in SQLite's
+write-ahead log. Copying only an active `.db` file can miss that work. This
+repository does not currently provide a standalone database-backup command.
+
+Do not rename or hard-link an open database. Updated Ledger processes for the
+same operating-system account coordinate by file identity and refuse an active
+or unverified alternate name, because SQLite WAL files follow the name. If this
+happens, stop all writers and preserve the original database path, its WAL and
+shared-memory files, and the identity guard named in the error until they have
+been inspected. The guard is in the account's home directory and requires that
+directory to be writable. It cannot protect against older Ledger versions,
+other SQLite programs, or removal of its files while Ledger is running. Stop
+all older processes before starting a release with this guard.
+
+A server requires a database of its own schema version. When a release
+changes the schema, it ships an upgrade that copies the old database to a new
+file; pause all writers first, and switch every app to the new build and
+database together. Never restore an old backup merely to install new features.
+Once new writes have reached an upgraded copy, the old database no longer
+contains all current work.
+
+Ledger uses SQLite transactions, stale-revision checks and durable commit
+settings to reduce lost updates and preserve acknowledged writes. These do not
+replace backups or make storage failures impossible. If an agent receives a
+revision or ownership conflict, it must reread the record before deciding again.
+If a paginated read reports a stale cursor, restart that search without it.
+
+## When something goes wrong
+
+Start by asking the connected LLM for `server_info`, the tool name, the arguments
+that failed and the exact error. Keep evidence of a failed request before
+retrying it. A response can fail after a database write has committed, so check
+whether the record or change already exists before repeating a write.
+
+For `report_bug`, `append_bug_note`, `append_ledger_note` and `add_attachment`,
+provide an optional caller-generated `request_id` of at most 128 characters.
+After an uncertain response, reuse the same ID, actor and arguments. A matching
+retry returns the original historical result even if the record later changes;
+different arguments or actor produce `REQUEST_ID_CONFLICT`. Choose a new ID for
+new work. Calls that omit the ID keep their existing additive behavior and must
+be inspected before repeating.
+
+The same retry protection is available for `close_ledger`, `reopen_ledger`,
+`add_bug_reference` and `add_related_link`. Supply an `actor_id` with the
+request ID for ledger closure and reopening. A replay returns the historical
+result, even if another worker later changed the ledger or removed the link.
+Without a request ID, a delayed retry can reverse that later decision.
+
+For task removal, completion, reopening and assignment, use the optional
+ownership and list-revision guards described by the tools. Read the owner and
+revision together before deciding; an intervening move or list change then
+rejects the guarded operation. Unguarded calls retain their previous behavior.
+
+Diagnostics append to private monthly files at
+`~/.ledger/logs/ledger-YYYY-MM.jsonl`, using UTC months. Entries include available
+time, process/request, tool, build, database and error details. Failed calls also
+include available client/actor labels, target IDs, elapsed server time and
+validation field paths. Unexpected handler errors retain a bounded stack.
+Client and actor labels are self-reported, not authenticated identities.
+Normal successful calls and idle exits are not logged. A disconnect with
+unfinished calls is recorded, but does not prove whether a write committed.
+Full request bodies, attachments and evidence are omitted, although error text
+can contain user input. Keep these files private when inspecting or sharing them.
+
+Logging is best effort, not a complete audit of every failure. Early startup
+failures, sudden process termination or a failed log write may leave no entry.
+Files have no automatic retention policy or total disk ceiling, so manage their
+storage. A missing log entry does not establish what happened.
+
+## Development
+
+Use a checkout that is separate from the installed server used by LLM apps.
+`npm test` builds, type-checks and runs the unit tests. `npm run itest` also builds
+and then exercises the compiled MCP server end to end. Both replace that
+checkout's `dist` files.
+
+Releases ship prebuilt helpers. `npm run prebuilds` builds them on an Apple
+Silicon Mac with Docker running: both macOS architectures locally, Linux arm64
+and x64 in `node:22-bullseye` containers (glibc 2.31, with the database file
+helper linked statically), then writes `prebuilds/SHA256SUMS`. `npm pack` and
+`npm publish` refuse to run unless every platform's helpers are present and
+match that file, and unless the build is stamped with a clean commit
+(`LEDGER_ALLOW_DIRTY_PACK=1` overrides that for a local test package). `prebuilds/` is not committed.
+
+`npm run db:empty` is a destructive maintenance reset. It requires an absolute
+database path and explicit confirmation, and also rebuilds this checkout first.
+It does not securely erase storage. Do not use it on data you intend to keep.
+If the reset commits but its WAL checkpoint fails, the JSON result reports
+`status: "empty"`, deletion counts and `checkpoint: "pending"`, and the command
+exits with an error. Follow its checkpoint recovery instruction; do not repeat
+the reset, which could delete newly added records.

@@ -1,0 +1,489 @@
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  accessSync, closeSync, constants, fchmodSync, fsyncSync, linkSync,
+  lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync,
+  realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { createScanner, parse, parseTree, stripComments } from "jsonc-parser";
+
+const harnesses = ["codex", "claude", "gemini", "antigravity", "opencode"];
+const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const missingCodex = "Error: No MCP server named 'ledger' found.";
+function stop(message) { throw new Error(message); }
+
+function requestFrom(args) {
+  const request = {};
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--server" || arg === "--database") {
+      const key = arg.slice(2);
+      if (own(request, key) || i + 1 >= args.length || args[i + 1].startsWith("--")) stop(`${arg} requires one value and may be specified only once.`);
+      request[key] = args[++i];
+    } else if (!arg.startsWith("-") && request.harness === undefined) request.harness = arg;
+    else stop("Specify exactly one harness and only --server and --database options.");
+  }
+  if (!harnesses.includes(request.harness)) stop(`Harness must be one of: ${harnesses.join(", ")}.`);
+  return request;
+}
+
+function absolute(path, label) {
+  if (typeof path !== "string" || path.length === 0 || path !== path.trim() || !isAbsolute(path)) stop(`${label} must be an explicit absolute path without surrounding whitespace.`);
+  return path;
+}
+
+function existingFile(path, label, writableDatabase = false) {
+  absolute(path, label);
+  let canonical;
+  try {
+    canonical = realpathSync.native(path);
+    if (canonical !== canonical.trim() || !statSync(canonical).isFile()) stop("not a regular file");
+    accessSync(canonical, constants.R_OK | (writableDatabase ? constants.W_OK : 0));
+    if (writableDatabase) accessSync(dirname(canonical), constants.W_OK | constants.X_OK);
+  } catch {
+    stop(writableDatabase
+      ? `${label} must name an existing readable and writable regular file in a writable, searchable parent directory.`
+      : `${label} must name an existing readable regular file.`);
+  }
+  if (writableDatabase && [path, canonical].some(candidate => /-(?:wal|shm|journal)$/i.test(basename(candidate)))) {
+    stop(`${label} must not use a SQLite sidecar filename.`);
+  }
+  return canonical;
+}
+
+function optionalStat(path) {
+  try { return lstatSync(path); }
+  catch (error) {
+    if (error?.code === "ENOENT") return undefined;
+    stop("A global configuration path cannot be inspected.");
+  }
+}
+
+function configTarget(requested) {
+  absolute(requested, "Configuration path");
+  let existing = requested;
+  const missing = [];
+  while (!optionalStat(existing)) {
+    missing.unshift(basename(existing));
+    const parent = dirname(existing);
+    if (parent === existing) stop("A global configuration path cannot be resolved.");
+    existing = parent;
+  }
+  if (missing.includes("..")) stop("A global configuration path traverses an unresolved directory.");
+  try { return join(realpathSync.native(existing), ...missing); }
+  catch { stop("A global configuration symlink has no readable target."); }
+}
+
+function sameMetadata(a, b) {
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.mode === b.mode;
+}
+
+function snapshot(requested, label) {
+  const path = configTarget(requested);
+  const entry = optionalStat(path);
+  if (!entry) return { requested, path, label, source: undefined };
+  if (!entry.isFile()) stop(`${label}: global configuration must be a regular file.`);
+  try {
+    const bytes = readFileSync(path);
+    const source = bytes.toString("utf8");
+    if (!Buffer.from(source, "utf8").equals(bytes)) stop("invalid encoding");
+    const after = statSync(path);
+    if (!sameMetadata(entry, after)) stop("changed during read");
+    return { requested, path, label, source, stat: after };
+  } catch { stop(`${label}: global configuration is unreadable or changed during inspection.`); }
+}
+
+function assertUnchanged(saved) {
+  const current = snapshot(saved.requested, saved.label);
+  if (current.path !== saved.path || current.source !== saved.source || (saved.stat && (!current.stat || !sameMetadata(saved.stat, current.stat)))) stop(`${saved.label}: configuration changed during installation; nothing was installed.`);
+}
+
+// Syntax tree with offsets for any supported config. Comments and trailing commas are tolerated
+// here; each client's own acceptance rules are applied by parseConfig before this is used.
+function configTree(saved) {
+  const errors = [];
+  const tree = parseTree(saved.source, errors, { allowTrailingComma: true, disallowComments: false });
+  return errors.length === 0 ? tree : undefined;
+}
+const propertyName = (node) => node.type === "property" && node.children?.[0]?.type === "string" ? node.children[0].value : undefined;
+const properties = (node) => node?.type === "object" ? node.children ?? [] : [];
+
+function parseConfig(saved, harness) {
+  if (saved.source === undefined) return {};
+  const jsonc = harness === "opencode";
+  const source = saved.source.replace(/^\uFEFF/, "");
+  let value;
+  if (jsonc) {
+    const errors = [];
+    // An empty or comment-only file holds no settings yet, as with the previous parser.
+    value = parse(source, errors, { allowTrailingComma: true, disallowComments: false, allowEmptyContent: true });
+    if (value === undefined && errors.length === 0) value = {};
+    if (errors.length) stop(`${saved.label}: invalid global JSONC configuration.`);
+  } else {
+    // Gemini CLI reads settings by stripping comments, then running JSON.parse; mirror that exactly.
+    try { value = JSON.parse(harness === "gemini" ? stripComments(source) : source); }
+    catch { stop(`${saved.label}: invalid global JSON configuration.`); }
+  }
+  if (!isObject(value)) stop(`${saved.label}: global configuration must contain an object.`);
+  // An empty opencode file has no tree and no registrations; insertedSource refuses to edit it.
+  const tree = configTree({ source });
+  const unique = (object, name) => {
+    const matches = properties(object).filter((property) => propertyName(property) === name);
+    if (matches.length > 1) stop(`${saved.label}: duplicate Ledger configuration keys are ambiguous.`);
+    return matches[0]?.children?.[1];
+  };
+  const container = unique(tree, jsonc ? "mcp" : "mcpServers");
+  const ledger = unique(container, "ledger");
+  for (const name of ["type", "command", "args", "env", "environment"]) unique(ledger, name);
+  unique(unique(ledger, jsonc ? "environment" : "env"), "LEDGER_DB");
+  return value;
+}
+
+// jsonc-parser SyntaxKind values (a const enum, so not exported at runtime).
+const COMMA = 5, LINE_COMMENT = 12, BLOCK_COMMENT = 13, LINE_BREAK = 14, WHITESPACE = 15;
+
+/** Where a member ends for insertion: past a following comma (if any) and any comments on that line. */
+function memberEnd(source, position) {
+  const scanner = createScanner(source, false);
+  const tokenEnd = () => scanner.getTokenOffset() + scanner.getTokenLength();
+  scanner.setPosition(position);
+  let start = position, comma = false;
+  for (let token = scanner.scan(); ; token = scanner.scan()) {
+    if (token === WHITESPACE || token === LINE_BREAK || token === LINE_COMMENT || token === BLOCK_COMMENT) continue;
+    if (token === COMMA) { comma = true; start = tokenEnd(); }
+    break;
+  }
+  scanner.setPosition(start);
+  let end = start;
+  for (let token = scanner.scan(); ; token = scanner.scan()) {
+    if (token === WHITESPACE) continue;
+    if (token === BLOCK_COMMENT) { end = tokenEnd(); continue; }
+    if (token === LINE_COMMENT) end = tokenEnd();
+    break;
+  }
+  return { end, comma };
+}
+
+function findCommand(command) {
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    if (!directory) continue;
+    const path = join(directory, command);
+    try {
+      if (!statSync(path).isFile()) continue;
+      accessSync(path, constants.X_OK);
+      return path;
+    } catch { /* Try the next PATH entry. */ }
+  }
+  stop(`The ${command} CLI is required to inspect or install its global registration.`);
+}
+
+function codex(command, args) {
+  const cwd = mkdtempSync(join(tmpdir(), "ledger-install-codex-"));
+  try {
+    return spawnSync(command, args, { cwd, encoding: "utf8", timeout: 15000, maxBuffer: 1024 * 1024 });
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}
+
+function codexEntry(command) {
+  const result = codex(command, ["mcp", "get", "ledger", "--json"]);
+  if (!result.error && result.status === 1 && result.stdout.trim() === "" && result.stderr.trim() === missingCodex) return undefined;
+  if (result.error || result.status !== 0) stop("codex: global configuration probe failed; installation refused.");
+  let value;
+  try { value = JSON.parse(result.stdout); }
+  catch { stop("codex: configuration probe did not return valid JSON."); }
+  if (!isObject(value) || value.name !== "ledger" || !isObject(value.transport)) stop("codex: configuration probe returned an unrecognized registration.");
+  return value.transport;
+}
+
+function opencodePath() {
+  if (process.env.LEDGER_OPENCODE_CONFIG !== undefined) return process.env.LEDGER_OPENCODE_CONFIG;
+  const directory = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode");
+  const json = join(directory, "opencode.json");
+  const jsonc = join(directory, "opencode.jsonc");
+  if (optionalStat(json) && optionalStat(jsonc)) stop("opencode: both global JSON and JSONC configurations exist; set LEDGER_OPENCODE_CONFIG explicitly.");
+  return optionalStat(json) ? json : jsonc;
+}
+
+async function inventory() {
+  const paths = {
+    codex: join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "config.toml"),
+    claude: join(homedir(), ".claude.json"),
+    gemini: join(homedir(), ".gemini", "settings.json"),
+    antigravity: process.env.LEDGER_AGY_CONFIG ?? join(homedir(), ".gemini", "config", "mcp_config.json"),
+    opencode: opencodePath(),
+  };
+  const registrations = [];
+  for (const harness of harnesses) {
+    const saved = snapshot(paths[harness], harness);
+    const item = { harness, saved };
+    if (harness === "codex") {
+      if (saved.source !== undefined) {
+        item.command = findCommand("codex");
+        const entry = codexEntry(item.command);
+        if (entry !== undefined) item.entry = entry;
+      }
+    } else {
+      item.config = parseConfig(saved, harness);
+      item.namespace = harness === "opencode" ? "mcp" : "mcpServers";
+      const container = item.config[item.namespace];
+      if (container !== undefined && !isObject(container)) stop(`${harness}: registration container must be an object.`);
+      if (container && own(container, "ledger")) item.entry = container.ledger;
+    }
+    registrations.push(item);
+  }
+  return registrations;
+}
+
+function savedPaths(item) {
+  const entry = item.entry;
+  if (!isObject(entry)) stop(`${item.harness}: existing Ledger registration cannot be verified; it was left unchanged.`);
+  let server;
+  let environment;
+  if (item.harness === "opencode") {
+    if (entry.type !== "local" || !Array.isArray(entry.command) || entry.command.length !== 2 || typeof entry.command[0] !== "string") stop("opencode: existing Ledger registration is not a supported local server.");
+    server = entry.command[1];
+    environment = entry.environment;
+  } else {
+    if ((entry.type !== undefined && entry.type !== "stdio") || typeof entry.command !== "string" || !Array.isArray(entry.args) || entry.args.length !== 1) stop(`${item.harness}: existing Ledger registration is not a supported local server.`);
+    server = entry.args[0];
+    environment = entry.env;
+  }
+  if (!isObject(environment) || !own(environment, "LEDGER_DB")) stop(`${item.harness}: existing Ledger registration has no explicit LEDGER_DB; installation refused.`);
+  return {
+    server: existingFile(server, `${item.harness} registered server`),
+    database: existingFile(environment.LEDGER_DB, `${item.harness} registered LEDGER_DB`, true),
+  };
+}
+
+function databaseHeader(path) {
+  const bytes = Buffer.alloc(100);
+  let descriptor;
+  let length;
+  try {
+    descriptor = openSync(path, "r");
+    length = readSync(descriptor, bytes, 0, bytes.length, 0);
+  } catch { stop("The database header could not be read."); }
+  finally { if (descriptor !== undefined) closeSync(descriptor); }
+  const sqlite = length === bytes.length && bytes.subarray(0, 16).toString("binary") === "SQLite format 3\0";
+  if (sqlite && (bytes.readUInt32BE(68) === 0 || bytes.readUInt32BE(60) === 0)) {
+    let wal = false;
+    try { lstatSync(`${path}-wal`); wal = true; }
+    catch (error) { if (error?.code !== "ENOENT") stop("The database WAL could not be inspected. Preserve the database and its sidecars and investigate before retrying. No database was opened."); }
+    if (wal) stop("The main SQLite header does not establish Ledger identity while a WAL exists. Committed identity may be in that WAL; preserve it. After Ledger connections stop and a current backup is secured, allow SQLite to checkpoint safely and retry. No database was opened.");
+  }
+  if (!sqlite || bytes.readUInt32BE(68) !== 0x4c444752 || bytes.readUInt32BE(60) === 0) stop("The database must have an initialized SQLite Ledger header. No database was opened.");
+  return bytes.readUInt32BE(60);
+}
+
+function insertedSource(item, entry) {
+  if (item.saved.source === undefined) return `${JSON.stringify({ [item.namespace]: { ledger: entry } }, null, 2)}\n`;
+  // Offsets are computed without a byte-order mark, which is kept in the output.
+  const bom = item.saved.source.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const source = item.saved.source.slice(bom.length);
+  const root = configTree({ source });
+  if (root?.type !== "object") stop(`${item.harness}: global configuration has an unsupported structure.`);
+  const containers = properties(root).filter((property) => propertyName(property) === item.namespace);
+  if (containers.length > 1) stop(`${item.harness}: duplicate registration containers are ambiguous.`);
+  let target = root;
+  let key = item.namespace;
+  let value = { ledger: entry };
+  if (containers.length === 1) {
+    target = containers[0].children?.[1];
+    if (target?.type !== "object") stop(`${item.harness}: registration container must be an object.`);
+    if (properties(target).some((property) => propertyName(property) === "ledger")) stop(`${item.harness}: Ledger registration appeared during installation; it was left unchanged.`);
+    key = "ledger";
+    value = entry;
+  }
+  const at = target.offset + target.length - 1;
+  const line = source.lastIndexOf("\n", target.offset) + 1;
+  const indent = /^[\t ]*/.exec(source.slice(line))[0];
+  const property = `${JSON.stringify(key)}: ${JSON.stringify(value, null, 2).replace(/\n/g, `\n${indent}  `)}`;
+  const members = properties(target);
+  const last = members[members.length - 1];
+  if (!last) return bom + source.slice(0, at) + `\n${indent}  ${property}\n${indent}` + source.slice(at);
+  // Put the comma right after the last entry and the new entry after any comment on that entry's line.
+  const lastEnd = last.offset + last.length;
+  const { end: after, comma: trailingComma } = memberEnd(source, lastEnd);
+  return bom + source.slice(0, lastEnd) + (trailingComma ? "" : ",") + source.slice(lastEnd, after) + `\n${indent}  ${property}` + source.slice(after);
+}
+
+function writeConfig(item, source, all) {
+  const saved = item.saved;
+  const directory = dirname(saved.path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporary = join(directory, `.${basename(saved.path)}.ledger-install-${randomUUID()}`);
+  const mode = saved.stat ? saved.stat.mode & 0o777 : 0o600;
+  let temporaryExists = false;
+  let published = false;
+  let primaryError;
+  let cleanupError;
+  let durabilityError;
+  let restoreError;
+  let backupDirectory;
+  let backup;
+  let captured = false;
+  let restored = false;
+  let conflict = false;
+  const syncDirectory = (path) => {
+    const descriptor = openSync(path, "r");
+    let failure;
+    try { fsyncSync(descriptor); } catch (error) { failure = error; }
+    try { closeSync(descriptor); }
+    catch (error) { failure = failure ? new AggregateError([failure, error], "Directory synchronization and descriptor cleanup failed.", { cause: failure }) : error; }
+    if (failure) throw failure;
+  };
+  const capturedMatches = () => {
+    let current;
+    try { current = snapshot(backup, item.harness); }
+    catch (error) { conflict = true; throw error; }
+    // Moving a file may itself change ctime. Compare its contents and stable
+    // identity plus the metadata that a settings save normally changes.
+    return current.stat && current.source === saved.source && current.stat.dev === saved.stat.dev
+      && current.stat.ino === saved.stat.ino && current.stat.size === saved.stat.size
+      && current.stat.mtimeMs === saved.stat.mtimeMs && current.stat.mode === saved.stat.mode;
+  };
+  try {
+    const descriptor = openSync(temporary, "wx", mode);
+    temporaryExists = true;
+    let operationError;
+    try {
+      writeFileSync(descriptor, source, { encoding: "utf8" });
+      fchmodSync(descriptor, mode);
+      fsyncSync(descriptor);
+    } catch (error) { operationError = error; }
+    try { closeSync(descriptor); }
+    catch (error) {
+      if (operationError) operationError = new AggregateError([operationError, error], "Configuration staging and descriptor cleanup failed.", { cause: operationError });
+      else operationError = error;
+    }
+    if (operationError) throw operationError;
+    for (const registration of all) assertUnchanged(registration.saved);
+    if (saved.source !== undefined) {
+      backupDirectory = mkdtempSync(join(directory, `.${basename(saved.path)}.ledger-backup-`));
+      backup = join(backupDirectory, "config");
+      renameSync(saved.path, backup);
+      captured = true;
+      // Make the recoverable original durable before publishing the new file.
+      syncDirectory(directory);
+      syncDirectory(backupDirectory);
+      if (!capturedMatches()) { conflict = true; throw new Error("Configuration changed before capture."); }
+    }
+    // Exclusive link never replaces a file another app created in the gap.
+    try { linkSync(temporary, saved.path); }
+    catch (error) { if (error?.code === "EEXIST") conflict = true; throw error; }
+    published = true;
+    if (captured && !capturedMatches()) { conflict = true; throw new Error("Captured configuration changed during publication."); }
+  } catch (error) { primaryError = error; }
+  if (captured && !published) {
+    try { linkSync(backup, saved.path); restored = true; }
+    catch (error) {
+      if (error?.code === "EEXIST") conflict = true;
+      else restoreError = error;
+    }
+  }
+  if (backupDirectory && !captured) {
+    try { rmdirSync(backupDirectory); }
+    catch (error) { if (error?.code !== "ENOENT") cleanupError = error; }
+  }
+  if (temporaryExists) {
+    try {
+      unlinkSync(temporary);
+      temporaryExists = false;
+    } catch (error) {
+      const code = error?.code;
+      if (code === "ENOENT" || code === "ENOTDIR") temporaryExists = false;
+      else cleanupError = cleanupError ? new AggregateError([cleanupError, error], "Configuration cleanup failed.") : error;
+    }
+  }
+  if (published || captured) {
+    try {
+      syncDirectory(directory);
+      if (captured) syncDirectory(backupDirectory);
+    } catch (error) { durabilityError = error; }
+  }
+  const errors = [primaryError, cleanupError, durabilityError, restoreError].filter(error => error !== undefined);
+  if (errors.length === 0) return backup;
+  if (!published && !cleanupError && primaryError instanceof Error
+    && primaryError.message.includes("configuration changed during installation")) throw primaryError;
+  let message;
+  if (published) {
+    message = `${item.harness}: configuration was published at ${JSON.stringify(saved.path)}, but installation did not complete cleanly.`;
+    if (durabilityError) message += " Its durability could not be confirmed.";
+    if (cleanupError) message += ` Temporary-file cleanup failed; the temporary file may remain at ${JSON.stringify(temporary)}.`;
+    message += " Inspect the published registration before continuing or retrying; it was not rolled back.";
+  } else {
+    message = `${item.harness}: configuration write failed before this installer published its staged configuration.`;
+    if (cleanupError) message += ` Temporary-file cleanup failed; the temporary file may remain at ${JSON.stringify(temporary)}.`;
+    if (restored) message += " The captured settings were restored at the original path.";
+    if (restoreError) message += " The captured settings could not be restored automatically.";
+    message += " Inspect the selected registration before retrying.";
+  }
+  if (conflict) message += " A concurrent settings change was detected.";
+  if (captured && durabilityError) message += " The recovery copy's durability could not be confirmed.";
+  if (captured) message += ` Captured settings remain at ${JSON.stringify(backup)}; compare them with the active configuration before replacing either.`;
+  else if (cleanupError && backupDirectory) message += ` An empty backup directory may remain at ${JSON.stringify(backupDirectory)}.`;
+  if (errors.length === 1) throw new Error(message, { cause: errors[0] });
+  throw new AggregateError(errors, message, { cause: errors[0] });
+}
+
+async function main() {
+  if (process.argv.length === 3 && process.argv[2] === "--help") {
+    process.stdout.write("Usage: npm run mcp:install -- <codex|claude|gemini|antigravity|opencode> [--server ABS] [--database ABS]\n");
+    return;
+  }
+  const request = requestFrom(process.argv.slice(2));
+  if (Number(process.versions.node.split(".")[0]) < 22) stop("Node 22 or newer is required.");
+  const all = await inventory();
+  let shared;
+  for (const item of all) {
+    if (!own(item, "entry")) continue;
+    const paths = savedPaths(item);
+    if (shared && (paths.database !== shared.database || paths.server !== shared.server)) stop("Existing global Ledger registrations disagree on their database or server path; nothing was changed.");
+    shared = paths;
+  }
+  const selected = all.find((item) => item.harness === request.harness);
+  if (own(selected, "entry")) {
+    process.stdout.write(`${request.harness}: Ledger is already installed; existing registration unchanged.\n`);
+    return;
+  }
+  for (const item of all) {
+    if (item === selected) continue;
+    const sameFile = selected.saved.path === item.saved.path || (selected.saved.stat && item.saved.stat && selected.saved.stat.dev === item.saved.stat.dev && selected.saved.stat.ino === item.saved.stat.ino);
+    if (sameFile) stop("The selected configuration aliases another harness configuration; installation refused.");
+  }
+  const server = existingFile(request.server ?? process.env.LEDGER_MCP_SERVER ?? shared?.server, "--server or LEDGER_MCP_SERVER");
+  const database = existingFile(request.database ?? process.env.LEDGER_DB ?? shared?.database, "--database or LEDGER_DB", true);
+  if (shared && (database !== shared.database || server !== shared.server)) stop("The requested database and server must match existing global Ledger registrations; nothing was changed.");
+  for (const path of [server, database]) {
+    const stat = statSync(path);
+    if (selected.saved.path === path || (selected.saved.stat && selected.saved.stat.dev === stat.dev && selected.saved.stat.ino === stat.ino)) stop("The selected configuration aliases the server or database; installation refused.");
+  }
+  const schema = databaseHeader(database);
+  const env = { LEDGER_DB: database, LEDGER_REQUIRE_EXISTING_DB: "1" };
+  const entry = { command: process.execPath, args: [server], env };
+  if (request.harness === "codex") {
+    const command = selected.command ?? findCommand("codex");
+    if (codexEntry(command) !== undefined) stop("codex: a Ledger registration now exists; it was left unchanged.");
+    for (const item of all) assertUnchanged(item.saved);
+    const envArgs = Object.entries(env).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
+    const result = codex(command, ["mcp", "add", "ledger", ...envArgs, "--", process.execPath, server]);
+    if (result.error || result.status !== 0) stop("codex: installation failed; inspect its registration before retrying.");
+  } else {
+    const local = request.harness === "opencode" ? { type: "local", command: [process.execPath, server], environment: env, enabled: true } : entry;
+    const source = insertedSource(selected, local);
+    parseConfig({ ...selected.saved, source }, request.harness);
+    const backup = writeConfig(selected, source, all);
+    if (backup) process.stdout.write(`Previous settings retained at ${JSON.stringify(backup)}. Stop the app and compare this copy if settings changed during installation.\n`);
+  }
+  process.stdout.write(`${request.harness}: installed Ledger with an explicit shared database path.\n`);
+  process.stdout.write(`Database header reports Ledger schema ${schema}; runtime compatibility and connectivity were not checked.\n`);
+}
+
+try { await main(); }
+catch (error) {
+  process.stderr.write(`install-mcp: ${error instanceof Error ? error.message : "installation failed."}\n`);
+  process.exitCode = 2;
+}

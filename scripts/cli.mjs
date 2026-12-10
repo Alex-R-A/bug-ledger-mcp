@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+// The bug-ledger-mcp command. With no arguments it runs the MCP server over
+// stdio. "setup <client>" creates the shared database when needed and
+// registers this installed copy with one AI client.
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
+// "gemini" (the older Gemini CLI, replaced by Antigravity) stays accepted but unlisted.
+const listed = ["claude", "codex", "antigravity", "opencode"];
+const clients = [...listed, "gemini"];
+const usage = `Usage:
+  bug-ledger-mcp                      Run the MCP server over stdio.
+  bug-ledger-mcp --version            Print the installed version.
+  bug-ledger-mcp build-native         Compile the native helpers from the included C source on
+                                      this machine; they are then used instead of the prebuilt
+                                      ones. Needs a C compiler.
+  bug-ledger-mcp setup <client> [--database /absolute/path.db]
+      Create the database if it does not exist and register this server with
+      <client>: ${listed.join(", ")}.
+      Use the same database for every client.
+`;
+
+function fail(message) {
+  process.stderr.write(`bug-ledger-mcp: ${message}\n`);
+  process.exit(2);
+}
+
+function run(script, args, env = process.env) {
+  const result = spawnSync(process.execPath, [join(here, script), ...args], { stdio: "inherit", env });
+  if (result.error) fail(result.error.message);
+  return result.status ?? 1;
+}
+
+async function setup(args) {
+  let client, database;
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === "--database" && database === undefined && i + 1 < args.length) database = args[++i];
+    else if (!args[i].startsWith("-") && client === undefined) client = args[i];
+    else fail(`unexpected argument ${JSON.stringify(args[i])}.\n${usage}`);
+  }
+  if (!clients.includes(client)) fail(`choose a client: ${listed.join(", ")}.\n${usage}`);
+  const server = join(here, "..", "dist", "index.js");
+  // npx runs from a cache that npm may delete, which would break the client's
+  // saved server path later.
+  if (server.split(/[\\/]/).includes("_npx")) {
+    fail("setup needs a lasting installation. Run: npm install -g bug-ledger-mcp, then: bug-ledger-mcp setup " + client);
+  }
+  // The package ships prebuilt helpers for macOS and glibc Linux on arm64 and x64; elsewhere
+  // they must be built on this machine first.
+  const { nativeHelperPath } = await import("../dist/native-paths.js");
+  const missing = ["native-capture.node", "db-file-helper"].filter(name => !existsSync(nativeHelperPath(name)));
+  if (missing.length > 0) {
+    fail(`no native helpers for ${process.platform}-${process.arch} (missing ${missing.join(", ")}). `
+      + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Build them with:\n  bug-ledger-mcp build-native");
+  }
+  if (database === undefined) {
+    const { SCHEMA_VERSION } = await import("../dist/db.js");
+    database = process.env.LEDGER_DB ?? join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
+  }
+  if (!isAbsolute(database)) database = resolve(database);
+  if (!existsSync(database)) {
+    process.stdout.write(`Creating the Ledger database at ${database}\n`);
+    const env = { ...process.env, LEDGER_DB: database, LEDGER_MCP_SERVER: server };
+    delete env.LEDGER_REQUIRE_EXISTING_DB;
+    const created = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
+    if (created.status !== 0 || !existsSync(database)) fail(`could not create the database.\n${created.stderr}`);
+  }
+  const status = run("install-mcp.mjs", [client, "--server", server, "--database", database]);
+  if (status === 0) process.stdout.write(`Restart ${client}, then ask it to call how_to_use_this_mcp.\n`);
+  process.exit(status);
+}
+
+const [command, ...rest] = process.argv.slice(2);
+if (command === undefined) await import("../dist/index.js");
+else if (command === "setup") await setup(rest);
+else if (command === "build-native" && rest.length === 0) process.exit(run("build-native.mjs", []));
+else if (command === "--help" || command === "-h" || command === "help") process.stdout.write(usage);
+else if (command === "--version" || command === "-v") process.stdout.write(`${JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")).version}\n`);
+else fail(`unknown command ${JSON.stringify(command)}.\n${usage}`);

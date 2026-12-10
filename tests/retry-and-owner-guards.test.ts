@@ -1,0 +1,327 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { openDb } from "../src/db.js";
+
+let work: string, project: string, database: string;
+let first: Client, second: Client;
+
+async function connect(name: string): Promise<Client> {
+  const client = new Client({ name, version: "1" });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [resolve("dist/index.js")], stderr: "pipe",
+    env: { ...Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => e[1] !== undefined)),
+      HOME: work, LEDGER_DB: database, LEDGER_REQUIRE_EXISTING_DB: "1" } });
+  transport.stderr?.on("data", () => {});
+  await client.connect(transport);
+  return client;
+}
+
+async function call<T>(client: Client, name: string, args: Record<string, unknown>): Promise<T> {
+  const result = await client.callTool({ name, arguments: args });
+  if (result.isError) throw new Error(JSON.stringify(result.content));
+  return result.structuredContent as T;
+}
+
+async function error(client: Client, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const result = await client.callTool({ name, arguments: args });
+  expect(result.isError).toBe(true);
+  if (!Array.isArray(result.content)) throw new Error("Expected text error content.");
+  const firstContent = result.content[0] as { type?: unknown; text?: unknown } | undefined;
+  if (!firstContent || firstContent.type !== "text" || typeof firstContent.text !== "string") throw new Error("Expected a text error.");
+  return JSON.parse(firstContent.text) as Record<string, unknown>;
+}
+
+async function ledger(name: string): Promise<string> {
+  return (await call<{ ledger_id: string }>(first, "create_ledger", { project_key: "guard-test", repo_path: project, name })).ledger_id;
+}
+
+async function list(ledger_id: string, name: string): Promise<string> {
+  return (await call<{ list_id: string }>(first, "create_list", { ledger_id, name, actor_id: "first" })).list_id;
+}
+
+async function task(list_id: string, content: string, kind = "task") {
+  return call<{ item_id: string; child_list_id: string | null }>(first, "add_list_item", { list_id, content, kind, actor_id: "first" });
+}
+
+async function item(item_id: string) {
+  return call<{ ledger_id: string; list_revision: number; item: { list_id: string; status: string | null; assigned_to: string | null } }>(
+    first, "get_list_item", { item_id, include_data: false });
+}
+
+async function report(ledger_id: string, title: string): Promise<string> {
+  return (await call<{ bug_id: string }>(first, "report_bug", { ledger_id, title, location: { path: "app.js", start_line: 1 },
+    code_path: "example", invariant: "example", failure: "example", evidence: "example",
+    reproduction: { steps: ["inspect"], observed: "bad", expected: "good" }, smallest_safe_fix: "fix",
+    severity: "low", confidence: "high", categories: ["logic_bug"], actor_id: "first", model: "fixture" })).bug_id;
+}
+
+beforeEach(async () => {
+  work = realpathSync(mkdtempSync(join(tmpdir(), "ledger-guard-sdk-")));
+  project = join(work, "project"); mkdirSync(project); writeFileSync(join(project, "app.js"), "const value = 1;\n");
+  database = join(work, "ledger.db"); openDb(database).close();
+  first = await connect("guard-first"); second = await connect("guard-second");
+});
+afterEach(async () => {
+  try { await first?.close(); await second?.close(); } finally { rmSync(work, { recursive: true, force: true }); }
+});
+
+describe("retry receipts and task owner guards", () => {
+  it("replays a keyed file reset without erasing a later completion", async () => {
+    const ledger_id = await ledger("reset-retry");
+    await call(first, "add_files", { ledger_id, paths: ["app.js"], actor_id: "first" });
+    await call(first, "mark_files_done", { ledger_id, paths: ["app.js"], actor_id: "first" });
+    const reset = { ledger_id, paths: ["app.js"], actor_id: "first", request_id: "reset-once" };
+    const original = await call(first, "reset_files", reset);
+    expect(original).toMatchObject({ reset: 1 });
+    await call(second, "mark_files_done", { ledger_id, paths: ["app.js"], actor_id: "second", assigned_to: "second", request_id: "new-scan" });
+    expect(await call(first, "reset_files", reset)).toEqual(original);
+    expect(await error(first, "reset_files", { ...reset, actor_id: "other" })).toMatchObject({ code: "REQUEST_ID_CONFLICT" });
+    expect(await call(second, "list_files", { ledger_id, status: "all" }))
+      .toMatchObject({ files: [{ done: true, done_by: "second", assigned_to: "second" }] });
+    expect(await call(first, "reset_files", { ...reset, request_id: "new-reset" })).toMatchObject({ reset: 1 });
+  });
+
+  it("rejects stale list assignments after a cross-ledger move", async () => {
+    const a = await ledger("assign-source"), b = await ledger("assign-target");
+    const source = await list(a, "source"), target = await list(b, "target");
+    const child = await task(source, "nested", "list");
+    if (child.child_list_id === null) throw new Error("Expected a child list.");
+    const childBefore = await call<{ list: { revision: number } }>(first, "list_items", { list_id: child.child_list_id });
+    const assignment = { list_ids: [child.child_list_id], assigned_to: "source-worker", actor_id: "first",
+      expected_lists: [{ list_id: child.child_list_id, ledger_id: a, list_revision: childBefore.list.revision }] };
+    expect(await call(first, "assign_lists", assignment)).toMatchObject({ assigned: 1 });
+    const sourceItem = await item(child.item_id);
+    const targetList = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
+    await call(second, "move_task", { item_id: child.item_id, source_list_id: source, target_list_id: target,
+      expected_source_revision: sourceItem.list_revision, expected_target_revision: targetList.list.revision, actor_id: "second" });
+    const moved = await call<{ list: { revision: number } }>(second, "list_items", { list_id: child.child_list_id });
+    await call(second, "assign_lists", { list_ids: [child.child_list_id], assigned_to: "target-worker", actor_id: "second",
+      expected_lists: [{ list_id: child.child_list_id, ledger_id: b, list_revision: moved.list.revision }] });
+    expect(await error(first, "assign_lists", assignment)).toMatchObject({ code: "LIST_MOVED" });
+    expect(await call(second, "list_items", { list_id: child.child_list_id })).toMatchObject({ list: { assigned_to: "target-worker" } });
+    const current = await call<{ list: { revision: number } }>(second, "list_items", { list_id: child.child_list_id });
+    const currentTarget = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
+    expect(await error(first, "assign_lists", { list_ids: [child.child_list_id, target], assigned_to: "stale-worker", actor_id: "first",
+      expected_lists: [
+        { list_id: child.child_list_id, ledger_id: b, list_revision: current.list.revision },
+        { list_id: target, ledger_id: b, list_revision: currentTarget.list.revision + 1 },
+      ] })).toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(await call(second, "list_items", { list_id: child.child_list_id })).toMatchObject({ list: { assigned_to: "target-worker" } });
+  });
+  it("replays a keyed scan completion without undoing a later reset", async () => {
+    const ledger_id = await ledger("scan-retry");
+    await call(first, "add_files", { ledger_id, paths: ["app.js"], actor_id: "first" });
+    const original = { ledger_id, paths: ["app.js"], actor_id: "first", assigned_to: "worker", request_id: "scan-one" };
+    const completed = await call(first, "mark_files_done", original);
+    expect(completed).toMatchObject({ marked_done: 1, remaining: 0 });
+    expect(await call(first, "mark_files_done", original)).toEqual(completed);
+    await call(second, "reset_files", { ledger_id, paths: ["app.js"] });
+    expect(await call(first, "mark_files_done", original)).toEqual(completed);
+    expect(await call(first, "list_files", { ledger_id, status: "all" })).toMatchObject({ counts: { remaining: 1 }, files: [{ path: "app.js", done: false }] });
+    expect(await error(first, "mark_files_done", { ...original, actor_id: "other" })).toMatchObject({ code: "REQUEST_ID_CONFLICT" });
+    expect(await call(first, "mark_files_done", { ...original, request_id: "scan-two" })).toMatchObject({ marked_done: 1, remaining: 0 });
+  });
+
+  it.each(["content", "bug-title", "item-title"] as const)("does not commit a queue reservation with malformed %s", async (kind) => {
+    const ledger_id = await ledger("malformed-queue"), owner = await list(ledger_id, "tasks");
+    const linkedItem = await task(owner, "linked item");
+    const linkedBug = await report(ledger_id, "linked bug");
+    const createdQueue = await call<{ queue: { queue_id: string } }>(first, "create_queue", {
+      ledger_id, name: "queue", mode: "fifo", actor_id: "first",
+    });
+    const queue_id = createdQueue.queue.queue_id;
+    const reference = kind === "bug-title" ? { kind: "bug", ledger_id, record_id: linkedBug }
+      : kind === "item-title" ? { kind: "item", ledger_id, record_id: linkedItem.item_id } : undefined;
+    const enqueued = await call<{ item: { item_id: string } }>(first, "enqueue_queue_item", {
+      queue_id, request_id: "enqueue", content: "valid content", actor_id: "first", ...(reference ? { reference } : {}),
+    });
+    const fixture = openDb(database, { initialize: false });
+    try {
+      if (kind === "content") fixture.prepare("UPDATE queue_items SET content=? WHERE id=?").run(Buffer.from("invalid"), enqueued.item.item_id);
+      else if (kind === "bug-title") fixture.prepare("UPDATE bugs SET title=? WHERE ledger_id=? AND seq=1").run(Buffer.from("invalid"), ledger_id);
+      else fixture.prepare("UPDATE list_items SET content=? WHERE id=?").run(Buffer.from("invalid"), linkedItem.item_id);
+      const before = fixture.prepare("SELECT revision FROM queues WHERE id=?").get(queue_id);
+      const attempt = { queue_id, request_id: "take", actor_id: "first" };
+      expect(await error(first, "take_queue_item", attempt)).toMatchObject({
+        code: "INVALID_STORED_DATA", field: kind === "content" ? "content" : "reference.title", item_id: enqueued.item.item_id,
+      });
+      expect(fixture.prepare("SELECT state,active_claim_id FROM queue_items WHERE id=?").get(enqueued.item.item_id))
+        .toEqual({ state: "waiting", active_claim_id: null });
+      expect(fixture.prepare("SELECT COUNT(*) AS n FROM queue_claims WHERE queue_id=?").get(queue_id)).toEqual({ n: 0 });
+      expect(fixture.prepare("SELECT revision FROM queues WHERE id=?").get(queue_id)).toEqual(before);
+      if (kind === "content") fixture.prepare("UPDATE queue_items SET content='valid content' WHERE id=?").run(enqueued.item.item_id);
+      else if (kind === "bug-title") fixture.prepare("UPDATE bugs SET title='linked bug' WHERE ledger_id=? AND seq=1").run(ledger_id);
+      else fixture.prepare("UPDATE list_items SET content='linked item' WHERE id=?").run(linkedItem.item_id);
+      expect(await call(first, "take_queue_item", attempt)).toMatchObject({ claim: { state: "reserved" }, item: { item_id: enqueued.item.item_id } });
+    } finally { fixture.close(); }
+  });
+
+  it("keeps a legacy null-status task visible and blocks ledger closure", async () => {
+    const ledger_id = await ledger("legacy-status"), owner = await list(ledger_id, "tasks");
+    const created = await task(owner, "unclassified status");
+    const fixture = openDb(database, { initialize: false });
+    try { fixture.prepare("UPDATE list_items SET status=NULL WHERE id=?").run(created.item_id); }
+    finally { fixture.close(); }
+    expect(await call(first, "ledger_summary", { ledger_id })).toMatchObject({ task_counts: { total: 1, done: 0, remaining: 1, unassigned_remaining: 1 } });
+    expect(await call(first, "remaining_work", { ledger_id, kind: "task" })).toMatchObject({ total: 1, records: [{ record_id: created.item_id }] });
+    expect(await error(first, "close_ledger", { ledger_id })).toMatchObject({ code: "WORK_REMAINS" });
+    expect(await call(first, "mark_list_items_done", { item_ids: [created.item_id], actor_id: "first" })).toMatchObject({ marked_done: 1 });
+    expect(await call(first, "close_ledger", { ledger_id })).toMatchObject({ status: "closed" });
+  });
+
+  it("replays lifecycle outcomes without undoing a later opposite decision", async () => {
+    const ledger_id = await ledger("lifecycle");
+    const oldClose = { ledger_id, request_id: "close-1", actor_id: "first" };
+    const closed = await call(first, "close_ledger", oldClose);
+    expect(await call(first, "close_ledger", oldClose)).toEqual(closed);
+    await call(second, "reopen_ledger", { ledger_id, request_id: "open-2", actor_id: "second" });
+    expect(await call(first, "close_ledger", oldClose)).toEqual(closed);
+    expect(await call(first, "ledger_summary", { ledger_id })).toMatchObject({ status: "open" });
+    const oldOpen = { ledger_id, request_id: "open-1", actor_id: "first" };
+    const opened = await call(first, "reopen_ledger", oldOpen);
+    await call(second, "close_ledger", { ledger_id, request_id: "close-2", actor_id: "second" });
+    expect(await call(first, "reopen_ledger", oldOpen)).toEqual(opened);
+    expect(await call(first, "ledger_summary", { ledger_id })).toMatchObject({ status: "closed" });
+    expect(await error(second, "close_ledger", { ...oldClose, actor_id: "other" })).toMatchObject({ code: "REQUEST_ID_CONFLICT" });
+    await call(first, "reopen_ledger", { ledger_id });
+    expect(await call(first, "ledger_summary", { ledger_id })).toMatchObject({ status: "open" });
+  });
+
+  it("does not recreate removed directed or related links on a keyed retry", async () => {
+    const ledger_id = await ledger("references"), x = await report(ledger_id, "first"), y = await report(ledger_id, "second");
+    const source = { ledger_id, bug_id: x }, target = { ledger_id, bug_id: y };
+    const args = { source, target, actor_id: "first", request_id: "directed-1" };
+    const original = await call<{ reference_id: string; created: boolean }>(first, "add_bug_reference", args);
+    expect(original.created).toBe(true);
+    await call(second, "remove_bug_reference", { source, reference_id: original.reference_id, actor_id: "second" });
+    expect(await call(first, "add_bug_reference", args)).toEqual(original);
+    expect(await call(first, "list_bug_references", { ...source })).toMatchObject({ total: 0 });
+    expect(await error(first, "add_bug_reference", { ...args, target: source })).toMatchObject({ code: "REQUEST_ID_CONFLICT" });
+    const left = { kind: "bug", ledger_id, record_id: x }, right = { kind: "bug", ledger_id, record_id: y };
+    const link = { left, right, actor_id: "first", request_id: "related-1" };
+    const originalLink = await call<{ link_id: string; created: boolean }>(first, "add_related_link", link);
+    expect(originalLink.created).toBe(true);
+    await call(second, "remove_related_link", { link_id: originalLink.link_id, actor_id: "second" });
+    expect(await call(first, "add_related_link", link)).toEqual(originalLink);
+    expect(await call(first, "list_related_links", left)).toMatchObject({ total: 0 });
+    expect(await call(first, "add_related_link", { ...link, request_id: "related-2" })).toMatchObject({ created: true });
+  });
+
+  it("rolls back the lifecycle change if its receipt cannot be stored", async () => {
+    const ledger_id = await ledger("receipt-rollback");
+    const fixture = openDb(database, { initialize: false });
+    try {
+      fixture.exec("CREATE TRIGGER reject_test_receipt BEFORE INSERT ON operation_receipts WHEN NEW.operation='close_ledger' BEGIN SELECT RAISE(ABORT,'fixture'); END");
+      expect((await error(first, "close_ledger", { ledger_id, request_id: "close", actor_id: "first" })).code).toBe("SQLITE_CONSTRAINT_TRIGGER");
+      expect(await call(first, "ledger_summary", { ledger_id })).toMatchObject({ status: "open" });
+      fixture.exec("DROP TRIGGER reject_test_receipt");
+      expect(await call(first, "close_ledger", { ledger_id, request_id: "close", actor_id: "first" })).toMatchObject({ status: "closed" });
+    } finally { fixture.close(); }
+  });
+
+  it("rejects stale task ownership and assignment decisions", async () => {
+    const a = await ledger("source"), b = await ledger("target");
+    const source = await list(a, "source"), target = await list(b, "target"), created = await task(source, "work");
+    const before = await item(created.item_id);
+    const destination = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
+    await call(second, "move_task", { item_id: created.item_id, source_list_id: source, target_list_id: target,
+      expected_source_revision: before.list_revision, expected_target_revision: destination.list.revision, actor_id: "second" });
+    const expected_owner = { list_id: source, list_revision: before.list_revision };
+    expect(await error(first, "remove_list_item", { item_id: created.item_id, actor_id: "first", expected_owner })).toMatchObject({ code: "ITEM_MOVED" });
+    const expected_items = [{ item_id: created.item_id, ...expected_owner }];
+    for (const [method, extra] of [["mark_list_items_done", {}], ["reopen_list_items", {}], ["assign_list_items", { assigned_to: "first" }]] as const) {
+      expect(await error(first, method, { item_ids: [created.item_id], actor_id: "first", expected_items, ...extra })).toMatchObject({ code: "ITEM_MOVED" });
+    }
+    const moved = await item(created.item_id);
+    await call(second, "assign_list_items", { item_ids: [created.item_id], actor_id: "second", assigned_to: "second" });
+    expect(await error(first, "assign_list_items", { item_ids: [created.item_id], actor_id: "first", assigned_to: "first",
+      expected_items: [{ item_id: created.item_id, list_id: moved.item.list_id, list_revision: moved.list_revision }] })).toMatchObject({ code: "REVISION_CONFLICT" });
+    const current = await item(created.item_id);
+    expect(current.item.assigned_to).toBe("second");
+    expect(await call(first, "assign_list_items", { item_ids: [created.item_id], actor_id: "first", assigned_to: "first",
+      expected_items: [{ item_id: created.item_id, list_id: current.item.list_id, list_revision: current.list_revision }] })).toMatchObject({ assigned: 1 });
+    expect((await item(created.item_id)).item.assigned_to).toBe("first");
+  });
+
+  it("rejects delayed guarded completion and reopening after opposite decisions", async () => {
+    const ledger_id = await ledger("task-transitions"), owner = await list(ledger_id, "tasks");
+    const created = await task(owner, "work");
+    const beforeComplete = await item(created.item_id);
+    const completion = { item_ids: [created.item_id], actor_id: "first",
+      expected_items: [{ item_id: created.item_id, list_id: owner, list_revision: beforeComplete.list_revision }] };
+    expect(await call(first, "mark_list_items_done", completion)).toMatchObject({ marked_done: 1 });
+    expect(await call(first, "mark_list_items_done", { item_ids: [created.item_id], actor_id: "first" })).toMatchObject({ already_done: 1 });
+    await call(second, "reopen_list_items", { item_ids: [created.item_id], actor_id: "second" });
+    expect(await error(first, "mark_list_items_done", completion)).toMatchObject({ code: "REVISION_CONFLICT" });
+    expect((await item(created.item_id)).item.status).toBe("pending");
+
+    await call(second, "mark_list_items_done", { item_ids: [created.item_id], actor_id: "second", resolution: { source: "before-reopen" } });
+    const beforeReopen = await item(created.item_id);
+    const reopening = { item_ids: [created.item_id], actor_id: "first",
+      expected_items: [{ item_id: created.item_id, list_id: owner, list_revision: beforeReopen.list_revision }] };
+    expect(await call(first, "reopen_list_items", reopening)).toMatchObject({ reopened: 1 });
+    expect(await call(first, "reopen_list_items", { item_ids: [created.item_id], actor_id: "first" })).toMatchObject({ reopened: 0 });
+    await call(second, "mark_list_items_done", { item_ids: [created.item_id], actor_id: "second", resolution: { source: "new-decision" } });
+    expect(await error(first, "reopen_list_items", reopening)).toMatchObject({ code: "REVISION_CONFLICT" });
+    const current = await call<{ item: { status: string; resolution: unknown } }>(first, "get_list_item", { item_id: created.item_id });
+    expect(current.item).toMatchObject({ status: "done", resolution: { source: "new-decision" } });
+  });
+
+  it("rolls back the whole guarded batch when a later item moved", async () => {
+    const a = await ledger("batch-source"), b = await ledger("batch-target");
+    const one = await list(a, "one"), two = await list(a, "two"), target = await list(b, "target");
+    const x = await task(one, "first"), y = await task(two, "second");
+    const beforeX = await item(x.item_id), beforeY = await item(y.item_id);
+    const destination = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
+    await call(second, "move_task", { item_id: y.item_id, source_list_id: two, target_list_id: target,
+      expected_source_revision: beforeY.list_revision, expected_target_revision: destination.list.revision, actor_id: "second" });
+    const expected_items = [
+      { item_id: x.item_id, list_id: one, list_revision: beforeX.list_revision },
+      { item_id: y.item_id, list_id: two, list_revision: beforeY.list_revision },
+    ];
+    expect(await error(first, "mark_list_items_done", { item_ids: [x.item_id, y.item_id], actor_id: "first",
+      expected_items: [expected_items[0]] })).toMatchObject({ code: "INVALID_EXPECTATION" });
+    expect(await error(first, "mark_list_items_done", { item_ids: [x.item_id, y.item_id], actor_id: "first", expected_items })).toMatchObject({ code: "ITEM_MOVED" });
+    expect((await item(x.item_id)).item.status).toBe("pending");
+    expect(await call(first, "mark_list_items_done", { item_ids: [x.item_id], actor_id: "first", expected_items: [expected_items[0]] })).toMatchObject({ marked_done: 1 });
+    expect((await item(x.item_id)).item.status).toBe("done");
+  });
+
+  it("rejects stale task mutations after its containing list moves across ledgers", async () => {
+    const a = await ledger("subtree-source"), b = await ledger("subtree-target");
+    const source = await list(a, "source"), target = await list(b, "target");
+    const container = await task(source, "nested", "list");
+    if (container.child_list_id === null) throw new Error("Expected a child list.");
+    const nestedTask = await task(container.child_list_id, "inside");
+    const before = await item(nestedTask.item_id), sourceItem = await item(container.item_id);
+    const destination = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
+    await call(second, "move_task", { item_id: container.item_id, source_list_id: source, target_list_id: target,
+      expected_source_revision: sourceItem.list_revision, expected_target_revision: destination.list.revision, actor_id: "second" });
+    expect(await error(first, "remove_list_item", { item_id: nestedTask.item_id, actor_id: "first",
+      expected_owner: { list_id: before.item.list_id, list_revision: before.list_revision } })).toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(await error(first, "mark_list_items_done", { item_ids: [nestedTask.item_id], actor_id: "first",
+      expected_items: [{ item_id: nestedTask.item_id, list_id: before.item.list_id, list_revision: before.list_revision }] }))
+      .toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(await item(nestedTask.item_id)).toMatchObject({ ledger_id: b, item: { status: "pending" } });
+  });
+
+  it("rejects removal of an empty nested list after its parent moves", async () => {
+    const a = await ledger("tree-source"), b = await ledger("tree-target");
+    const source = await list(a, "source"), target = await list(b, "target"), child = await task(source, "nested", "list");
+    const tree = await call<{ entries: Array<{ list: { revision: number; parent_list_id: string | null } }> }>(
+      first, "get_list_tree", { ledger_id: a, root_list_id: child.child_list_id });
+    const sourceItem = await item(child.item_id), targetList = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
+    await call(second, "move_task", { item_id: child.item_id, source_list_id: source, target_list_id: target,
+      expected_source_revision: sourceItem.list_revision, expected_target_revision: targetList.list.revision, actor_id: "second" });
+    const expected_owner = { ledger_id: a, parent_list_id: tree.entries[0].list.parent_list_id, list_revision: tree.entries[0].list.revision };
+    expect(await error(first, "remove_list", { list_id: child.child_list_id, actor_id: "first", expected_owner })).toMatchObject({ code: "LIST_MOVED" });
+    expect((await item(child.item_id)).ledger_id).toBe(b);
+    const current = await call<{ entries: Array<{ list: { revision: number; parent_list_id: string | null } }> }>(
+      first, "get_list_tree", { ledger_id: b, root_list_id: child.child_list_id });
+    expect(await call(first, "remove_list", { list_id: child.child_list_id, actor_id: "first",
+      expected_owner: { ledger_id: b, parent_list_id: current.entries[0].list.parent_list_id, list_revision: current.entries[0].list.revision } })).toMatchObject({ removed: true });
+  });
+});

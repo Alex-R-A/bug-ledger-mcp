@@ -1,0 +1,4707 @@
+import { unshadowedRowid, type Db } from "./db.js";
+import type { Statement } from "better-sqlite3";
+import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, nextBugSeq, publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
+import { captureTreeState } from "./git.js";
+import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
+import {
+  CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
+  assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
+} from "./util.js";
+import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, UNKNOWN_TIMESTAMP_SORT_KEY, registerTimestampSortKey, timestampMillis, timestampSortKey } from "./timestamps.js";
+import { encodeBoundedCursor } from "./cursors.js";
+import { textMatcher } from "./text-search.js";
+import { normalizeAttachmentContext, normalizeAttachmentMetadata, readAttachmentMetadata, requireAttachmentReferences, type AttachmentContext, type AttachmentMetadataInput } from "./attachment-metadata.js";
+import { ensureLedgerProject } from "./projects.js";
+import { executeWriteWithReceipt, lookupWriteReceipt, prepareWriteRequest, type WriteRequest } from "./write-receipts.js";
+
+export const BATCH_CAP = 100;
+export const SAME_FILE_HINT_CAP = 10;
+const LIST_LIMIT_DEFAULT = 100;
+const LIST_LIMIT_MAX = 500;
+const HOTSPOT_TOP_DEFAULT = 25;
+const DUPLICATE_TOP_DEFAULT = 100;
+// A genuine duplicate cluster holds a handful of bugs; this very high sanity cap only
+// bounds the pathological case (hundreds of bugs overlapping one span), which would
+// otherwise return an unbounded response. members_total reports the untruncated size.
+export const DUPLICATE_CLUSTER_MEMBER_CAP = 1000;
+// Conservative default below common MCP tool-result limits. The budget is the sum
+// of JSON.stringify(record).length for returned records; it excludes the response
+// wrapper, framing, and omitted ids. Callers may lower it via max_chars.
+const GET_BUGS_MAX_CHARS = 40000;
+
+function boundedReadLimit(value: number | undefined, fallback: number, field = "limit", maximum = LIST_LIMIT_MAX): number {
+  const limit = value === undefined ? fallback : value;
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new LedgerError(`${field} must be a positive safe integer.`, {
+      code: field === "max_chars" ? "INVALID_MAX_CHARS" : "INVALID_LIMIT", field,
+    });
+  }
+  return Math.min(limit, maximum);
+}
+
+interface ForceOpts { force?: boolean; reason?: string }
+
+function requireRawText(args: object, fields: readonly string[]): void {
+  for (const field of fields) {
+    const value = (args as Record<string, unknown>)[field];
+    if (typeof value === "string") assertWellFormedText(value, field);
+  }
+}
+
+function requireForceReason(opts: ForceOpts): void {
+  if (opts.force && !opts.reason?.trim()) {
+    throw new LedgerError("force=true requires a non-empty reason.", {
+      example: { force: true, reason: "second verifier consensus overrides first verdict" },
+    });
+  }
+}
+
+// Unified force semantics: any mutating call accepts force=true with mandatory
+// reason; it bypasses whichever guards block that call; every forced write is
+// logged with its reason. Shape requirements (required fields, valid enums,
+// cycles) are NOT guards and are never force-bypassable.
+function guard(blocked: string, opts: ForceOpts, extra?: Record<string, unknown>): void {
+  if (opts.force) {
+    requireForceReason(opts);
+    return;
+  }
+  // The public tools do not expose force; correct_bug is the administrative
+  // override surface and applies force internally. Guidance must name a door
+  // the caller can actually open.
+  throw new LedgerError(
+    `${blocked} Use correct_bug with override_reason for administrative overrides.`,
+    {
+      code: "FORCE_REQUIRED",
+      retry: "manual_decision",
+      ...(extra ? { extra } : {}),
+      example: { tool: "correct_bug", override_reason: "<why this override is correct>" },
+    },
+  );
+}
+
+// All read-then-write paths run under BEGIN IMMEDIATE: the write lock is taken
+// up front, so a second process waits on busy_timeout instead of hitting the
+// lock-upgrade deadlock that bypasses the busy handler (reproduced in review).
+// Reads and guards execute inside the transaction, so guard decisions are
+// never made on stale rows.
+function immediateTx<T>(db: Db, fn: () => T): T {
+  return db.transaction(fn).immediate();
+}
+
+// Compound responses read one point-in-time database view. Keep filesystem work
+// outside this boundary so a slow source-file read does not pin the WAL reader.
+function readSnapshot<T>(db: Db, fn: () => T): T {
+  return db.transaction(fn).deferred();
+}
+
+function editLogRowid(db: Db): string {
+  const rowid = unshadowedRowid(db, "edit_log");
+  if (!rowid) throw new LedgerError("Cannot read bug history: edit_log has no accessible physical rowid. Preserve the database and inspect its schema.", {
+    code: "UNSUPPORTED_HISTORY_LAYOUT", retry: "manual_decision",
+  });
+  return rowid;
+}
+
+export function requireEditLogCapacity(db: Db): void {
+  const rowid = editLogRowid(db);
+  if (db.prepare(`SELECT 1 FROM edit_log WHERE ${rowid}=9223372036854775807`).get()) {
+    throw new LedgerError("The bug audit history has exhausted its event IDs. Preserve the database and inspect its history before attempting further audited changes.", {
+      code: "HISTORY_SEQUENCE_EXHAUSTED", retry: "manual_decision",
+    });
+  }
+}
+
+// Hash only the ordered metadata stream, never attachment bodies or a buffered
+// result set. A continuation must see exactly the same matching metadata.
+function metadataFingerprint(rows: Iterable<unknown[]>): { fingerprint: string; total: number } {
+  const hash = createHash("sha256");
+  let total = 0;
+  for (const row of rows) {
+    hash.update(JSON.stringify(row)).update("\n");
+    total++;
+  }
+  return { fingerprint: hash.digest("hex"), total };
+}
+
+function requireAbsoluteProjectPath(p: string, field: "repo_path" | "dir"): string {
+  if (!isAbsolute(p)) {
+    throw new LedgerError(`${field} must be absolute, got "${p}"`, {
+      field,
+      example: { [field]: "/Users/me/code/myproject" },
+    });
+  }
+  return p.replace(/\/+$/, "") || "/";
+}
+
+function normalizeExistingPath(p: string, field: "dir"): string {
+  return resolve("/", toProjectRelative("/", requireAbsoluteProjectPath(p, field), { allowProjectRoot: true }));
+}
+
+interface LedgerRow {
+  id: string; project_key: string; repo_path: string; name: string; tags: string; status: string;
+  bug_prefix: string | null;
+  tree_commit: string | null; tree_dirty: number | null; creator_model: string | null; created_at: string;
+}
+
+export function getLedger(db: Db, ledgerId: string): LedgerRow {
+  const row = db.prepare("SELECT * FROM ledgers WHERE id = ?").get(ledgerId) as LedgerRow | undefined;
+  if (!row) {
+    throw new LedgerError(`No ledger with id "${ledgerId}". Ledger ids are unguessable tokens returned by create_ledger and find_ledgers.`, {
+      code: "LEDGER_NOT_FOUND",
+      field: "ledger_id",
+      retry: "after_refresh",
+      extra: { suggested_tools: ["create_ledger", "find_ledgers"] },
+    });
+  }
+  if (row.status !== "open" && row.status !== "closed") {
+    throw new LedgerError("The ledger has an unrecognized stored status. Inspect its data before continuing.", {
+      code: "INVALID_STORED_DATA", field: "status", retry: "manual_decision",
+      extra: { ledger_id: ledgerId, status: row.status },
+    });
+  }
+  return row;
+}
+
+export function requireOpenLedger(db: Db, ledgerId: string, opts: ForceOpts): LedgerRow {
+  const ledger = getLedger(db, ledgerId);
+  if (ledger.status === "closed") {
+    if (!opts.force) {
+      throw new LedgerError(`Ledger "${ledgerId}" is closed. Writes to a sealed ledger are rejected; reopen it with reopen_ledger to resume the audit.`, {
+        code: "LEDGER_CLOSED",
+        retry: "manual_decision",
+        extra: { suggested_tools: ["reopen_ledger"] },
+      });
+    }
+    guard(`Ledger "${ledgerId}" is closed. Writes to a sealed ledger are rejected without force.`, opts);
+  }
+  return ledger;
+}
+
+interface BugRow {
+  ledger_id: string; seq: number; title: string; evidence: string;
+  uid: string; public_id: string | null;
+  revision: number; code_path: string; invariant: string; failure: string;
+  reproduction: string; smallest_safe_fix: string;
+  severity: string; original_severity: string | null; confidence: string; categories: string; tags: string;
+  assigned_to: string | null; work_state: string | null; blocking_reason: string | null;
+  false_positive_risk: string | null; possible_duplicate_note: string | null;
+  reporter_actor: string; reporter_model: string | null; created_at: string;
+  verdict: string; verdict_rationale: string | null; counter_evidence: string | null;
+  verifier_actor: string | null; verified_at: string | null;
+  resolution: string; commit_hash: string | null; resolution_reason: string | null;
+  resolver_actor: string | null; resolved_at: string | null;
+  duplicate_of_uid: string | null;
+}
+
+// Scan paths select only the narrow columns they use, so wide prose fields do
+// not materialize when a summary is enough.
+type SummaryRow = Pick<BugRow,
+  "uid" | "seq" | "public_id" | "revision" | "title" | "severity" | "original_severity" | "confidence" |
+  "verdict" | "resolution" | "categories" | "tags" | "duplicate_of_uid" | "reporter_actor" | "verifier_actor">;
+const SUMMARY_COLUMNS =
+  "uid, seq, public_id, revision, title, severity, original_severity, confidence, verdict, resolution, categories, tags, duplicate_of_uid, reporter_actor, verifier_actor";
+
+function getBugRow(db: Db, ledgerId: string, seq: number): BugRow {
+  const row = db.prepare("SELECT * FROM bugs WHERE ledger_id = ? AND seq = ?").get(ledgerId, seq) as BugRow | undefined;
+  if (!row) {
+    throw bugNotFoundError(ledgerId, publicBugId(db, ledgerId, seq));
+  }
+  return row;
+}
+
+function logEdit(db: Db, ledgerId: string, seq: number, actor: string, field: string, oldV: unknown, newV: unknown, opts: ForceOpts): void {
+  // This is the last shared boundary before every supported forced mutation
+  // records its audit entry. Throwing here remains inside the caller's transaction,
+  // so a guardless forced write without a reason rolls back with its log entry.
+  requireForceReason(opts);
+  requireEditLogCapacity(db);
+  db.prepare(
+    "INSERT INTO edit_log (ledger_id, bug_seq, at, actor, field, old_value, new_value, forced, reason) VALUES (?,?,?,?,?,?,?,?,?)",
+  ).run(ledgerId, seq, nowIso(), actor, field, oldV == null ? null : String(oldV), newV == null ? null : String(newV), opts.force ? 1 : 0, opts.reason ?? null);
+}
+
+type CanonicalTarget = { uid: string; ref: BugRef };
+type CanonicalResolver = (uid: string, forbiddenUid?: string) => CanonicalTarget;
+
+// Stored duplicate_of_uid values are actor-asserted edges. Canonical ids are a read
+// projection over that graph. One resolver prepares once and memoizes for one
+// operation, avoiding both global staleness and repeated traversal in batch reads.
+export function makeCanonicalResolver(db: Db): CanonicalResolver {
+  const edge = db.prepare("SELECT ledger_id,seq,public_id,duplicate_of_uid FROM bugs WHERE uid=?");
+  const roots = new Map<string, CanonicalTarget>();
+  return (uid: string, forbiddenUid?: string): CanonicalTarget => {
+    let current = uid;
+    const path = new Set<string>();
+    let root: CanonicalTarget;
+    for (;;) {
+      if (typeof current !== "string" || current.length === 0) {
+        throw new LedgerError("The stored duplicate graph contains a non-text or empty UID.", { code: "DUPLICATE_GRAPH_INVALID" });
+      }
+      if (current === forbiddenUid) throw new LedgerError("The requested duplicate assertion would create a cycle. Force cannot bypass this integrity check.", { code: "DUPLICATE_CYCLE", field: "duplicate_of" });
+      if (path.has(current)) throw new LedgerError("The stored duplicate graph contains a cycle.", { code: "DUPLICATE_GRAPH_INVALID" });
+      // When checking a proposed edge, traverse every direct edge: a cached root
+      // alone cannot establish that the path avoids the source bug.
+      const known = forbiddenUid === undefined ? roots.get(current) : undefined;
+      if (known) { root = known; break; }
+      path.add(current);
+      const row = edge.get(current) as { ledger_id: string; seq: number; public_id: string | null; duplicate_of_uid: string | null } | undefined;
+      if (!row) throw new LedgerError("The stored duplicate graph refers to a missing bug UID.", { code: "DUPLICATE_GRAPH_INVALID" });
+      if (row.duplicate_of_uid === null) {
+        if (typeof row.ledger_id !== "string" || !row.ledger_id.trim() || /[\uD800-\uDFFF]/u.test(row.ledger_id)
+          || !Number.isSafeInteger(row.seq) || row.seq < 1 || (row.public_id !== null && !isCanonicalPublicBugId(row.public_id))) {
+          throw new LedgerError("The canonical bug has an invalid stored address.", { code: "DUPLICATE_GRAPH_INVALID" });
+        }
+        root = { uid: current, ref: { ledger_id: row.ledger_id, bug_id: row.public_id ?? formatBugId(row.seq) } };
+        break;
+      }
+      current = row.duplicate_of_uid;
+    }
+    for (const node of path) roots.set(node, root);
+    return root;
+  };
+}
+
+export function requireBugRevision(db: Db, ledgerId: string, seq: number, expected: number | undefined, field = "expected_revision"): void {
+  const bug = db.prepare("SELECT uid,public_id,revision,verdict,resolution,duplicate_of_uid FROM bugs WHERE ledger_id=? AND seq=?").get(ledgerId, seq) as Pick<BugRow, "uid" | "public_id" | "revision" | "verdict" | "resolution" | "duplicate_of_uid"> | undefined;
+  if (!bug) { getBugRow(db, ledgerId, seq); return; }
+  if (!Number.isSafeInteger(bug.revision) || bug.revision < 1) throw new LedgerError("Bug revision is exhausted.", { code: "REVISION_EXHAUSTED", field });
+  if (!Number.isSafeInteger(expected) || expected! < 1) throw new LedgerError(`${field} must be a positive safe integer.`, { code: "INVALID_REVISION", field });
+  if (bug.revision !== expected) throw new LedgerError(`Bug ${publicBugId(db, ledgerId, seq)} changed since it was read. Refresh it with get_bugs and decide again before retrying; do not resubmit the same change with only the revision updated. current_state is only an advisory preview and cannot prove that the complete intended change landed.`, {
+    code: "REVISION_CONFLICT", retry: "after_refresh", field,
+    extra: { expected_revision: expected, current_revision: bug.revision,
+      bug_ref: { ledger_id: ledgerId, bug_id: bug.public_id ?? formatBugId(seq) }, suggested_tools: ["get_bugs"],
+      current_state: { verdict: bug.verdict, resolution: bug.resolution,
+        duplicate_of: bug.duplicate_of_uid === null ? null : makeCanonicalResolver(db)(bug.uid).ref } },
+  });
+}
+
+export function incrementBugRevision(db: Db, ledgerId: string, seq: number): number {
+  const current = (db.prepare("SELECT revision FROM bugs WHERE ledger_id=? AND seq=?").get(ledgerId, seq) as { revision: number }).revision;
+  if (!Number.isSafeInteger(current) || current >= Number.MAX_SAFE_INTEGER) throw new LedgerError("Bug revision is exhausted.", { code: "REVISION_EXHAUSTED", field: "expected_revision" });
+  db.prepare("UPDATE bugs SET revision=revision+1 WHERE ledger_id=? AND seq=?").run(ledgerId, seq);
+  return current + 1;
+}
+
+// ---------- create_ledger ----------
+
+function projectKey(input: string): string {
+  const normalized = normalizeEnum(input);
+  if (!normalized) {
+    throw new LedgerError("project_key must not be blank.", {
+      code: "INVALID_PROJECT_KEY", field: "project_key", example: { project_key: "billing_platform" },
+    });
+  }
+  return normalized;
+}
+
+function existingProjectKey(db: Db, input: string): string {
+  if (!input.trim()) return projectKey(input);
+  const exact = db.prepare(`SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=?
+    UNION ALL SELECT 1 FROM projects WHERE project_key COLLATE BINARY=? LIMIT 1`).get(input, input);
+  return exact ? input : projectKey(input);
+}
+
+export function createLedger(db: Db, args: { project_key: string; repo_path: string; name: string; tags?: string[]; model?: string; bug_prefix?: string }) {
+  requireRawText(args, ["project_key", "repo_path", "name", "model"]);
+  const normalizedProjectKey = projectKey(args.project_key);
+  const prefix = args.bug_prefix === undefined ? null : normalizeBugPrefix(args.bug_prefix);
+  const prefixTaken = () => new LedgerError("That audit prefix is already assigned to another ledger. Choose a distinct, bug-agnostic audit identity.", {
+    code: "LEDGER_PREFIX_TAKEN", field: "bug_prefix",
+  });
+  const requestedRepoPath = requireAbsoluteProjectPath(args.repo_path, "repo_path");
+  // The root must be a real directory, otherwise the ledger opens but can never
+  // accept a location (every report_bug would fail to resolve its path).
+  if (!existsSync(requestedRepoPath) || !statSync(requestedRepoPath).isDirectory()) {
+    throw new LedgerError(`repo_path must be an existing directory, got "${args.repo_path}".`, {
+      code: "INVALID_PROJECT_PATH", field: "repo_path", example: { repo_path: "/Users/me/code/myproject" },
+    });
+  }
+  const repoPath = realpathSync.native(requestedRepoPath);
+  // Names are unique per repository within a logical project: the same audit name
+  // can be used for sibling repositories without colliding.
+  const existingLedger = () => db.prepare("SELECT id FROM ledgers WHERE project_key = ? AND repo_path = ? AND name = ?")
+    .get(normalizedProjectKey, repoPath, args.name) as { id: string } | undefined;
+  const existing = existingLedger();
+  if (existing) throw nameTakenError(args.name, normalizedProjectKey, repoPath, existing.id);
+  if (prefix !== null && db.prepare("SELECT 1 FROM ledgers WHERE bug_prefix=?").get(prefix)) throw prefixTaken();
+  const id = newLedgerId();
+  const tree = captureTreeState(repoPath);
+  const created = nowIso();
+  try {
+    immediateTx(db, () => {
+      db.prepare(
+        "INSERT INTO ledgers (id, project_key, repo_path, name, tags, status, tree_commit, tree_dirty, creator_model, created_at, bug_prefix) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+      ).run(id, normalizedProjectKey, repoPath, args.name, JSON.stringify(canonicalTags(args.tags ?? [])), "open", tree.commit, tree.dirty == null ? null : (tree.dirty ? 1 : 0), args.model ?? null, created, prefix);
+      ensureLedgerProject(db, { ledger_id: id, project_key: normalizedProjectKey, model: args.model, created_at: created });
+    });
+  } catch (e) {
+    // The composite UNIQUE constraint backstops a concurrent creator that passed the
+    // pre-check; surface the same guidance instead of a raw SqliteError.
+    if ((e as Error & { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE") {
+      const matched = existingLedger();
+      if (matched) throw nameTakenError(args.name, normalizedProjectKey, repoPath, matched.id);
+      if (prefix !== null && db.prepare("SELECT 1 FROM ledgers WHERE bug_prefix=?").get(prefix)) throw prefixTaken();
+      throw nameTakenError(args.name, normalizedProjectKey, repoPath);
+    }
+    throw e;
+  }
+  return ledgerRecord(getLedger(db, id));
+}
+
+function nameTakenError(name: string, project: string, repoPath: string, existingId?: string): LedgerError {
+  return new LedgerError(
+    `A ledger named "${name}" already exists for project "${project}" and repository "${repoPath}". Use existing_ledger_id when present, or find_ledgers to recover it. Choose a different name only for a distinct audit.`,
+    { code: "LEDGER_NAME_TAKEN", field: "name", retry: "never", extra: { suggested_tools: ["find_ledgers"], ...(existingId === undefined ? {} : { existing_ledger_id: existingId }) } },
+  );
+}
+
+function ledgerRecord(row: LedgerRow) {
+  if (row.tree_commit != null && row.tree_dirty !== null && row.tree_dirty !== 0 && row.tree_dirty !== 1) {
+    throw new LedgerError("The ledger has an invalid stored tree state.", {
+      code: "INVALID_STORED_DATA", field: "tree_dirty", retry: "manual_decision",
+      extra: { ledger_id: row.id, tree_dirty: row.tree_dirty },
+    });
+  }
+  return {
+    ledger_id: row.id,
+    project_key: row.project_key,
+    repo_path: row.repo_path,
+    name: row.name,
+    bug_prefix: row.bug_prefix,
+    tags: parseJsonArray(row.tags, "tags", { ledger_id: row.id }),
+    status: row.status,
+    tree_state: row.tree_commit == null ? "none" : { commit: row.tree_commit, dirty: row.tree_dirty == null ? null : row.tree_dirty === 1 },
+    creator_model: row.creator_model,
+    created_at: row.created_at,
+  };
+}
+
+function validateFilterArray(raw: string, field: string, identity: Record<string, unknown>): void {
+  try { parseJsonArray(raw, field, identity); }
+  catch (error) {
+    // JSON filters have always ignored non-string members. Keep that behavior;
+    // a returned record still undergoes strict string-array validation.
+    if (error instanceof LedgerError && error.code === "INVALID_JSON_ARRAY" && error.extra?.index !== undefined) return;
+    throw error;
+  }
+}
+
+// ---------- find_ledgers ----------
+
+interface FindLedgersArgs {
+  project_key?: string;
+  dir?: string;
+  name_fragment?: string;
+  tags?: string[];
+  status?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+interface LedgerCursor {
+  version: 1;
+  scope: string;
+  before_created_at: string;
+  before_id: string;
+}
+
+function encodeLedgerCursor(cursor: LedgerCursor): string {
+  return encodeBoundedCursor(cursor);
+}
+
+function decodeLedgerCursor(input: string): LedgerCursor {
+  try {
+    const parsed = JSON.parse(Buffer.from(input, "base64url").toString("utf8")) as Partial<LedgerCursor>;
+    if (
+      !parsed || Array.isArray(parsed) || parsed.version !== 1 ||
+      typeof parsed.scope !== "string" ||
+      typeof parsed.before_created_at !== "string" ||
+      typeof parsed.before_id !== "string" || !parsed.before_id
+    ) {
+      throw new Error("invalid shape");
+    }
+    return parsed as LedgerCursor;
+  } catch {
+    throw new LedgerError("Invalid find_ledgers cursor. Use the next_cursor returned by the previous page.", {
+      code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+    });
+  }
+}
+
+export function findLedgers(db: Db, args: FindLedgersArgs) {
+  const status = args.status ? parseEnum(args.status, ["open", "closed"], "status") : undefined;
+  const dir = args.dir ? normalizeExistingPath(args.dir, "dir") : undefined;
+  const nameFragment = args.name_fragment?.toLowerCase();
+  const matchesName = nameFragment === undefined ? undefined : textMatcher(nameFragment);
+  const tags = args.tags && args.tags.length > 0 ? canonicalTags(args.tags) : [];
+  const cursor = args.cursor === undefined ? undefined : decodeLedgerCursor(args.cursor);
+  registerTimestampSortKey(db);
+  return readSnapshot(db, () => {
+    const normalizedProjectKey = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
+    const scope = JSON.stringify({ project_key: normalizedProjectKey ?? null, status: status ?? null, dir: dir ?? null, name_fragment: nameFragment ?? null, tags, order: "instant" });
+    if (cursor && cursor.scope !== scope) {
+      throw new LedgerError("The find_ledgers cursor does not match this filter set. Start a new page without a cursor.", {
+        code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
+      });
+    }
+    const limit = boundedReadLimit(args.limit, LIST_LIMIT_DEFAULT);
+    const where: string[] = [];
+    const params: string[] = [];
+    if (normalizedProjectKey !== undefined) {
+      where.push("project_key COLLATE BINARY = ?");
+      params.push(normalizedProjectKey);
+    }
+    if (status !== undefined) {
+      where.push("status = ?");
+      params.push(status);
+    }
+    // A query directory matches an equal project root, either ancestor direction,
+    // and the filesystem root. substr keeps path comparison case-sensitive.
+    if (dir !== undefined && dir !== "/") {
+      where.push("(repo_path = ? OR repo_path = '/' OR substr(repo_path, 1, length(?) + 1) = ? || '/' OR substr(?, 1, length(repo_path) + 1) = repo_path || '/')");
+      params.push(dir, dir, dir, dir);
+    }
+    if (tags.length > 0) {
+      for (const row of db.prepare(`SELECT id,tags FROM ledgers${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`)
+        .iterate(...params) as IterableIterator<{ id: string; tags: string }>) {
+        validateFilterArray(row.tags, "tags", { ledger_id: row.id });
+      }
+      where.push(`NOT EXISTS (SELECT 1 FROM json_each(?) AS requested_tag
+        WHERE NOT EXISTS (SELECT 1 FROM json_each(ledgers.tags) AS stored_tag
+          WHERE stored_tag.type='text' AND ledger_normalize_tag(stored_tag.value)=requested_tag.value))`);
+      params.push(JSON.stringify(tags));
+    }
+    const after = cursor ? `((${CREATED_AT_INSTANT}, ${CREATED_AT_FALLBACK}, id) < (?,?,?))` : "1";
+    const query = db.prepare(
+      `SELECT id,created_at${nameFragment === undefined ? "" : ",name"}, ${after} AS is_after_cursor
+        FROM ledgers${where.length > 0 ? ` WHERE ${where.join(" AND ")}` : ""}
+        ORDER BY ${CREATED_AT_INSTANT} DESC, ${CREATED_AT_FALLBACK} DESC, id DESC`,
+    );
+    const anchor: (number | string)[] = [];
+    if (cursor) {
+      const instant = timestampSortKey(cursor.before_created_at);
+      anchor.push(instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? cursor.before_created_at : "", cursor.before_id);
+    }
+    const rows = query.iterate(...anchor, ...params);
+    type LedgerKey = Pick<LedgerRow, "id" | "created_at"> & { name?: string; is_after_cursor: number };
+    const fetched: LedgerKey[] = [];
+    let total = 0;
+    for (const row of rows as IterableIterator<LedgerKey>) {
+      if (matchesName !== undefined && !matchesName(row.name!)) continue;
+      total += 1;
+      if (!row.is_after_cursor) continue;
+      if (fetched.length < limit + 1) fetched.push(row);
+    }
+
+    const hasNext = fetched.length > limit;
+    const page = fetched.slice(0, limit);
+    const last = page[page.length - 1];
+    const hydrated = new Map<string, LedgerRow>();
+    if (page.length > 0) {
+      for (const row of db.prepare(`SELECT * FROM ledgers WHERE id IN (${page.map(() => "?").join(",")})`)
+        .iterate(...page.map(row => row.id)) as IterableIterator<LedgerRow>) hydrated.set(row.id, row);
+    }
+    return {
+      total,
+      returned: page.length,
+      next_cursor: hasNext && last
+        ? encodeLedgerCursor({
+            version: 1,
+            scope,
+            before_created_at: last.created_at,
+            before_id: last.id,
+          })
+        : null,
+      ledgers: page.map(row => ledgerRecord(hydrated.get(row.id) ?? getLedger(db, row.id))),
+    };
+  });
+}
+
+// ---------- aggregation helpers ----------
+
+// Total bucket ordering, disjoint and complete: own resolution if not open,
+// else duplicate, else refuted, else actionable open.
+function bucketOf(b: Pick<BugRow, "resolution" | "verdict" | "duplicate_of_uid">): string {
+  if (b.resolution !== "open") return b.resolution;
+  if (b.duplicate_of_uid != null) return "duplicate";
+  if (b.verdict === "refuted") return "refuted";
+  return "actionable_open";
+}
+
+export function isActionableBug(bug: Pick<BugRow, "resolution" | "verdict" | "duplicate_of_uid">): boolean {
+  return bucketOf(bug) === "actionable_open";
+}
+
+function requireKnownResolutions(db: Db, scope: { ledger_id?: string; project_key?: string; ledger_ids?: string[] | null }): void {
+  const where = ["(b.resolution IS NULL OR typeof(b.resolution)<>'text' OR b.resolution COLLATE BINARY NOT IN ('open','fixed','already_fixed','wont_fix'))"];
+  const params: string[] = [];
+  if (scope.ledger_id !== undefined) { where.push("b.ledger_id=?"); params.push(scope.ledger_id); }
+  if (scope.project_key !== undefined) { where.push("l.project_key COLLATE BINARY=?"); params.push(scope.project_key); }
+  if (scope.ledger_ids) {
+    where.push(`b.ledger_id IN (${scope.ledger_ids.map(() => "?").join(",")})`);
+    params.push(...scope.ledger_ids);
+  }
+  const bad = db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.resolution FROM bugs b
+    JOIN ledgers l ON l.id=b.ledger_id WHERE ${where.join(" AND ")} LIMIT 1`).get(...params) as
+    { ledger_id: string; seq: number; public_id: string | null; resolution: unknown } | undefined;
+  if (bad) throw new LedgerError("A bug has an unrecognized stored resolution. Inspect it before counting or closing work.", {
+    code: "INVALID_STORED_DATA", field: "resolution", retry: "manual_decision",
+    extra: { ledger_id: bad.ledger_id, bug_id: bad.public_id ?? formatBugId(bad.seq),
+      resolution: typeof bad.resolution === "string" ? bad.resolution : null },
+  });
+}
+
+// ---------- ledger_detail ----------
+
+export function ledgerDetail(db: Db, args: { ledger_id: string }) {
+  return readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    requireKnownResolutions(db, { ledger_id: ledger.id });
+    const bugs = db.prepare(
+      "SELECT seq, public_id, severity, confidence, categories, resolution, verdict, duplicate_of_uid, reporter_actor, verifier_actor FROM bugs WHERE ledger_id = ?",
+    );
+
+    const severityCounts: Record<string, number> = Object.assign(Object.create(null), Object.fromEntries(SEVERITIES.map((s) => [s, 0])));
+    const confidenceCounts: Record<string, number> = Object.assign(Object.create(null), Object.fromEntries(CONFIDENCES.map((c) => [c, 0])));
+    const categoryCounts: Record<string, number> = Object.create(null);
+    const buckets: Record<string, number> = { fixed: 0, already_fixed: 0, wont_fix: 0, duplicate: 0, refuted: 0, actionable_open: 0 };
+    const matrix: Record<string, Record<string, number>> = {};
+    for (const r of RESOLUTIONS) matrix[r] = Object.fromEntries(VERDICTS.map((v) => [v, 0]));
+
+    let totalBugs = 0;
+    let selfVerified = 0;
+    for (const b of bugs.iterate(ledger.id) as IterableIterator<Pick<BugRow, "seq" | "public_id" | "severity" | "confidence" | "categories" | "resolution" | "verdict" | "duplicate_of_uid" | "reporter_actor" | "verifier_actor">>) {
+      totalBugs += 1;
+      severityCounts[b.severity] = (severityCounts[b.severity] ?? 0) + 1;
+      confidenceCounts[b.confidence] = (confidenceCounts[b.confidence] ?? 0) + 1;
+      const seenCategories = new Set<string>();
+      for (const c of parseJsonArray(b.categories, "categories", { ledger_id: ledger.id, bug_id: b.public_id ?? formatBugId(b.seq) })) {
+        const normalized = normalizeEnum(c);
+        const category = (CATEGORIES as readonly string[]).includes(normalized) ? normalized : c;
+        if (seenCategories.has(category)) continue;
+        seenCategories.add(category);
+        categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
+      }
+      buckets[bucketOf(b)] += 1;
+      matrix[b.resolution][b.verdict] += 1;
+      if (b.verifier_actor != null && b.verifier_actor === b.reporter_actor) selfVerified += 1;
+    }
+    const tasks = db.prepare(`SELECT COUNT(*) AS total,
+      COALESCE(SUM(i.status='done'),0) AS done,
+      COALESCE(SUM(i.status IS NOT 'done' AND i.assigned_to IS NULL),0) AS unassigned_remaining
+      FROM list_items i JOIN lists l ON l.id=i.list_id
+      WHERE l.ledger_id=? AND i.kind='task'`).get(ledger.id) as { total: number; done: number; unassigned_remaining:number };
+    const taskCounts = { total: tasks.total, done: tasks.done, remaining: tasks.total - tasks.done, unassigned_remaining:tasks.unassigned_remaining };
+
+    // Surface a closure prompt when tracked bugs or tasks exist but no actionable work remains.
+    // This claims nothing about optional scan coverage.
+    const pendingQueue = pendingQueueItems(db, { ledger_id: ledger.id });
+    const suggestedAction = ledger.status === "open" && (totalBugs > 0 || taskCounts.total > 0) && buckets.actionable_open === 0 && taskCounts.remaining === 0 && pendingQueue === 0
+      ? "No actionable bugs or pending tasks remain. If the audit is complete, seal it with close_ledger."
+      : null;
+
+    return {
+      ...ledgerRecord(ledger),
+      total_bugs: totalBugs,
+      task_counts: taskCounts,
+      pending_queue_items: pendingQueue,
+      severity_counts: severityCounts,
+      confidence_counts: confidenceCounts,
+      category_counts: categoryCounts, // non-exclusive: totals may exceed bug count
+      buckets,
+      resolution_verdict_matrix: matrix,
+      // Rubber-stamp visibility: how many verdicts were recorded by the same actor
+      // that reported the bug. High relative to total verdicts means the ledger was
+      // largely never seen by a second pair of eyes.
+      self_verified_count: selfVerified,
+      suggested_action: suggestedAction,
+    };
+  });
+}
+
+// ---------- close_ledger ----------
+
+function pendingQueueItems(db: Db, scope: { ledger_id: string } | { project_key: string }): number {
+  const byLedger = "ledger_id" in scope;
+  const ledgerFilter = byLedger ? "q.ledger_id=?" : "q.ledger_id IN (SELECT id FROM ledgers WHERE project_key COLLATE BINARY=?)";
+  return (db.prepare(`SELECT COUNT(*) AS total FROM queue_items i JOIN queues q ON q.id=i.queue_id
+    WHERE ${ledgerFilter} AND i.state<>'done'`).get(byLedger ? scope.ledger_id : scope.project_key) as { total: number }).total;
+}
+
+export function closeLedger(db: Db, args: { ledger_id: string }) {
+  return immediateTx(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    if (ledger.status === "closed") return { ledger_id: ledger.id, status: "closed", note: "already closed" };
+    requireKnownResolutions(db, { ledger_id: ledger.id });
+    const bugs = db.prepare(`SELECT COUNT(*) AS c FROM bugs
+      WHERE ledger_id=? AND resolution='open' AND duplicate_of_uid IS NULL AND verdict<>'refuted'`)
+      .get(ledger.id) as { c: number };
+    const tasks = db.prepare(`SELECT COUNT(*) AS c FROM list_items i JOIN lists l ON l.id=i.list_id
+      WHERE l.ledger_id=? AND i.kind='task' AND i.status IS NOT 'done'`).get(ledger.id) as { c: number };
+    const queued = pendingQueueItems(db, { ledger_id: ledger.id });
+    if (bugs.c > 0 || tasks.c > 0 || queued > 0) {
+      throw new LedgerError("Ledger still has actionable work and cannot be closed.", {
+        code:"WORK_REMAINS",retry:"after_refresh",
+        extra:{actionable_bugs:bugs.c,pending_tasks:tasks.c,...(queued > 0 ? {pending_queue_items:queued} : {}),
+          suggested_tools:["remaining_work","ledger_summary",...(queued > 0 ? ["list_queues","list_queue_items"] : [])]},
+      });
+    }
+    db.prepare("UPDATE ledgers SET status = 'closed' WHERE id = ?").run(ledger.id);
+    return { ledger_id: ledger.id, status: "closed" };
+  });
+}
+
+export function projectSummary(db: Db, args: { project_key: string }) {
+  return readSnapshot(db, () => {
+    const key = existingProjectKey(db, args.project_key);
+    const ledgers = db.prepare(`SELECT COUNT(*) AS total,
+      COALESCE(SUM(status='open'),0) AS open FROM ledgers WHERE project_key COLLATE BINARY=?`)
+      .get(key) as { total: number; open: number };
+    if (ledgers.total === 0) throw new LedgerError(`No ledgers exist for project "${key}".`, {
+      code:"PROJECT_NOT_FOUND",field:"project_key",retry:"after_refresh",extra:{suggested_tools:["find_ledgers"]},
+    });
+    requireKnownResolutions(db, { project_key: key });
+    const bugs = db.prepare(`SELECT COUNT(*) AS c FROM bugs b JOIN ledgers l ON l.id=b.ledger_id
+      WHERE l.project_key COLLATE BINARY=? AND b.resolution='open' AND b.duplicate_of_uid IS NULL AND b.verdict<>'refuted'`)
+      .get(key) as { c: number };
+    const tasks = db.prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(i.status='done'),0) AS done,
+      COALESCE(SUM(i.status IS NOT 'done' AND i.assigned_to IS NULL),0) AS unassigned_remaining
+      FROM list_items i JOIN lists wl ON wl.id=i.list_id JOIN ledgers l ON l.id=wl.ledger_id
+      WHERE l.project_key COLLATE BINARY=? AND i.kind='task'`).get(key) as { total: number; done: number; unassigned_remaining:number };
+    const paths = db.prepare("SELECT DISTINCT repo_path FROM ledgers WHERE project_key COLLATE BINARY=? ORDER BY repo_path")
+      .all(key) as { repo_path: string }[];
+    return {
+      project_key:key,
+      ledger_counts:{total:ledgers.total,open:ledgers.open,closed:ledgers.total-ledgers.open},
+      repo_paths:paths.map(row=>row.repo_path),
+      actionable_bugs:bugs.c,
+      task_counts:{total:tasks.total,done:tasks.done,remaining:tasks.total-tasks.done,unassigned_remaining:tasks.unassigned_remaining},
+      remaining_total:bugs.c+tasks.total-tasks.done,
+    };
+  });
+}
+
+export function remainingWork(db: Db, args: {
+  ledger_id?: string; project_key?: string; kind?: string; created_by?: string; assigned_to?: string;
+  limit?: number; cursor?: string;
+}) {
+  return readSnapshot(db, () => {
+    if ((args.ledger_id === undefined) === (args.project_key === undefined)) {
+      throw new LedgerError("Pass exactly one of ledger_id or project_key.", { code:"WORK_SCOPE_REQUIRED" });
+    }
+    const key = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
+    if (args.ledger_id) getLedger(db,args.ledger_id);
+    else if (!(db.prepare("SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=?").get(key))) {
+      throw new LedgerError(`No ledgers exist for project "${key}".`, { code:"PROJECT_NOT_FOUND",field:"project_key",retry:"after_refresh" });
+    }
+    const kind = args.kind === undefined ? undefined : parseEnum(args.kind,["bug","task"],"kind");
+    if (kind !== "task") requireKnownResolutions(db, args.ledger_id === undefined ? { project_key: key } : { ledger_id: args.ledger_id });
+    const scope = JSON.stringify({ledger_id:args.ledger_id??null,project_key:key??null,kind:kind??null,
+      created_by:args.created_by??null,assigned_to:args.assigned_to??null});
+    let after: [string,string,string] | undefined;
+    let previousFingerprint: string | undefined;
+    if (args.cursor !== undefined) {
+      const decoded=decodeWorkCursor(args.cursor,"remaining_work");
+      if(decoded.scope!==scope)throw new LedgerError("The remaining_work cursor does not match these filters.",{code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
+      if(decoded.fingerprint===undefined)throw new LedgerError("Restart remaining_work without a cursor; this cursor has no membership fingerprint.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+      previousFingerprint=decoded.fingerprint;
+      try {
+        const parsed: unknown = JSON.parse(decoded.after);
+        if (!Array.isArray(parsed) || parsed.length !== 3 || parsed.some(value => typeof value !== "string") || !parsed[0]
+          || (parsed[1] !== "bug" && parsed[1] !== "task")) throw new Error("invalid cursor");
+        after=parsed as [string,string,string];
+      } catch {
+        throw new LedgerError("Invalid remaining_work cursor. Restart without a cursor.", { code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh" });
+      }
+    }
+    const where:string[]=[];const params:unknown[]=[];
+    if(args.ledger_id){where.push("ledger_id=?");params.push(args.ledger_id);}else{where.push("project_key COLLATE BINARY=?");params.push(key);}
+    if(kind){where.push("kind=?");params.push(kind);}
+    if(args.created_by){where.push("created_by=?");params.push(args.created_by);}
+    if(args.assigned_to){
+      const trimmed = args.assigned_to.trim();
+      where.push(trimmed === args.assigned_to ? "assigned_to=?" : "(assigned_to=? OR assigned_to=?)");
+      params.push(args.assigned_to); if (trimmed !== args.assigned_to) params.push(trimmed);
+    }
+    const work=`WITH work AS (
+      SELECT 'bug' AS kind,b.ledger_id,printf('%016d',b.seq) AS sort_id,COALESCE(b.public_id,'B-'||printf('%03d',b.seq)) AS record_id,
+        b.title AS title,b.reporter_actor AS created_by,b.assigned_to AS assigned_to,b.revision AS revision,NULL AS list_id,
+        l.name AS ledger_name,l.project_key,l.repo_path
+      FROM bugs b JOIN ledgers l ON l.id=b.ledger_id
+      WHERE b.resolution='open' AND b.duplicate_of_uid IS NULL AND b.verdict<>'refuted'
+      UNION ALL
+      SELECT 'task',wl.ledger_id,i.id,i.id,i.content,i.created_by,i.assigned_to,NULL,i.list_id,
+        l.name,l.project_key,l.repo_path
+      FROM list_items i JOIN lists wl ON wl.id=i.list_id JOIN ledgers l ON l.id=wl.ledger_id
+      WHERE i.kind='task' AND i.status IS NOT 'done'
+    )`;
+    const baseWhere=where.join(" AND ");
+    const { fingerprint, total }=metadataFingerprint(db.prepare(`${work} SELECT ledger_id,kind,sort_id FROM work WHERE ${baseWhere}
+      ORDER BY ledger_id,kind,sort_id`).raw().iterate(...params) as IterableIterator<unknown[]>);
+    if(previousFingerprint!==undefined&&previousFingerprint!==fingerprint)throw new LedgerError("The matching work records changed. Restart without a cursor.",{
+      code:"CURSOR_STALE",field:"cursor",retry:"after_refresh"});
+    const pageWhere=[...where];const pageParams=[...params];
+    if(after){pageWhere.push("(ledger_id>? OR (ledger_id=? AND (kind>? OR (kind=? AND sort_id>?))))");pageParams.push(after[0],after[0],after[1],after[1],after[2]);}
+    const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);pageParams.push(limit+1);
+    const rows=db.prepare(`${work} SELECT * FROM work WHERE ${pageWhere.join(" AND ")}
+      ORDER BY ledger_id,kind,sort_id LIMIT ?`).all(...pageParams) as Array<{
+        kind:"bug"|"task";ledger_id:string;sort_id:string;record_id:string;title:string;created_by:string;
+        assigned_to:string|null;revision:number|null;list_id:string|null;ledger_name:string;project_key:string;repo_path:string;
+      }>;
+    const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
+    return {scope:{ledger_id:args.ledger_id??null,project_key:key??null},filters:{kind:kind??null,created_by:args.created_by??null,assigned_to:args.assigned_to??null},
+      total,pending_queue_items:pendingQueueItems(db, args.ledger_id === undefined ? { project_key: key! } : { ledger_id: args.ledger_id }),
+      returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:JSON.stringify([last.ledger_id,last.kind,last.sort_id]),fingerprint}):null,
+      records:page.map(({sort_id:_,...row})=>row)};
+  });
+}
+
+// ---------- reopen_ledger ----------
+
+// The inverse of close_ledger: unseal a ledger so normal writes are accepted again.
+// close_ledger is reversible by design, otherwise an audit sealed prematurely could
+// only be edited through the correct_bug override path. Idempotent like close_ledger.
+export function reopenLedger(db: Db, args: { ledger_id: string }) {
+  return immediateTx(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    if (ledger.status === "open") return { ledger_id: ledger.id, status: "open", note: "already open" };
+    db.prepare("UPDATE ledgers SET status = 'open' WHERE id = ?").run(ledger.id);
+    return { ledger_id: ledger.id, status: "open" };
+  });
+}
+
+// ---------- add_bug ----------
+
+export interface ReproductionInput {
+  steps: string[];
+  observed: string;
+  expected: string;
+}
+
+export interface AddBugArgs extends ForceOpts {
+  ledger_id: string;
+  request_id?: string;
+  title: string;
+  location: LocationInput | CapturedLocation;
+  additional_locations?: (LocationInput | CapturedLocation)[];
+  code_path: string;
+  invariant: string;
+  failure: string;
+  evidence: string;
+  reproduction: ReproductionInput;
+  smallest_safe_fix: string;
+  severity: string;
+  confidence: string;
+  categories: string[];
+  tags?: string[];
+  false_positive_risk?: string;
+  possible_duplicate_note?: string;
+  actor_id: string;
+  model?: string;
+  // Initial verdict for a finder that verified before writing: the bug is born
+  // with the verdict already recorded and the reporter as verifier, in the same
+  // transaction as the insert, so no reader can observe a pending state under
+  // the same revision that later carries the verdict.
+  verdict?: string;
+  verdict_rationale?: string;
+  counter_evidence?: string;
+}
+
+interface AddedBugResult {
+  bug_id: string;
+  ledger_id: string;
+  existing_bugs_on_same_file: {
+    bug_id: string; title: string; verdict: string; resolution: string; actionable?: boolean; canonical_bug_ref?: BugRef;
+  }[];
+  existing_bugs_on_same_file_total: number;
+}
+export interface ReportedBugResult extends AddedBugResult {
+  revision: number;
+  status: string;
+  self_verified: boolean;
+  locations: { primary: boolean; path: string; start_line: number; end_line: number; truncated: boolean; metadata_only?: true }[];
+}
+interface InternalBugReceipt {
+  request: WriteRequest;
+  return_receipt_result: true;
+}
+
+/** Prepare raw declared anchors before public report capture changes their shape. */
+export function prepareBugWriteRequest(args: Omit<AddBugArgs, "location" | "additional_locations"> & {
+  location: LocationAnchorInput | CapturedLocation; additional_locations?: (LocationAnchorInput | CapturedLocation)[];
+}): WriteRequest | undefined {
+  if (args.request_id === undefined) return undefined;
+  const locationIntent = (location: LocationAnchorInput | CapturedLocation) => "excerpt" in location
+    ? { path: location.path, start_line: location.start_line, end_line: location.end_line,
+      ...(location.metadata_only ? { metadata_only: true } : {}) } : location;
+  return prepareWriteRequest({ ledger_id: args.ledger_id, operation: "report_bug", actor_id: args.actor_id, request_id: args.request_id,
+    payload: { title: args.title, location: locationIntent(args.location), additional_locations: args.additional_locations?.map(locationIntent),
+      code_path: args.code_path, invariant: args.invariant, failure: args.failure, evidence: args.evidence, reproduction: args.reproduction,
+      smallest_safe_fix: args.smallest_safe_fix, severity: args.severity, confidence: args.confidence, categories: args.categories, tags: args.tags,
+      false_positive_risk: args.false_positive_risk, possible_duplicate_note: args.possible_duplicate_note, model: args.model,
+      verdict: args.verdict, verdict_rationale: args.verdict_rationale, counter_evidence: args.counter_evidence, force: args.force, reason: args.reason } });
+}
+
+function addedBugResult(result: AddedBugResult): AddedBugResult {
+  return { bug_id: result.bug_id, ledger_id: result.ledger_id, existing_bugs_on_same_file: result.existing_bugs_on_same_file,
+    existing_bugs_on_same_file_total: result.existing_bugs_on_same_file_total };
+}
+
+// report_bug resolves and captures locations before calling addBug in the same
+// synchronous call. A CapturedLocation already carries that excerpt, so skip a
+// redundant disk read. Raw LocationInput (direct callers) is captured here.
+function ensureCaptured(projectPath: string, loc: LocationInput | CapturedLocation): CapturedLocation {
+  requireRawText(loc, ["path", "excerpt", "content_hash", "file_hash"]);
+  if ("excerpt" in loc && typeof loc.excerpt === "string") return loc;
+  return validateAndCapture(projectPath, loc);
+}
+
+function canonicalCategories(values: string[]): string[] {
+  const invalid = values.findIndex((value, index) => !Object.hasOwn(values, index) || typeof value !== "string");
+  if (invalid !== -1) {
+    throw new LedgerError("categories must contain only category strings.", {
+      code: "INVALID_CATEGORY", field: "categories", allowed: [...CATEGORIES], extra: { index: invalid },
+    });
+  }
+  return [...new Set(values.map(category => parseEnum(category, CATEGORIES, "category")))].sort();
+}
+
+export function addBug(db: Db, args: AddBugArgs): AddedBugResult;
+export function addBug(db: Db, args: AddBugArgs, internal: InternalBugReceipt): ReportedBugResult;
+export function addBug(db: Db, args: AddBugArgs, internal?: InternalBugReceipt): AddedBugResult | ReportedBugResult {
+  registerLocationPath(db);
+  if (internal && (internal.request.operation !== "report_bug" || internal.request.ledger_id !== args.ledger_id
+    || internal.request.actor_id !== args.actor_id || internal.request.request_id !== args.request_id)) {
+    throw new LedgerError("The prepared report request does not match its write arguments.", { code: "INVALID_REQUEST", field: "request_id" });
+  }
+  const request = internal?.request ?? prepareBugWriteRequest(args);
+  const previous = lookupWriteReceipt<ReportedBugResult>(db, request);
+  if (previous !== undefined) return internal ? previous : addedBugResult(previous);
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["title", "code_path", "invariant", "failure", "evidence", "smallest_safe_fix",
+    "actor_id", "model", "verdict_rationale", "counter_evidence", "false_positive_risk", "possible_duplicate_note", "reason"]);
+  const ledger = request ? getLedger(db, args.ledger_id) : requireOpenLedger(db, args.ledger_id, args);
+  const severity = parseEnum(args.severity, SEVERITIES, "severity");
+  const confidence = parseEnum(args.confidence, CONFIDENCES, "confidence");
+  if (!Array.isArray(args.categories) || args.categories.length === 0) {
+    throw new LedgerError("categories is required and must be non-empty.", {
+      field: "categories", allowed: [...CATEGORIES], example: { categories: ["logic_bug"] },
+    });
+  }
+  // Sort to a canonical order: categories are a set, so reordering the same members must not
+  // read as a change (it would otherwise log a forced edit and bump the revision in editBug).
+  const categories = canonicalCategories(args.categories);
+  for (const f of ["title", "code_path", "invariant", "failure", "evidence", "smallest_safe_fix"] as const) {
+    if (!args[f] || !args[f].trim()) {
+      throw new LedgerError(`${f} is required and must be non-empty.`);
+    }
+  }
+  const repro = args.reproduction;
+  if (!repro || !Array.isArray(repro.steps) || repro.steps.length === 0
+    || repro.steps.findIndex((step, index) => !Object.hasOwn(repro.steps, index) || typeof step !== "string" || !step.trim()) !== -1
+    || typeof repro.observed !== "string" || !repro.observed.trim()
+    || typeof repro.expected !== "string" || !repro.expected.trim()) {
+    throw new LedgerError("reproduction requires non-empty steps, observed, and expected.", {
+      field: "reproduction",
+      example: { reproduction: { steps: ["call f() with null"], observed: "throws", expected: "returns []" } },
+    });
+  }
+  // Same shape rules as editBug's verdict axis: a verdict needs its reasoning in
+  // the same call, and the reasoning fields are verdict satellites, never standalone.
+  // "pending" is not accepted: it is the absence of a verdict, so omit the field.
+  const initialVerdict = args.verdict === undefined
+    ? null
+    : parseEnum(args.verdict, ["confirmed", "partial", "refuted"], "verdict");
+  if (initialVerdict === null && (args.verdict_rationale !== undefined || args.counter_evidence !== undefined)) {
+    throw new LedgerError("verdict_rationale and counter_evidence may be supplied only with verdict.", {
+      code: "INVALID_VERDICT_METADATA",
+      field: "verdict_rationale",
+    });
+  }
+  if (initialVerdict !== null && (!args.verdict_rationale?.trim() || !args.counter_evidence?.trim())) {
+    throw new LedgerError(
+      "An initial verdict requires verdict_rationale and counter_evidence in the same call. A verdict with no recorded reasoning serves no later reader.",
+      {
+        code: "INVALID_VERDICT",
+        example: { verdict: "confirmed", verdict_rationale: "<why this verdict>", counter_evidence: "<what was considered against it>" },
+      },
+    );
+  }
+  // File I/O stays outside the transaction: never hold the write lock during reads
+  // from disk. A pre-captured location (from report_bug) is trusted as-is, removing
+  // the redundant second read on the hottest write path.
+  let primary: CapturedLocation, additionals: CapturedLocation[];
+  try {
+    primary = ensureCaptured(ledger.repo_path, args.location);
+    additionals = (args.additional_locations ?? []).map((location) => ensureCaptured(ledger.repo_path, location));
+  } catch (error) {
+    const completed = lookupWriteReceipt<ReportedBugResult>(db, request);
+    if (completed !== undefined) return internal ? completed : addedBugResult(completed);
+    throw error;
+  }
+
+  const result = executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    requireOpenLedger(db, args.ledger_id, args); // re-check under the write lock
+    const seq = nextBugSeq(db, ledger.id);
+    db.prepare(`
+      INSERT INTO bugs (ledger_id, seq, title, code_path, invariant, failure, evidence, reproduction, smallest_safe_fix,
+        severity, confidence, categories, tags, false_positive_risk, possible_duplicate_note,
+        reporter_actor, reporter_model, created_at,
+        verdict, verdict_rationale, counter_evidence, verifier_actor, verified_at, uid, public_id)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      ledger.id, seq, args.title, args.code_path, args.invariant, args.failure, args.evidence,
+      stringifyJsonValue(repro, "reproduction"), args.smallest_safe_fix, severity, confidence,
+      JSON.stringify(categories), JSON.stringify(canonicalTags(args.tags ?? [])),
+      args.false_positive_risk ?? null, args.possible_duplicate_note ?? null,
+      args.actor_id, args.model ?? null, nowIso(),
+      initialVerdict ?? "pending",
+      initialVerdict ? args.verdict_rationale! : null,
+      initialVerdict ? args.counter_evidence! : null,
+      initialVerdict ? args.actor_id : null,
+      initialVerdict ? nowIso() : null,
+      `bug:${ledger.id}:${seq}`,
+      ledger.bug_prefix === null ? null : `B-${ledger.bug_prefix}-${String(seq).padStart(3, "0")}`,
+    );
+    // Drop exact-duplicate ranges: the same (path, start_line, end_line) never needs storing
+    // twice (a repeated submission, or a real path and a symlink alias resolving to one file).
+    // Primary is first so it always survives; idx is reassigned contiguously below.
+    const locs = dedupeLocations([primary, ...additionals]);
+    const stmt = db.prepare("INSERT INTO bug_locations (ledger_id, bug_seq, idx, path, start_line, end_line, excerpt, truncated, content_hash, file_hash, metadata_only) VALUES (?,?,?,?,?,?,?,?,?,?,?)");
+    locs.forEach((l, i) => stmt.run(ledger.id, seq, i, l.path, l.start_line, l.end_line, l.excerpt, l.truncated ? 1 : 0,
+      l.content_hash, l.file_hash ?? null, l.metadata_only ? 1 : 0));
+    // Spec: every forced write is logged with its reason. A forced add (e.g.
+    // past a sealed ledger) must leave a trace beyond the row itself.
+    if (args.force) logEdit(db, ledger.id, seq, args.actor_id, "created", null, "forced", args);
+    // Build all database-dependent response fields before committing. A hint
+    // or public-ID lookup failure must roll back the report, not invite a retry
+    // after a successful insert.
+
+    // Passive dedup hint: existing bugs on the same file, with verdict and
+    // resolution shown so a finder about to re-report a refuted claim sees it.
+    // Capped: a hotspot file in a large ledger must not inflate every report
+    // response; the total tells the finder how much the list omits.
+    // Page and count separately so a hotspot file with many prior bugs does not materialize
+    // every match on each report: LIMIT fetches only the shown rows, COUNT(DISTINCT) the total.
+    const hint = db.prepare(`
+      SELECT DISTINCT b.seq, b.title, b.verdict, b.resolution, b.duplicate_of_uid FROM bugs b
+      JOIN bug_locations l ON l.ledger_id = b.ledger_id AND l.bug_seq = b.seq
+      WHERE b.ledger_id = ? AND ledger_absolute_location(?,l.path) = ? AND b.seq != ? ORDER BY b.seq LIMIT ?
+    `).all(ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq, SAME_FILE_HINT_CAP) as Pick<BugRow, "seq" | "title" | "verdict" | "resolution" | "duplicate_of_uid">[];
+    const hintTotal = (db.prepare(`
+      SELECT COUNT(*) AS c FROM (
+        SELECT DISTINCT b.seq FROM bugs b
+        JOIN bug_locations l ON l.ledger_id = b.ledger_id AND l.bug_seq = b.seq
+        WHERE b.ledger_id = ? AND ledger_absolute_location(?,l.path) = ? AND b.seq != ?
+      )
+    `).get(ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq) as { c: number }).c;
+
+    const reportedId = publicBugId(db, ledger.id, seq);
+    const hints: AddedBugResult["existing_bugs_on_same_file"] = [];
+    let resolveCanonical: CanonicalResolver | undefined;
+    for (const h of hint) {
+      // Corrupt historical hints must not invalidate the new report's response.
+      if (typeof h.title !== "string" || /[\uD800-\uDFFF]/u.test(h.title)
+        || !VERDICTS.some(verdict => verdict === h.verdict) || !RESOLUTIONS.some(resolution => resolution === h.resolution)
+        || !Number.isSafeInteger(h.seq) || h.seq < 1) continue;
+      const legacyId = formatBugId(h.seq), bugId = publicBugId(db, ledger.id, h.seq);
+      if (typeof bugId !== "string" || (bugId !== legacyId && !isCanonicalPublicBugId(bugId))) continue;
+      let canonical: BugRef | undefined;
+      if (h.duplicate_of_uid != null) {
+        try { canonical = (resolveCanonical ??= makeCanonicalResolver(db))(h.duplicate_of_uid).ref; }
+        catch (error) {
+          if (error instanceof LedgerError && error.code === "DUPLICATE_GRAPH_INVALID") continue;
+          throw error;
+        }
+      }
+      hints.push({ bug_id: bugId, title: h.title, verdict: h.verdict, resolution: h.resolution,
+        ...(canonical ? { actionable: false, canonical_bug_ref: canonical } : {}) });
+    }
+    const added = {
+      bug_id: reportedId,
+      ledger_id: ledger.id,
+      existing_bugs_on_same_file: hints,
+      existing_bugs_on_same_file_total: hintTotal,
+    };
+    if (!request) return added;
+    const status = initialVerdict ?? "pending";
+    return { ...added, revision: 1, status, self_verified: status !== "pending",
+      locations: locs.map((location, index) => ({ primary: index === 0, path: location.path, start_line: location.start_line,
+        end_line: location.end_line, truncated: location.truncated,
+        ...(location.metadata_only ? { metadata_only: true as const } : {}) })) };
+  }));
+  return internal ? result as ReportedBugResult : addedBugResult(result);
+}
+
+// ---------- list_bugs ----------
+
+interface ListBugsArgs {
+  ledger_id: string;
+  severity?: string;
+  confidence?: string;
+  verdict?: string;
+  resolution?: string;
+  category?: string;
+  tag?: string;
+  title_fragment?: string;
+  file?: string;
+  is_duplicate?: boolean;
+  self_verified?: boolean;
+  actionable_only?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+
+interface ListCursor {
+  version: 1;
+  ledger_id: string;
+  scope: string;
+  before_seq: number;
+}
+
+function encodeListCursor(cursor: ListCursor): string {
+  return encodeBoundedCursor(cursor);
+}
+
+function decodeListCursor(input: string): ListCursor {
+  try {
+    const parsed = JSON.parse(Buffer.from(input, "base64url").toString("utf8")) as Partial<ListCursor>;
+    if (
+      !parsed || Array.isArray(parsed) || parsed.version !== 1 ||
+      typeof parsed.ledger_id !== "string" ||
+      typeof parsed.scope !== "string" ||
+      !Number.isSafeInteger(parsed.before_seq) ||
+      (parsed.before_seq as number) < 1
+    ) {
+      throw new Error("invalid shape");
+    }
+    return parsed as ListCursor;
+  } catch {
+    throw new LedgerError("Invalid list_bugs cursor. Use the next_cursor returned by the previous page.", {
+      code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+    });
+  }
+}
+
+export function listBugs(db: Db, args: ListBugsArgs) {
+  // Existing file aliases require filesystem canonicalization. Resolve them
+  // before opening the read transaction so filesystem I/O never pins a WAL read.
+  const repoPath = args.file === undefined ? undefined : getLedger(db, args.ledger_id).repo_path;
+  const fileFallback = args.file === undefined ? undefined : normalizeFilterPath(repoPath!, args.file);
+  const fileExact = args.file === undefined ? undefined : exactProjectPath(repoPath!, args.file);
+  if (args.file !== undefined) registerLocationPath(db);
+  return readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    const exactAbsolute = fileExact === undefined ? undefined : resolve(ledger.repo_path, fileExact);
+    const file = exactAbsolute !== undefined && db.prepare("SELECT 1 FROM bug_locations WHERE ledger_id=? AND ledger_absolute_location(?,path)=? LIMIT 1")
+      .get(ledger.id, ledger.repo_path, exactAbsolute) ? exactAbsolute
+      : fileFallback === undefined ? undefined : resolve(ledger.repo_path, fileFallback);
+    // An explicit filter that contradicts the actionable predicate (refuted,
+    // duplicates, non-open resolutions) overrides the actionable_only DEFAULT:
+    // the caller's explicit intent beats the implicit default. An explicit
+    // actionable_only=true is honored even against such filters.
+    let actionableOnly = args.actionable_only !== false;
+    if (args.actionable_only === undefined) {
+      const contradicts =
+        (args.verdict !== undefined && normalizeEnum(args.verdict) === "refuted") ||
+        args.is_duplicate === true ||
+        (args.resolution !== undefined && normalizeEnum(args.resolution) !== "open");
+      if (contradicts) actionableOnly = false;
+    }
+    const severity = args.severity ? parseEnum(args.severity, SEVERITIES, "severity") : undefined;
+    const confidence = args.confidence ? parseEnum(args.confidence, CONFIDENCES, "confidence") : undefined;
+    const verdict = args.verdict ? parseEnum(args.verdict, VERDICTS, "verdict") : undefined;
+    const resolution = args.resolution ? parseEnum(args.resolution, RESOLUTIONS, "resolution") : undefined;
+    const category = args.category ? parseEnum(args.category, CATEGORIES, "category") : undefined;
+    const tag = args.tag === undefined ? undefined : canonicalTags([args.tag])[0];
+    const titleFragment = args.title_fragment?.toLowerCase();
+    const matchesTitle = titleFragment === undefined ? undefined : textMatcher(titleFragment);
+    const cursorScope = JSON.stringify({
+      actionable_only: actionableOnly,
+      severity: severity ?? null,
+      confidence: confidence ?? null,
+      verdict: verdict ?? null,
+      resolution: resolution ?? null,
+      category: category ?? null,
+      tag: tag ?? null,
+      title_fragment: titleFragment ?? null,
+      file: file ?? null,
+      is_duplicate: args.is_duplicate ?? null,
+      self_verified: args.self_verified ?? null,
+    });
+
+    // Normalize legacy tag spellings within SQLite. Title matching
+    // remains a JavaScript residual because SQLite LOWER only folds ASCII.
+    const where: string[] = ["ledger_id = ?"];
+    const whereParams: (string | number)[] = [ledger.id];
+    if (actionableOnly) where.push("resolution = 'open' AND verdict != 'refuted' AND duplicate_of_uid IS NULL");
+    if (severity) { where.push("severity = ?"); whereParams.push(severity); }
+    if (confidence) { where.push("confidence = ?"); whereParams.push(confidence); }
+    if (verdict) { where.push("verdict = ?"); whereParams.push(verdict); }
+    if (resolution) { where.push("resolution = ?"); whereParams.push(resolution); }
+    if (args.is_duplicate !== undefined) where.push(args.is_duplicate ? "duplicate_of_uid IS NOT NULL" : "duplicate_of_uid IS NULL");
+    // self_verified: the verifier is the same actor that reported the bug (true), or
+    // the complement (false): still pending, or verified by a different actor. A pure
+    // column comparison, so it pushes into SQL. reporter_actor is NOT NULL by schema;
+    // verifier_actor stays NULL until a verdict is recorded.
+    if (args.self_verified !== undefined) {
+      where.push(args.self_verified
+        ? "(verifier_actor IS NOT NULL AND verifier_actor COLLATE BINARY = reporter_actor)"
+        : "(verifier_actor IS NULL OR verifier_actor COLLATE BINARY != reporter_actor)");
+    }
+    if (file) { where.push("seq IN (SELECT bug_seq FROM bug_locations WHERE ledger_id = ? AND ledger_absolute_location(?,path) = ?)"); whereParams.push(ledger.id, ledger.repo_path, file); }
+    if (category || tag) {
+      const fields = [...(category ? ["categories"] : []), ...(tag ? ["tags"] : [])];
+      for (const row of db.prepare(`SELECT seq,public_id,${fields.join(",")} FROM bugs WHERE ${where.join(" AND ")}`)
+        .iterate(...whereParams) as IterableIterator<{ seq: number; public_id: string | null; categories?: string; tags?: string }>) {
+        const identity = { ledger_id: ledger.id, bug_id: row.public_id ?? formatBugId(row.seq) };
+        if (category) validateFilterArray(row.categories!, "categories", identity);
+        if (tag) validateFilterArray(row.tags!, "tags", identity);
+      }
+    }
+    if (category) { where.push("EXISTS (SELECT 1 FROM json_each(categories) WHERE type='text' AND ledger_normalize_tag(value) = ?)"); whereParams.push(category); }
+    if (tag) { where.push("EXISTS (SELECT 1 FROM json_each(tags) WHERE type='text' AND ledger_normalize_tag(value) = ?)"); whereParams.push(tag); }
+    const whereSql = where.join(" AND ");
+
+    let beforeSeq: number | undefined;
+    if (args.cursor !== undefined) {
+      const cursor = decodeListCursor(args.cursor);
+      if (cursor.ledger_id !== ledger.id || cursor.scope !== cursorScope) {
+        throw new LedgerError("The list_bugs cursor does not match this ledger or filter set. Start a new page without a cursor.", {
+          code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
+        });
+      }
+      beforeSeq = cursor.before_seq;
+    }
+    const limit = boundedReadLimit(args.limit, LIST_LIMIT_DEFAULT);
+
+    // total is the filtered count BEFORE the cursor, matching the prior contract.
+    // A title residual still scans every narrowed title for an exact total, but
+    // only hydrates summaries for one page plus the lookahead row.
+    let total: number;
+    let fetched: SummaryRow[];
+    if (titleFragment === undefined) {
+      total = (db.prepare(`SELECT COUNT(*) AS c FROM bugs WHERE ${whereSql}`).get(...whereParams) as { c: number }).c;
+      const pageParams: (string | number)[] = [...whereParams];
+      let pageSql = `SELECT ${SUMMARY_COLUMNS} FROM bugs WHERE ${whereSql}`;
+      if (beforeSeq !== undefined) { pageSql += " AND seq < ?"; pageParams.push(beforeSeq); }
+      pageSql += " ORDER BY seq DESC LIMIT ?";
+      pageParams.push(limit + 1);
+      fetched = db.prepare(pageSql).all(...pageParams) as SummaryRow[];
+    } else {
+      total = 0;
+      const candidateSeqs: number[] = [];
+      const candidates = db.prepare(`SELECT seq,title FROM bugs WHERE ${whereSql} ORDER BY seq DESC`);
+      for (const candidate of candidates.iterate(...whereParams) as IterableIterator<Pick<SummaryRow, "seq" | "title">>) {
+        if (!matchesTitle!(candidate.title)) continue;
+        total += 1;
+        if ((beforeSeq === undefined || candidate.seq < beforeSeq) && candidateSeqs.length < limit + 1) {
+          candidateSeqs.push(candidate.seq);
+        }
+      }
+      fetched = candidateSeqs.length === 0 ? [] : db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM bugs
+        WHERE ledger_id=? AND seq IN (${candidateSeqs.map(() => "?").join(",")}) ORDER BY seq DESC`)
+        .all(ledger.id, ...candidateSeqs) as SummaryRow[];
+    }
+    const hasNext = fetched.length > limit;
+    const page = fetched.slice(0, limit);
+    const nextCursor = hasNext && page.length > 0
+      ? encodeListCursor({
+          version: 1,
+          ledger_id: ledger.id,
+          scope: cursorScope,
+          before_seq: page[page.length - 1].seq,
+        })
+      : null;
+
+    // Only the page's primary paths are needed; loading every primary location in
+    // the ledger made each list_bugs call O(ledger size) regardless of page size.
+    const primaryPaths = new Map<number, string>();
+    if (page.length > 0) {
+      const placeholders = page.map(() => "?").join(",");
+      const rows = db.prepare(
+        `SELECT bug_seq, path FROM bug_locations WHERE ledger_id = ? AND idx = 0 AND bug_seq IN (${placeholders})`,
+      ).all(ledger.id, ...page.map((b) => b.seq)) as { bug_seq: number; path: string }[];
+      for (const r of rows) primaryPaths.set(r.bug_seq, r.path);
+    }
+    const resolveCanonical = makeCanonicalResolver(db);
+
+    return {
+      total,
+      returned: page.length,
+      next_cursor: nextCursor,
+      // Echo the EFFECTIVE actionable filter: it defaults to true, so without this a
+      // caller that never passed the flag reads a filtered total as the ledger size.
+      actionable_only: actionableOnly,
+      bugs: page.map((b) => {
+        const identity = { ledger_id: args.ledger_id, bug_id: b.public_id ?? formatBugId(b.seq) };
+        return {
+        bug_id: identity.bug_id,
+        revision: b.revision,
+        title: b.title,
+        file: primaryPaths.get(b.seq) ?? null,
+        severity: b.severity,
+        ...(b.original_severity && b.original_severity !== b.severity ? { original_severity: b.original_severity } : {}),
+        confidence: b.confidence,
+        verdict: b.verdict,
+        resolution: b.resolution,
+        self_verified: b.verifier_actor != null && b.verifier_actor === b.reporter_actor,
+        categories: parseJsonArray(b.categories, "categories", identity),
+        tags: parseJsonArray(b.tags, "tags", identity),
+        ...(b.duplicate_of_uid != null ? { canonical_bug_ref: resolveCanonical(b.uid).ref } : {}),
+      }; }),
+    };
+  });
+}
+
+// ---------- get_bug / get_bugs_batch ----------
+
+interface BugRelated {
+  locs: { idx: number; path: string; start_line: number; end_line: number; excerpt?: string; truncated: number; content_hash: string; file_hash: string | null; metadata_only: number }[];
+  // Absent (not empty) when the caller opted out with include_notes=false; the
+  // record then omits the key entirely rather than claiming there are no notes.
+  notes?: { created_at: string; actor: string; text: string }[];
+  history?: { at: string; actor: string; field: string; old_value: string | null; new_value: string | null; forced: number; reason: string | null }[];
+}
+
+interface BugRecordDraft {
+  ledger: LedgerRow;
+  bug: BugRow;
+  related: BugRelated;
+  bugId: string;
+  canonicalDuplicateRef: BugRef | null;
+  includeExcerpts: boolean;
+}
+
+type DriftReader = (location: BugRelated["locs"][number]) => ReturnType<typeof detectDrift>;
+
+function storedLineCoordinate(value: unknown, field: "start_line" | "end_line", identity: Record<string, unknown>): number {
+  if (typeof value !== "number" || !Number.isFinite(value)
+    || value < Number.MIN_SAFE_INTEGER || value > Number.MAX_SAFE_INTEGER) {
+    throw new LedgerError("Stored line coordinate is not a finite number within the supported range.", {
+      code: "INVALID_STORED_LOCATION", field, retry: "manual_decision", extra: identity,
+    });
+  }
+  return value;
+}
+
+function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (location: BugRelated["locs"][number]) => string | null = () => null): Record<string, unknown> {
+  const { ledger, bug: b, related, includeExcerpts } = draft;
+  const record: Record<string, unknown> = {
+    bug_id: draft.bugId,
+    ledger_id: ledger.id,
+    title: b.title,
+    locations: related.locs.map((l) => {
+      const identity = { ledger_id: ledger.id, bug_id: draft.bugId, path: l.path, location_idx: l.idx };
+      const startLine = storedLineCoordinate(l.start_line, "start_line", identity);
+      const endLine = storedLineCoordinate(l.end_line, "end_line", identity);
+      if (l.truncated !== 0 && l.truncated !== 1) {
+        throw new LedgerError("The bug location has an invalid stored truncation flag.", {
+          code: "INVALID_STORED_DATA", field: "truncated", retry: "manual_decision", extra: identity,
+        });
+      }
+      const metadataOnly = l.metadata_only === 1;
+      const drift = metadataOnly ? "unavailable" : driftFor(l);
+      const currentHash = metadataOnly ? null : hashFor(l);
+      return {
+      primary: l.idx === 0,
+      path: l.path,
+      absolute_path: resolve(ledger.repo_path, l.path),
+      start_line: startLine,
+      end_line: endLine,
+      // Excerpts are usually the bulk of a record; a triage read drops them to fit
+      // more bugs under the size budget. Drift hashes the live file, independently
+      // of this stored excerpt, unless the caller disabled current-file checks.
+      ...(metadataOnly ? { metadata_only: true } : includeExcerpts ? { excerpt: l.excerpt } : {}),
+      truncated: l.truncated === 1,
+      drift,
+      reported_file_sha256: l.file_hash,
+      current_file_sha256: currentHash,
+      file_changed: l.file_hash !== null && currentHash !== null ? l.file_hash !== currentHash : null,
+    }; }),
+    evidence: b.evidence,
+    revision: b.revision,
+    code_path: b.code_path,
+    invariant: b.invariant,
+    failure: b.failure,
+    reproduction: parseStoredJson(b.reproduction, "reproduction", { ledger_id: ledger.id, bug_id: draft.bugId }),
+    smallest_safe_fix: b.smallest_safe_fix,
+    severity: b.severity,
+    ...(b.original_severity && b.original_severity !== b.severity ? { original_severity: b.original_severity } : {}),
+    confidence: b.confidence,
+    categories: parseJsonArray(b.categories, "categories", { ledger_id: ledger.id, bug_id: draft.bugId }),
+    tags: parseJsonArray(b.tags, "tags", { ledger_id: ledger.id, bug_id: draft.bugId }),
+    assigned_to: b.assigned_to,
+    work_state: b.work_state,
+    blocking_reason: b.blocking_reason,
+    false_positive_risk: b.false_positive_risk,
+    possible_duplicate_note: b.possible_duplicate_note,
+    reporter: { actor_id: b.reporter_actor, model: b.reporter_model },
+    created_at: b.created_at,
+    verdict: b.verdict,
+    verdict_rationale: b.verdict_rationale,
+    counter_evidence: b.counter_evidence,
+    verifier: b.verifier_actor === null && b.verified_at === null ? null
+      : { actor_id: b.verifier_actor, at: b.verified_at },
+    self_verified: b.verifier_actor != null && b.verifier_actor === b.reporter_actor,
+    resolution: b.resolution,
+    commit_hash: b.commit_hash,
+    resolution_reason: b.resolution_reason,
+    resolver: b.resolver_actor === null && b.resolved_at === null ? null
+      : { actor_id: b.resolver_actor, at: b.resolved_at },
+    duplicate_of: draft.canonicalDuplicateRef,
+    ...(related.notes ? { notes: related.notes } : {}),
+  };
+  if (related.history) record.history = related.history.map(entry => entry.field === "duplicate_of" ? { ...entry, legacy_reference: true } : entry);
+  return record;
+}
+
+interface BugViewOpts {
+  include_history?: boolean;
+  include_excerpts?: boolean;
+  include_notes?: boolean;
+  check_files?: boolean;
+}
+
+function prepareBugDraftReader(
+  db: Db,
+  ledger: LedgerRow,
+  view: BugViewOpts,
+  resolveCanonical: CanonicalResolver,
+): (bug: BugRow) => BugRecordDraft {
+  const includeExcerpts = view.include_excerpts !== false;
+  const locationColumns = includeExcerpts
+    ? "idx, path, start_line, end_line, excerpt, truncated, content_hash, file_hash, metadata_only"
+    : "idx, path, start_line, end_line, truncated, content_hash, file_hash, metadata_only";
+  const locations = db.prepare(
+    `SELECT ${locationColumns} FROM bug_locations WHERE ledger_id = ? AND bug_seq = ? ORDER BY idx`,
+  );
+  if (view.include_notes !== false || view.include_history === true) registerTimestampSortKey(db);
+  const notes = view.include_notes !== false
+    ? db.prepare(`SELECT created_at, actor, text FROM bug_notes WHERE ledger_id = ? AND bug_seq = ?
+      ORDER BY ${CREATED_AT_INSTANT}, ${CREATED_AT_FALLBACK}, rowid`)
+    : null;
+  const history = view.include_history === true
+    ? db.prepare(`SELECT at, actor, field, old_value, new_value, forced, reason FROM edit_log WHERE ledger_id = ? AND bug_seq = ?
+      ORDER BY ledger_timestamp_sort_key(at), CASE WHEN ledger_timestamp_sort_key(at) = ${UNKNOWN_TIMESTAMP_SORT_KEY} THEN at ELSE '' END, ${editLogRowid(db)}`)
+    : null;
+
+  return (bug: BugRow): BugRecordDraft => {
+    const related: BugRelated = {
+      locs: locations.all(ledger.id, bug.seq) as BugRelated["locs"],
+    };
+    if (notes) related.notes = notes.all(ledger.id, bug.seq) as BugRelated["notes"];
+    if (history) related.history = history.all(ledger.id, bug.seq) as NonNullable<BugRelated["history"]>;
+    return {
+      ledger,
+      bug,
+      related,
+      bugId: bug.public_id ?? formatBugId(bug.seq),
+      canonicalDuplicateRef: bug.duplicate_of_uid == null ? null : resolveCanonical(bug.uid).ref,
+      includeExcerpts,
+    };
+  };
+}
+
+function renderBugRecord(draft: BugRecordDraft, cache: DriftCache, checkFiles: boolean): Record<string, unknown> {
+  if (!checkFiles) return buildBugRecord(draft, () => "unavailable");
+  return buildBugRecord(draft, (location) => detectDrift(draft.ledger.repo_path, location, cache),
+    (location) => getCurrentFileHash(draft.ledger.repo_path, location.path, cache));
+}
+
+function minimumBugRecordSize(draft: BugRecordDraft): number {
+  // "drifted" is the shortest possible drift value. If this lower-bound record
+  // does not fit, no filesystem result could make the record fit.
+  return JSON.stringify(buildBugRecord(draft, () => "drifted")).length;
+}
+
+function validateBugIds(db: Db, ledgerId: string, seqs: number[]): Map<number, string> {
+  if (seqs.length === 0) return new Map();
+  const placeholders = seqs.map(() => "?").join(",");
+  const found = new Map((db.prepare(
+    `SELECT seq,public_id FROM bugs WHERE ledger_id = ? AND seq IN (${placeholders})`,
+  ).all(ledgerId, ...seqs) as { seq: number; public_id: string | null }[])
+    .map(row => [row.seq, row.public_id ?? formatBugId(row.seq)]));
+  for (const seq of seqs) {
+    if (!found.has(seq)) getBugRow(db, ledgerId, seq);
+  }
+  return found;
+}
+
+function readBugDraft(db: Db, ledger: LedgerRow, seq: number, view: BugViewOpts): BugRecordDraft {
+  const resolveCanonical = makeCanonicalResolver(db);
+  const readDraft = prepareBugDraftReader(db, ledger, view, resolveCanonical);
+  return readDraft(getBugRow(db, ledger.id, seq));
+}
+
+export function getBug(db: Db, args: { ledger_id: string; bug_id: string } & BugViewOpts) {
+  const draft = readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    const seq = resolveBugSeq(db, ledger.id, args.bug_id);
+    return readBugDraft(db, ledger, seq, args);
+  });
+  // Share the bounded drift cache across locations, reusing consecutive file
+  // bodies and retaining first-read hashes when an evicted file is revisited.
+  return renderBugRecord(draft, makeDriftCache(), args.check_files !== false);
+}
+
+export function getBugsBatch(db: Db, args: { ledger_id: string; bug_ids: string[]; max_chars?: number } & BugViewOpts) {
+  const cap = BATCH_CAP;
+  if (args.bug_ids.length > cap) {
+    throw new LedgerError(
+      `Requested ${args.bug_ids.length} bugs; the cap is ${cap}. Chunk the request into batches of at most ${cap} ids.`,
+      { extra: { cap, requested: args.bug_ids.length } },
+    );
+  }
+  const maxChars = boundedReadLimit(args.max_chars, GET_BUGS_MAX_CHARS, "max_chars", Number.MAX_SAFE_INTEGER);
+  const snapshot = readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    const seqs = args.bug_ids.map((id) => resolveBugSeq(db, ledger.id, id));
+    const distinct = [...new Set(seqs)];
+    // Validate the complete request before the budget can stop related-row reads.
+    // A missing id in the omitted tail must still produce BUG_NOT_FOUND.
+    const publicIds = validateBugIds(db, ledger.id, distinct);
+    const bug = db.prepare("SELECT * FROM bugs WHERE ledger_id = ? AND seq = ?");
+    const readDraft = prepareBugDraftReader(db, ledger, args, makeCanonicalResolver(db));
+    const drafts: BugRecordDraft[] = [];
+    const omitted: string[] = [];
+    let minimumUsed = 0;
+    let bounded = false;
+    for (const seq of distinct) {
+      if (bounded) {
+        omitted.push(publicIds.get(seq)!);
+        continue;
+      }
+      const row = bug.get(ledger.id, seq) as BugRow;
+      const draft = readDraft(row);
+      const size = minimumBugRecordSize(draft);
+      if (drafts.length > 0 && minimumUsed + size > maxChars) {
+        bounded = true;
+        omitted.push(publicIds.get(seq)!);
+      } else {
+        drafts.push(draft);
+        minimumUsed += size;
+      }
+    }
+    return { drafts, omitted };
+  });
+
+  const cache = makeDriftCache();
+  const bugs: Record<string, unknown>[] = [];
+  let used = 0;
+  for (let i = 0; i < snapshot.drafts.length; i++) {
+    const draft = snapshot.drafts[i];
+    const record = renderBugRecord(draft, cache, args.check_files !== false);
+    const size = JSON.stringify(record).length;
+    // Always return at least the first record, even if it alone exceeds the budget;
+    // otherwise a single oversized bug could never be fetched. Once the budget is
+    // hit, omit the contiguous tail so the caller can re-request it as one page.
+    if (bugs.length > 0 && used + size > maxChars) {
+      return {
+        bugs,
+        omitted: [
+          ...snapshot.drafts.slice(i).map(draft => draft.bugId),
+          ...snapshot.omitted,
+        ],
+      };
+    }
+    bugs.push(record);
+    used += size;
+  }
+  return { bugs, omitted: snapshot.omitted };
+}
+
+export function getBugsByReference(db: Db, args: {
+  references: { ledger_id: string; bug_id: string }[];
+  max_chars?: number;
+} & BugViewOpts) {
+  if (!Array.isArray(args?.references) || args.references.length < 1 || args.references.length > BATCH_CAP) {
+    throw new LedgerError(`references must contain between 1 and ${BATCH_CAP} ledger/bug addresses.`, {
+      code: "INVALID_REFERENCES", field: "references", extra: { cap: BATCH_CAP },
+    });
+  }
+  for (const [index, reference] of args.references.entries()) {
+    if (!reference || typeof reference !== "object" || Array.isArray(reference)
+      || typeof reference.ledger_id !== "string" || !reference.ledger_id.trim() || reference.ledger_id.length > MAX_FIELD_CHARS
+      || typeof reference.bug_id !== "string" || reference.bug_id.length > MAX_FIELD_CHARS) {
+      throw new LedgerError("Each reference requires a nonblank ledger_id and a bug_id string.", {
+        code: "INVALID_REFERENCES", field: "references", extra: { index },
+      });
+    }
+    if (!isBugReference(reference.bug_id)) {
+      throw new LedgerError("Use a complete returned bug_id, including its audit prefix when present.", {
+        code: "INVALID_BUG_ID", field: "bug_id", extra: { index }, example: { bug_id: "B-REVIEW-OCT25-001" },
+      });
+    }
+  }
+  for (const field of ["include_history", "include_excerpts", "include_notes", "check_files"] as const) {
+    if (args[field] !== undefined && typeof args[field] !== "boolean") {
+      throw new LedgerError(`${field} must be a boolean.`, { code: "INVALID_FIELD", field });
+    }
+  }
+  const maxChars = boundedReadLimit(args.max_chars, GET_BUGS_MAX_CHARS, "max_chars", Number.MAX_SAFE_INTEGER);
+  type Reference = { ledger_id: string; bug_id: string };
+  type LookupError = Reference & { code: string; error: string; retry: LedgerError["retry"]; field?: string; current_ledger_id?: string; current_bug_id?: string };
+  const snapshot = readSnapshot(db, () => {
+    const ledgers = new Map<string, LedgerRow>();
+    const readers = new Map<string, ReturnType<typeof prepareBugDraftReader>>();
+    const resolveCanonical = makeCanonicalResolver(db);
+    const seenInputs = new Set<string>(), seenBugs = new Set<string>();
+    const drafts: BugRecordDraft[] = [], errors: LookupError[] = [], omitted: Reference[] = [];
+    let omittedBug: Statement<[string, number], Pick<BugRow, "seq" | "public_id" | "reproduction" | "categories" | "tags">> | undefined;
+    let minimumUsed = 0, bounded = false;
+    for (const reference of args.references) {
+      const inputKey = JSON.stringify([reference.ledger_id, reference.bug_id]);
+      if (seenInputs.has(inputKey)) continue;
+      seenInputs.add(inputKey);
+      let ledger: LedgerRow, row: BugRow;
+      try {
+        ledger = ledgers.get(reference.ledger_id) ?? getLedger(db, reference.ledger_id);
+        ledgers.set(ledger.id, ledger);
+        const seq = resolveBugSeq(db, ledger.id, reference.bug_id);
+        const identity = JSON.stringify([ledger.id, seq]);
+        if (seenBugs.has(identity)) continue;
+        if (bounded) {
+          omittedBug ??= db.prepare("SELECT seq,public_id,reproduction,categories,tags FROM bugs WHERE ledger_id = ? AND seq = ?");
+          const tail = omittedBug.get(ledger.id, seq) ?? getBugRow(db, ledger.id, seq);
+          const address = { ledger_id: ledger.id, bug_id: tail.public_id ?? formatBugId(tail.seq) };
+          parseStoredJson(tail.reproduction, "reproduction", address);
+          parseJsonArray(tail.categories, "categories", address);
+          parseJsonArray(tail.tags, "tags", address);
+          seenBugs.add(identity);
+          omitted.push(address);
+          continue;
+        }
+        row = getBugRow(db, ledger.id, seq);
+        seenBugs.add(identity);
+      } catch (error) {
+        if (!(error instanceof LedgerError) || !["LEDGER_NOT_FOUND", "BUG_NOT_FOUND", "BUG_MOVED", "BUG_WRONG_LEDGER"].includes(error.code)) throw error;
+        errors.push({ ledger_id: reference.ledger_id, bug_id: reference.bug_id, code: error.code, error: error.message, retry: error.retry,
+          ...(error.field === undefined ? {} : { field: error.field }),
+          ...(typeof error.extra?.current_ledger_id === "string" ? { current_ledger_id: error.extra.current_ledger_id } : {}),
+          ...(typeof error.extra?.current_bug_id === "string" ? { current_bug_id: error.extra.current_bug_id } : {}),
+        });
+        continue;
+      }
+      const address = { ledger_id: ledger.id, bug_id: row.public_id ?? formatBugId(row.seq) };
+      let readDraft = readers.get(ledger.id);
+      if (!readDraft) {
+        readDraft = prepareBugDraftReader(db, ledger, args, resolveCanonical);
+        readers.set(ledger.id, readDraft);
+      }
+      const draft = readDraft(row), size = minimumBugRecordSize(draft);
+      if (drafts.length > 0 && minimumUsed + size > maxChars) {
+        bounded = true;
+        omitted.push(address);
+      } else {
+        drafts.push(draft);
+        minimumUsed += size;
+      }
+    }
+    return { drafts, errors, omitted };
+  });
+  const caches = new Map<string, DriftCache>(), bugs: Record<string, unknown>[] = [];
+  let activeCache: DriftCache | undefined;
+  let used = 0;
+  for (let index = 0; index < snapshot.drafts.length; index++) {
+    const draft = snapshot.drafts[index];
+    let cache = caches.get(draft.ledger.repo_path);
+    if (!cache) { cache = makeDriftCache(); caches.set(draft.ledger.repo_path, cache); }
+    if (activeCache && activeCache !== cache) clearDriftFileBodies(activeCache);
+    activeCache = cache;
+    const record = renderBugRecord(draft, cache, args.check_files !== false), size = JSON.stringify(record).length;
+    if (bugs.length > 0 && used + size > maxChars) {
+      return { bugs, errors: snapshot.errors, omitted: [
+        ...snapshot.drafts.slice(index).map(value => ({ ledger_id: value.ledger.id, bug_id: value.bugId })), ...snapshot.omitted,
+      ] };
+    }
+    bugs.push(record);
+    used += size;
+  }
+  return { bugs, errors: snapshot.errors, omitted: snapshot.omitted };
+}
+
+// ---------- edit_bug ----------
+
+// General edit fields are the simple scalar/string columns editBug rewrites in
+// place. The structured claim fields (code_path, invariant, failure, reproduction,
+// smallest_safe_fix) are not here: they are written directly by correct_bug, the
+// only path that revises a worked finding's body.
+const GENERAL_EDIT_FIELDS = [
+  "title", "evidence", "tags", "false_positive_risk", "possible_duplicate_note",
+] as const;
+
+export interface EditBugArgs extends ForceOpts {
+  ledger_id: string;
+  bug_id: string;
+  actor_id: string;
+  verdict?: string;
+  verdict_rationale?: string;
+  counter_evidence?: string;
+  severity?: string;
+  confidence?: string;
+  categories?: string[];
+  resolution?: string;
+  duplicate_of?: BugRef | null;
+  expected_revision?: number;
+  expected_target_revision?: number;
+  title?: string; evidence?: string;
+  tags?: string[]; false_positive_risk?: string | null; possible_duplicate_note?: string | null;
+}
+
+function applyDuplicateEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, args: EditBugArgs): boolean {
+  if (args.duplicate_of === undefined) return false;
+  if (typeof bug.uid !== "string" || !bug.uid) throw new LedgerError("The source bug has no valid stable identity.", { code: "DUPLICATE_GRAPH_INVALID", field: "bug_id" });
+  const auditEdge = (uid: string | null) => {
+    if (uid === null) return null;
+    const target = db.prepare("SELECT ledger_id,seq,public_id FROM bugs WHERE uid=?").get(uid) as { ledger_id: string; seq: number; public_id: string | null } | undefined;
+    if (!target) throw new LedgerError("The stored duplicate edge has no target.", { code: "DUPLICATE_GRAPH_INVALID" });
+    return JSON.stringify({ uid, bug_ref: { ledger_id: target.ledger_id, bug_id: target.public_id ?? formatBugId(target.seq) } });
+  };
+  if (args.duplicate_of === null) {
+    if (args.expected_target_revision !== undefined) throw new LedgerError("expected_target_revision is only accepted when setting a duplicate target.", { code: "INVALID_REVISION", field: "expected_target_revision" });
+    if (bug.duplicate_of_uid == null) return false;
+    guard("Clearing an existing duplicate_of requires force plus reason.", args);
+    const oldValue = auditEdge(bug.duplicate_of_uid);
+    db.prepare("UPDATE bugs SET duplicate_of_uid=NULL WHERE ledger_id=? AND seq=?").run(ledgerId, seq);
+    logEdit(db, ledgerId, seq, args.actor_id, "duplicate_of_uid", oldValue, null, args);
+    return true;
+  }
+
+  const target = resolveBugRef(db, args.duplicate_of, "duplicate_of");
+  requireBugRevision(db, target.ref.ledger_id, target.seq, args.expected_target_revision, "expected_target_revision");
+  const resolveCanonical = makeCanonicalResolver(db);
+  const requestedRoot = resolveCanonical(target.uid, bug.uid);
+
+  const oldRoot = bug.duplicate_of_uid == null ? bug.uid : resolveCanonical(bug.uid).uid;
+  // Canonically equivalent assertions are retries, even when their direct edges
+  // differ. Keep the original asserted edge and its attribution unchanged.
+  if (oldRoot === requestedRoot.uid) return false;
+  if (bug.resolution !== "open") {
+    guard(`Cannot duplicate-mark a bug whose resolution is "${bug.resolution}" without an audited correction.`, args);
+  }
+  if (bug.duplicate_of_uid != null) {
+    guard("duplicate_of is already set. Changing it requires force plus reason.", args,
+      { canonical_bug_ref: resolveCanonical(bug.uid).ref });
+  }
+  // Store the target the actor supplied, not its current root. Reads derive the
+  // live root, while clearing an intermediate assertion restores this edge.
+  const oldValue = auditEdge(bug.duplicate_of_uid), newValue = auditEdge(target.uid);
+  db.prepare("UPDATE bugs SET duplicate_of_uid=? WHERE ledger_id=? AND seq=?").run(target.uid, ledgerId, seq);
+  logEdit(db, ledgerId, seq, args.actor_id, "duplicate_of_uid", oldValue, newValue, args);
+  return true;
+}
+
+function storedSetMatches(stored: string, expected: string, canonicalize: (values: string[]) => string): boolean {
+  if (stored === expected) return true;
+  try { return canonicalize(parseJsonArray(stored)) === expected; }
+  catch (error) {
+    // A malformed old cell must remain repairable by a validated replacement.
+    if (error instanceof LedgerError && ["INVALID_JSON_ARRAY", "INVALID_TAG", "INVALID_ENUM"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+function applyGeneralEdits(db: Db, ledgerId: string, seq: number, bug: BugRow, args: EditBugArgs): string[] {
+  const changed: string[] = [];
+  for (const field of GENERAL_EDIT_FIELDS) {
+    const value = args[field];
+    if (value === undefined) continue;
+    const newValue = field === "tags" ? JSON.stringify(canonicalTags(value as string[])) : value;
+    const oldValue = bug[field];
+    if (newValue === oldValue || (field === "tags"
+      && storedSetMatches(bug.tags, newValue as string, values => JSON.stringify(canonicalTags(values))))) continue;
+    db.prepare(`UPDATE bugs SET ${field}=? WHERE ledger_id=? AND seq=?`).run(newValue, ledgerId, seq);
+    logEdit(db, ledgerId, seq, args.actor_id, field, oldValue, newValue, args);
+    changed.push(field);
+  }
+  return changed;
+}
+
+function applyVerdictEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, args: EditBugArgs): boolean {
+  if (args.verdict === undefined) return false;
+  const verdict = parseEnum(args.verdict, VERDICTS, "verdict");
+  if (bug.verdict !== "pending") {
+    if (!args.force) {
+      throw new LedgerError(
+        `Verdict is already "${bug.verdict}", set by ${bug.verifier_actor ?? "unknown"} at ${bug.verified_at ?? "unknown"}. Record disagreement with append_bug_note.`,
+        {
+          code: "VERDICT_ALREADY_SET",
+          retry: "manual_decision",
+          extra: {
+            current_verdict: bug.verdict,
+            set_by: bug.verifier_actor,
+            set_at: bug.verified_at,
+            suggested_tool: "append_bug_note",
+          },
+        },
+      );
+    }
+    guard(`Verdict is already "${bug.verdict}". A second verdict write requires an override reason.`, args);
+  }
+
+  if (verdict === "pending") {
+    if (bug.verdict === "pending") return false;
+    guard("Resetting a verdict to pending requires force plus reason.", args);
+    db.prepare("UPDATE bugs SET verdict='pending', verdict_rationale=NULL, counter_evidence=NULL, verifier_actor=NULL, verified_at=NULL WHERE ledger_id=? AND seq=?")
+      .run(ledgerId, seq);
+    logEdit(db, ledgerId, seq, args.actor_id, "verdict", bug.verdict, "pending", args);
+    if (bug.verdict_rationale != null) {
+      logEdit(db, ledgerId, seq, args.actor_id, "verdict_rationale", bug.verdict_rationale, null, args);
+    }
+    if (bug.counter_evidence != null) {
+      logEdit(db, ledgerId, seq, args.actor_id, "counter_evidence", bug.counter_evidence, null, args);
+    }
+    for (const field of ["verifier_actor", "verified_at"] as const) {
+      if (bug[field] != null) logEdit(db, ledgerId, seq, args.actor_id, field, bug[field], null, args);
+    }
+    return true;
+  }
+
+  if (!args.verdict_rationale?.trim() || !args.counter_evidence?.trim()) {
+    throw new LedgerError(
+      "Setting a verdict requires verdict_rationale and counter_evidence in the same call. A terminal verdict with no recorded reasoning serves no later reader.",
+      {
+        code: "INVALID_VERDICT",
+        example: { verdict: "confirmed", verdict_rationale: "<why this verdict>", counter_evidence: "<what was considered against it>" },
+      },
+    );
+  }
+  if (verdict === "refuted" && bug.resolution !== "open") {
+    guard(`Cannot refute a bug whose resolution is "${bug.resolution}"; refuting closed work hides it from counts.`, args);
+  }
+  const unchanged = verdict === bug.verdict
+    && args.verdict_rationale === bug.verdict_rationale
+    && args.counter_evidence === bug.counter_evidence;
+  if (unchanged) return false;
+
+  const verifiedAt = nowIso();
+  db.prepare("UPDATE bugs SET verdict=?, verdict_rationale=?, counter_evidence=?, verifier_actor=?, verified_at=? WHERE ledger_id=? AND seq=?")
+    .run(verdict, args.verdict_rationale, args.counter_evidence, args.actor_id, verifiedAt, ledgerId, seq);
+  logEdit(db, ledgerId, seq, args.actor_id, "verdict", bug.verdict, verdict, args);
+  if (bug.verdict_rationale != null && args.verdict_rationale !== bug.verdict_rationale) {
+    logEdit(db, ledgerId, seq, args.actor_id, "verdict_rationale", bug.verdict_rationale, args.verdict_rationale, args);
+  }
+  if (bug.counter_evidence != null && args.counter_evidence !== bug.counter_evidence) {
+    logEdit(db, ledgerId, seq, args.actor_id, "counter_evidence", bug.counter_evidence, args.counter_evidence, args);
+  }
+  for (const [field, value] of [["verifier_actor", args.actor_id], ["verified_at", verifiedAt]] as const) {
+    if (bug[field] != null && bug[field] !== value) logEdit(db, ledgerId, seq, args.actor_id, field, bug[field], value, args);
+  }
+  return true;
+}
+
+function applyResolutionEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, args: EditBugArgs): string[] {
+  if (args.resolution === undefined) return [];
+  const resolution = parseEnum(args.resolution, RESOLUTIONS, "resolution");
+  guard(
+    "Patching the resolution axis through edit_bug requires force plus reason. Normal resolution writes go through close_bug; edit-force is the correction path (including reopen: resolution=open).",
+    args,
+  );
+  if (resolution === "wont_fix" && !(bug.resolution_reason ?? "").trim()) {
+    throw new LedgerError("wont_fix requires resolution_reason. Supply it through closeBug or correctBug instead.", {
+      example: { resolution: "wont_fix", resolution_reason: "intended behavior per product decision" },
+    });
+  }
+  const changed: string[] = [];
+  if (resolution === "open") {
+    if (bug.resolution === "open" && bug.commit_hash == null && bug.resolution_reason == null) return changed;
+    db.prepare(`
+      UPDATE bugs
+      SET resolution='open', commit_hash=NULL, resolution_reason=NULL,
+          resolver_actor=NULL, resolved_at=NULL
+      WHERE ledger_id=? AND seq=?
+    `).run(ledgerId, seq);
+    if (bug.resolution !== "open") {
+      logEdit(db, ledgerId, seq, args.actor_id, "resolution", bug.resolution, "open", args);
+      changed.push("resolution");
+    }
+    if (bug.commit_hash != null) {
+      logEdit(db, ledgerId, seq, args.actor_id, "commit_hash", bug.commit_hash, null, args);
+      changed.push("commit_hash");
+    }
+    if (bug.resolution_reason != null) {
+      logEdit(db, ledgerId, seq, args.actor_id, "resolution_reason", bug.resolution_reason, null, args);
+      changed.push("resolution_reason");
+    }
+    for (const field of ["resolver_actor", "resolved_at"] as const) {
+      if (bug[field] != null) logEdit(db, ledgerId, seq, args.actor_id, field, bug[field], null, args);
+    }
+  } else {
+    const hash = resolution === "wont_fix" ? null : bug.commit_hash;
+    const reason = resolution === "fixed" || (resolution === "already_fixed" && bug.resolution !== resolution)
+      ? null : bug.resolution_reason;
+    if (bug.resolution !== resolution || bug.commit_hash !== hash || bug.resolution_reason !== reason) {
+      const sameDisposition = bug.resolution === resolution;
+      const resolverActor = sameDisposition ? bug.resolver_actor : args.actor_id;
+      const resolvedAt = sameDisposition ? bug.resolved_at : nowIso();
+      db.prepare("UPDATE bugs SET resolution=?, commit_hash=?, resolution_reason=?, resolver_actor=?, resolved_at=? WHERE ledger_id=? AND seq=?")
+        .run(resolution, hash, reason, resolverActor, resolvedAt, ledgerId, seq);
+      for (const [field, value] of [["resolution", resolution], ["commit_hash", hash], ["resolution_reason", reason]] as const) {
+        if (bug[field] !== value) {
+          logEdit(db, ledgerId, seq, args.actor_id, field, bug[field], value, args);
+          changed.push(field);
+        }
+      }
+      for (const [field, value] of [["resolver_actor", resolverActor], ["resolved_at", resolvedAt]] as const) {
+        if (bug[field] != null && bug[field] !== value) logEdit(db, ledgerId, seq, args.actor_id, field, bug[field], value, args);
+      }
+    }
+  }
+  return changed;
+}
+
+function applyClassificationEdits(db: Db, ledgerId: string, seq: number, bug: BugRow, args: EditBugArgs): string[] {
+  const changed: string[] = [];
+  if (args.severity !== undefined) {
+    const severity = parseEnum(args.severity, SEVERITIES, "severity");
+    if (severity !== bug.severity) {
+      const original = bug.original_severity ?? bug.severity;
+      db.prepare("UPDATE bugs SET severity=?, original_severity=? WHERE ledger_id=? AND seq=?")
+        .run(severity, original, ledgerId, seq);
+      logEdit(db, ledgerId, seq, args.actor_id, "severity", bug.severity, severity, args);
+      changed.push("severity");
+    }
+  }
+  if (args.confidence !== undefined) {
+    const confidence = parseEnum(args.confidence, CONFIDENCES, "confidence");
+    if (confidence !== bug.confidence) {
+      db.prepare("UPDATE bugs SET confidence=? WHERE ledger_id=? AND seq=?")
+        .run(confidence, ledgerId, seq);
+      logEdit(db, ledgerId, seq, args.actor_id, "confidence", bug.confidence, confidence, args);
+      changed.push("confidence");
+    }
+  }
+  if (args.categories !== undefined) {
+    if (!Array.isArray(args.categories) || args.categories.length === 0) {
+      throw new LedgerError("categories must be non-empty.", { field: "categories", allowed: [...CATEGORIES] });
+    }
+    const canonicalize = (values: string[]) => JSON.stringify(canonicalCategories(values));
+    const categories = canonicalize(args.categories);
+    if (!storedSetMatches(bug.categories, categories, canonicalize)) {
+      db.prepare("UPDATE bugs SET categories=? WHERE ledger_id=? AND seq=?")
+        .run(categories, ledgerId, seq);
+      logEdit(db, ledgerId, seq, args.actor_id, "categories", bug.categories, categories, args);
+      changed.push("categories");
+    }
+  }
+  return changed;
+}
+
+export function editBug(db: Db, args: EditBugArgs) {
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["actor_id", "title", "evidence", "false_positive_risk", "possible_duplicate_note", "verdict_rationale", "counter_evidence", "reason"]);
+  let seq: number;
+  let revision: number | undefined;
+  const changed: string[] = [];
+  const mutationFields = [
+    "verdict", "severity", "confidence", "categories", "resolution", "duplicate_of", ...GENERAL_EDIT_FIELDS,
+  ] as const;
+  // Shape rule, checked BEFORE the empty-patch test: verdict_rationale and
+  // counter_evidence are verdict satellites, not standalone mutation fields, so a
+  // patch carrying only these must report the specific cause. If this ran after the
+  // empty-patch guard, a rationale-only patch (e.g. via correct_bug) would trip
+  // EMPTY_PATCH instead, masking the real error with an edit_bug-worded one.
+  if (args.verdict === undefined && (args.verdict_rationale !== undefined || args.counter_evidence !== undefined)) {
+    throw new LedgerError("verdict_rationale and counter_evidence may be supplied only with verdict.", {
+      code: "INVALID_VERDICT_METADATA",
+      field: "verdict_rationale",
+    });
+  }
+  if (!mutationFields.some((field) => args[field] !== undefined)) {
+    throw new LedgerError("edit_bug requires at least one field to change.", {
+      code: "EMPTY_PATCH",
+    });
+  }
+  for (const field of ["title", "evidence"] as const) {
+    if (args[field] !== undefined && !args[field].trim()) {
+      throw new LedgerError(`${field} must be non-empty.`);
+    }
+  }
+
+  immediateTx(db, () => {
+    const ledger = requireOpenLedger(db, args.ledger_id, args);
+    seq = resolveBugSeq(db, ledger.id, args.bug_id);
+    const bug = getBugRow(db, ledger.id, seq);
+    if (args.duplicate_of !== undefined) requireBugRevision(db, ledger.id, seq, args.expected_revision);
+    if (applyVerdictEdit(db, ledger.id, seq, bug, args)) changed.push("verdict");
+    changed.push(...applyResolutionEdit(db, ledger.id, seq, bug, args));
+    if (applyDuplicateEdit(db, ledger.id, seq, bug, args)) changed.push("duplicate_of");
+    changed.push(...applyClassificationEdits(db, ledger.id, seq, bug, args));
+    changed.push(...applyGeneralEdits(db, ledger.id, seq, bug, args));
+    if (args.duplicate_of !== undefined) revision = changed.length > 0 ? incrementBugRevision(db, ledger.id, seq) : bug.revision;
+  });
+
+  if (changed.length === 0) {
+    return { bug_id: publicBugId(db, args.ledger_id, seq!), changed: [], note: "no fields changed", ...(revision === undefined ? {} : { revision }) };
+  }
+  return { bug_id: publicBugId(db, args.ledger_id, seq!), changed, ...(revision === undefined ? {} : { revision }) };
+}
+
+// ---------- close_bug ----------
+
+interface CloseBugArgs extends ForceOpts {
+  ledger_id: string;
+  bug_id: string;
+  resolution: string;
+  commit_hash?: string | null;
+  resolution_reason?: string | null;
+  actor_id: string;
+}
+
+export function closeBug(db: Db, args: CloseBugArgs) {
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["actor_id", "commit_hash", "resolution_reason", "reason"]);
+
+  return immediateTx(db, () => {
+    getLedger(db, args.ledger_id);
+    const seq = resolveBugSeq(db, args.ledger_id, args.bug_id);
+    const r = parseEnum(args.resolution, RESOLUTIONS, "resolution");
+    const ledger = requireOpenLedger(db, args.ledger_id, args);
+    const bug = getBugRow(db, ledger.id, seq);
+
+    if (r === "open") {
+      throw new LedgerError(
+        "close_bug does not accept resolution=open. The reopen contract is edit_bug(resolution=open, force=true, reason=...).",
+        { example: { tool: "edit_bug", resolution: "open", force: true, reason: "fix verified still broken" } },
+      );
+    }
+    if (r === "wont_fix" && args.commit_hash != null) {
+      throw new LedgerError("wont_fix cannot carry a commit_hash.", { code: "INVALID_RESOLUTION_METADATA", field: "commit_hash" });
+    }
+    if (r === "fixed" && args.resolution_reason != null) {
+      throw new LedgerError("fixed cannot carry a resolution_reason; use already_fixed to record a reason.", { code: "INVALID_RESOLUTION_METADATA", field: "resolution_reason" });
+    }
+    if (bug.verdict === "refuted") {
+      guard(`Bug ${publicBugId(db, ledger.id, seq)} is refuted; closing refuted work is rejected.`, args);
+    }
+    if (bug.duplicate_of_uid != null) {
+      const root = makeCanonicalResolver(db)(bug.uid).ref;
+      guard(
+        `Bug ${publicBugId(db, ledger.id, seq)} is a duplicate of ${root.bug_id} in ledger ${root.ledger_id}; close the canonical bug instead.`,
+        args,
+        { canonical_bug_ref: root },
+      );
+    }
+
+    const sameDisposition = r === bug.resolution;
+    const inheritedReason = sameDisposition ? bug.resolution_reason : null;
+    const newHash = (r === "fixed" || r === "already_fixed")
+      ? (args.commit_hash !== undefined ? args.commit_hash : bug.commit_hash)
+      : null;
+    const newReason = r === "fixed"
+      ? null
+      : (args.resolution_reason !== undefined ? args.resolution_reason : inheritedReason);
+    if (r === "wont_fix" && !(newReason ?? "").trim()) {
+      throw new LedgerError("wont_fix requires resolution_reason.", {
+        example: { resolution: "wont_fix", resolution_reason: "intended behavior per product decision" },
+      });
+    }
+    if (bug.resolution !== "open" && bug.resolution !== r) {
+      guard(`Resolution is already "${bug.resolution}". Changing the disposition requires force plus reason.`, args);
+    }
+    if (args.commit_hash !== undefined && bug.commit_hash && args.commit_hash !== bug.commit_hash) {
+      guard(`A different commit hash ("${bug.commit_hash}") is already recorded. Replacing it requires force plus reason.`, args);
+    }
+
+    if (r === bug.resolution && newHash === bug.commit_hash && newReason === bug.resolution_reason) {
+      return {
+        bug_id: publicBugId(db, ledger.id, seq), resolution: r,
+        commit_hash: bug.commit_hash ?? null, note: "no fields changed",
+      };
+    }
+    // Supplementing metadata is not another resolution by the metadata editor.
+    const resolverActor = sameDisposition ? bug.resolver_actor : args.actor_id;
+    const resolvedAt = sameDisposition ? bug.resolved_at : nowIso();
+    db.prepare("UPDATE bugs SET resolution=?, commit_hash=?, resolution_reason=?, resolver_actor=?, resolved_at=? WHERE ledger_id=? AND seq=?")
+      .run(r, newHash ?? null, newReason ?? null, resolverActor, resolvedAt, ledger.id, seq);
+    if (bug.resolution !== r) {
+      logEdit(db, ledger.id, seq, args.actor_id, "resolution", bug.resolution, r, args);
+    }
+    if (newHash !== bug.commit_hash) {
+      logEdit(db, ledger.id, seq, args.actor_id, "commit_hash", bug.commit_hash, newHash, args);
+    }
+    if (newReason !== bug.resolution_reason) {
+      logEdit(db, ledger.id, seq, args.actor_id, "resolution_reason", bug.resolution_reason, newReason, args);
+    }
+    for (const [field, value] of [["resolver_actor", resolverActor], ["resolved_at", resolvedAt]] as const) {
+      if (bug[field] != null && bug[field] !== value) logEdit(db, ledger.id, seq, args.actor_id, field, bug[field], value, args);
+    }
+    return { bug_id: publicBugId(db, ledger.id, seq), resolution: r, commit_hash: newHash ?? null };
+  });
+}
+
+// ---------- append_bug_note ----------
+
+export function appendBugNote(db: Db, args: { ledger_id: string; bug_id: string; text: string; actor_id: string; request_id?: string } & ForceOpts) {
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["text", "actor_id", "reason"]);
+  if (!args.text.trim()) throw new LedgerError("Note text must be non-empty.");
+  const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "append_bug_note", actor_id: args.actor_id,
+    request_id: args.request_id, payload: { bug_id: args.bug_id, text: args.text, force: args.force, reason: args.reason } });
+  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    getLedger(db, args.ledger_id);
+    const seq = resolveBugSeq(db, args.ledger_id, args.bug_id);
+    const ledger = requireOpenLedger(db, args.ledger_id, args);
+    getBugRow(db, ledger.id, seq);
+    const noteId = `N-${randomBytes(16).toString("hex")}`;
+    db.prepare("INSERT INTO bug_notes (ledger_id, bug_seq, created_at, actor, text, note_id) VALUES (?,?,?,?,?,?)")
+      .run(ledger.id, seq, nowIso(), args.actor_id, args.text, noteId);
+    if (args.force) logEdit(db, ledger.id, seq, args.actor_id, "note", null, "forced", args);
+    return { ledger_id: ledger.id, bug_id: publicBugId(db, ledger.id, seq), note_id: noteId, noted: true };
+  }));
+}
+
+// ---------- hotspots ----------
+
+interface HotspotArgs {
+  ledger_id: string;
+  group_by: string; // file | dir
+  include_additional?: boolean;
+  actionable_only?: boolean;
+  top?: number;
+}
+
+export function hotspots(db: Db, args: HotspotArgs) {
+  registerLocationPath(db);
+  return readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    const groupBy = parseEnum(args.group_by, ["file", "dir"], "group_by");
+    const top = boundedReadLimit(args.top, HOTSPOT_TOP_DEFAULT, "top");
+    const actionableOnly = args.actionable_only !== false;
+
+    const where = ["l.ledger_id = ?"];
+    if (!args.include_additional) where.push("l.idx = 0");
+    if (actionableOnly) where.push("b.resolution = 'open' AND b.verdict != 'refuted' AND b.duplicate_of_uid IS NULL");
+
+    if (groupBy === "file") {
+      const ranked = db.prepare(
+        `SELECT ledger_absolute_location(?,l.path) AS file, COUNT(DISTINCT l.bug_seq) AS bug_count
+         FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
+         WHERE ${where.join(" AND ")}
+         GROUP BY file
+         ORDER BY bug_count DESC, MIN(l.bug_seq), MIN(l.idx), file
+         LIMIT ?`,
+      ).all(ledger.repo_path, ledger.id, top) as { file: string; bug_count: number }[];
+      return { group_by: groupBy, actionable_only: actionableOnly,
+        top: ranked.map(row => ({ ...row, file: recordedRelativePath(ledger.repo_path, row.file) })) };
+    }
+
+    // Directory rollup keeps one ancestor set for the current bug. Once that
+    // bug's ordered rows end, flush numeric counts and discard its membership.
+    const counts = new Map<string, number>();
+    const ancestors = new Set<string>();
+    let currentSeq: number | undefined;
+    const flush = () => {
+      for (const dir of ancestors) counts.set(dir, (counts.get(dir) ?? 0) + 1);
+      ancestors.clear();
+    };
+    const locations = db.prepare(
+      `SELECT DISTINCT l.bug_seq, l.path
+       FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
+       WHERE ${where.join(" AND ")}
+       ORDER BY l.bug_seq, l.path`,
+    );
+    for (const location of locations.iterate(ledger.id) as IterableIterator<{ bug_seq: number; path: string }>) {
+      if (currentSeq !== undefined && location.bug_seq !== currentSeq) flush();
+      currentSeq = location.bug_seq;
+      const parts = recordedRelativePath(ledger.repo_path, location.path).split("/");
+      parts.pop();
+      let dir = "";
+      ancestors.add(".");
+      for (const part of parts) {
+        dir = dir ? `${dir}/${part}` : part;
+        ancestors.add(dir);
+      }
+    }
+    if (currentSeq !== undefined) flush();
+
+    const ranked = [...counts.entries()]
+      .map(([dir, bugCount]) => ({ dir, bug_count: bugCount }))
+      .sort((a, b) => b.bug_count - a.bug_count)
+      .slice(0, top);
+    return { group_by: groupBy, actionable_only: actionableOnly, top: ranked };
+  });
+}
+
+// ---------- find_duplicate_candidates ----------
+
+interface DuplicateScanArgs {
+  ledger_id: string;
+  include_additional?: boolean;
+  actionable_only?: boolean;
+  top?: number;
+}
+
+// Title-overlap score for a candidate cluster. find_duplicate_candidates keys on
+// line overlap alone, which co-locates distinct defects that merely share a span;
+// this max pairwise token Jaccard lets a caller rank genuine restatements (near-
+// identical titles) above incidental line-sharing. Lexical only, no model; tokens
+// shorter than 3 chars are dropped as low-signal noise unless none remain.
+export function titleTokens(title: string): Set<string> {
+  const normalized = title.normalize("NFC").toLowerCase().normalize("NFC").trim();
+  const tokens = normalized.split(/[^\p{L}\p{N}]+/u).filter((token) => token.length > 2);
+  // Whole-title fallback matches equal short titles without conflating all empty sets.
+  return new Set(tokens.length > 0 ? tokens : normalized ? [normalized] : []);
+}
+export function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const t of a) if (b.has(t)) intersection += 1;
+  return intersection / (a.size + b.size - intersection);
+}
+function maxPairwiseTitleSimilarity(titles: string[]): number {
+  const sets = titles.map(titleTokens);
+  let max = 0;
+  for (let i = 0; i < sets.length; i++) {
+    for (let j = i + 1; j < sets.length; j++) {
+      const score = jaccard(sets[i], sets[j]);
+      if (score > max) max = score;
+      if (max === 1) return 1;
+    }
+  }
+  return max;
+}
+
+// Merge a single bug's intervals within a cluster: intervals sharing >= 1 line
+// collapse, disjoint intervals stay separate. Reports what the bug actually
+// covers, never a min..max span across a gap the bug does not occupy.
+function mergeRanges(ranges: { start: number; end: number }[]): { start: number; end: number }[] {
+  const sorted = [...ranges].sort((a, b) => a.start - b.start || a.end - b.end);
+  const out: { start: number; end: number }[] = [];
+  for (const r of sorted) {
+    const last = out[out.length - 1];
+    if (last && r.start <= last.end) last.end = Math.max(last.end, r.end);
+    else out.push({ start: r.start, end: r.end });
+  }
+  return out;
+}
+
+// On-demand, determinism-proof dedup: two bugs are candidates when their stored
+// line ranges intersect on the same file (share >= 1 line). It compares anchored
+// locations, never report wording, so it catches cross-finder duplicates that no
+// idempotency key can see. Output is candidates for mark_duplicate, never a
+// merge: one line can carry distinct defects.
+export function findDuplicateCandidates(db: Db, args: DuplicateScanArgs) {
+  const ledger = getLedger(db, args.ledger_id);
+  const top = boundedReadLimit(args.top, DUPLICATE_TOP_DEFAULT, "top");
+  const actionableOnly = args.actionable_only !== false;
+
+  // Join locations to their bug and filter eligibility in SQL: drop already-
+  // reconciled duplicates always, and (by default) refuted/non-open bugs. The
+  // bug metadata the output needs rides along the join.
+  const where = ["l.ledger_id = ?", "b.duplicate_of_uid IS NULL"];
+  if (!args.include_additional) where.push("l.idx = 0");
+  if (actionableOnly) where.push("b.resolution = 'open' AND b.verdict != 'refuted'");
+  const locRows = db.prepare(
+    `SELECT l.bug_seq, l.path, l.start_line, l.end_line, b.public_id, b.title, b.verdict, b.resolution
+     FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
+     WHERE ${where.join(" AND ")}`,
+  ).all(ledger.id) as { bug_seq: number; path: string; start_line: number; end_line: number; public_id: string | null; title: string; verdict: string; resolution: string }[];
+
+  const eligible = new Map<number, { public_id: string | null; title: string; verdict: string; resolution: string }>();
+  const byFile = new Map<string, { seq: number; start: number; end: number }[]>();
+  for (const l of locRows) {
+    // Invalid legacy coordinates identify no code lines and must not create
+    // overlap candidates. They remain unchanged in ordinary bug reads.
+    if (!Number.isSafeInteger(l.start_line) || !Number.isSafeInteger(l.end_line)
+      || l.start_line < 1 || l.end_line < l.start_line) continue;
+    if (!eligible.has(l.bug_seq)) eligible.set(l.bug_seq, { public_id: l.public_id, title: l.title, verdict: l.verdict, resolution: l.resolution });
+    const file = recordedRelativePath(ledger.repo_path, l.path);
+    let arr = byFile.get(file);
+    if (!arr) byFile.set(file, (arr = []));
+    arr.push({ seq: l.bug_seq, start: l.start_line, end: l.end_line });
+  }
+
+  // Per file, sort by start and merge: a connected run of overlapping intervals
+  // is one cluster. A run holding >= 2 distinct bugs is a duplicate candidate.
+  interface Cluster { file: string; start: number; end: number; seqs: Map<number, { start: number; end: number }[]>; similarity: number }
+  const clusters: Cluster[] = [];
+  for (const [file, intervals] of byFile) {
+    intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+    let run: Cluster | null = null;
+    for (const iv of intervals) {
+      if (run && iv.start <= run.end) {
+        run.end = Math.max(run.end, iv.end);
+        // Collect every interval this bug contributes; they are merged (overlapping)
+        // or kept separate (disjoint) at output, never min/max'd across a gap.
+        const arr = run.seqs.get(iv.seq);
+        if (arr) arr.push({ start: iv.start, end: iv.end });
+        else run.seqs.set(iv.seq, [{ start: iv.start, end: iv.end }]);
+      } else {
+        if (run && run.seqs.size >= 2) clusters.push(run);
+        run = { file, start: iv.start, end: iv.end, seqs: new Map([[iv.seq, [{ start: iv.start, end: iv.end }]]]), similarity: 0 };
+      }
+    }
+    if (run && run.seqs.size >= 2) clusters.push(run);
+  }
+
+  // Member count is the primary rank. Lower-count clusters cannot reach this
+  // page; score every cluster tied at the cutoff before applying title order.
+  clusters.sort((a, b) => b.seqs.size - a.seqs.size);
+  const cutoff = clusters[Math.min(top, clusters.length) - 1]?.seqs.size ?? 0;
+  for (const c of clusters) {
+    if (c.seqs.size < cutoff) break;
+    c.similarity = maxPairwiseTitleSimilarity(
+      [...c.seqs.keys()].map((seq) => (eligible.get(seq) as { title: string }).title),
+    );
+  }
+
+  // Most-duplicated first, then most title-alike; stable tiebreak so paging is deterministic.
+  clusters.sort((a, b) =>
+    b.seqs.size - a.seqs.size || b.similarity - a.similarity || a.file.localeCompare(b.file)
+      || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0) || a.start - b.start);
+  const page = clusters.slice(0, top);
+
+  return {
+    total_clusters: clusters.length,
+    returned: page.length,
+    clusters: page.map((c) => {
+      const members = [...c.seqs.entries()].sort((a, b) => a[0] - b[0]);
+      return {
+        file: c.file,
+        line_span: { start: c.start, end: c.end },
+        title_similarity: Math.round(c.similarity * 100) / 100,
+        members_total: members.length, // untruncated count; bugs is capped below
+        bugs: members.slice(0, DUPLICATE_CLUSTER_MEMBER_CAP).map(([seq, ranges]) => {
+          const meta = eligible.get(seq)!;
+          return {
+            bug_id: meta.public_id ?? formatBugId(seq),
+            title: meta.title,
+            ranges: mergeRanges(ranges).map((r) => ({ start_line: r.start, end_line: r.end })),
+            verdict: meta.verdict,
+            resolution: meta.resolution,
+          };
+        }),
+      };
+    }),
+  };
+}
+
+// ---------- scan_targets (file coverage tracker) ----------
+//
+// A per-ledger, deduped inventory of the files an audit intends to cover, with an
+// optional check-off (done) and the agent each file was dispatched to. It is the
+// orchestrator's durable hard copy of "what files exist and which I have handed
+// out," so a long dispatch loop never relies on the model's own memory. Advisory:
+// it tracks, it does not enforce exclusivity. done_at IS NULL means still to scan.
+
+interface ScanCursor { version: 1; ledger_id: string; scope: string; after_path: string; fingerprint: string }
+
+function encodeScanCursor(cursor: ScanCursor): string {
+  return encodeBoundedCursor(cursor);
+}
+
+function decodeScanCursor(input: string): ScanCursor {
+  try {
+    const parsed = JSON.parse(Buffer.from(input, "base64url").toString("utf8")) as Partial<ScanCursor>;
+    if (
+      !parsed || Array.isArray(parsed) || parsed.version !== 1 ||
+      typeof parsed.ledger_id !== "string" ||
+      typeof parsed.scope !== "string" ||
+      typeof parsed.after_path !== "string" || !parsed.after_path ||
+      typeof parsed.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(parsed.fingerprint)
+    ) {
+      throw new Error("invalid shape");
+    }
+    return parsed as ScanCursor;
+  } catch {
+    throw new LedgerError("Invalid list_files cursor. Use the next_cursor returned by the previous page.", {
+      code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+    });
+  }
+}
+
+// Existing filter targets use physical identity; missing targets keep their
+// normalized lexical spelling. Outside-project filters remain unmatched strings
+// instead of becoming errors, preserving read-filter behavior.
+function normalizeFilterPath(projectPath: string, input: string, allowProjectRoot = false): string {
+  try {
+    return allowProjectRoot ? toProjectRelative(projectPath, input, { allowProjectRoot: true }) : resolveRememberedFile(projectPath, input);
+  } catch (error) {
+    if (error instanceof LedgerError && error.code === "LOCATION_OUTSIDE_PROJECT") return resolve(projectPath, input);
+    throw error;
+  }
+}
+
+// A path returned by Ledger identifies its original stored row even when the
+// filesystem now redirects that name. Parent traversal must still use physical
+// resolution because a symlink can change the meaning of "..".
+function exactProjectPath(projectPath: string, input: string): string | undefined {
+  const absolute = isAbsolute(input) ? input : `${projectPath}${sep}${input}`;
+  if (absolute.split(sep).includes("..")) return undefined;
+  const path = relative(projectPath, absolute);
+  if (!path || path === ".." || path.startsWith(`..${sep}`) || isAbsolute(path)) return undefined;
+  return path.split(sep).join("/");
+}
+
+function resolveRememberedFile(projectPath: string, input: string): string {
+  const path = toProjectRelative(projectPath, input);
+  const absolute = isAbsolute(input) ? input : `${projectPath}${sep}${input}`;
+  if (!existsSync(absolute) && !absolute.split(sep).includes("..")) {
+    const parent = dirname(absolute);
+    if (existsSync(parent)) {
+      const resolvedParent = toProjectRelative(projectPath, parent, { allowProjectRoot: true });
+      return resolvedParent ? `${resolvedParent}/${basename(absolute)}` : basename(absolute);
+    }
+  }
+  return path;
+}
+
+function normalizeDirFilter(projectPath: string, dir: string): string {
+  return normalizeFilterPath(projectPath, dir, true);
+}
+
+function requireNonEmptyPaths(paths: string[] | undefined): void {
+  if (!paths || paths.length === 0) {
+    throw new LedgerError("paths is required and must list at least one file.", {
+      example: { paths: ["src/auth/login.ts", "src/billing/invoice.ts"] },
+    });
+  }
+}
+
+function pendingScanCount(db: Db, ledgerId: string): number {
+  return (db.prepare("SELECT COUNT(*) AS c FROM scan_targets WHERE ledger_id = ? AND done_at IS NULL")
+    .get(ledgerId) as { c: number }).c;
+}
+
+// Resolve aliases before the write lock, then choose the recorded key under the
+// lock so a concurrent inventory addition cannot change which row is updated.
+function resolveScanPaths(projectPath: string, paths: string[]) {
+  return paths.map(input => {
+    const exact = exactProjectPath(projectPath, input);
+    try { return { exact, fallback: resolveRememberedFile(projectPath, input) }; }
+    catch (error) { return { exact, error }; }
+  });
+}
+
+function selectScanPaths(db: Db, ledgerId: string, paths: ReturnType<typeof resolveScanPaths>): string[] {
+  const exists = db.prepare("SELECT 1 FROM scan_targets WHERE ledger_id=? AND path=?");
+  const selected = new Set<string>();
+  for (const path of paths) {
+    if (path.exact !== undefined && exists.get(ledgerId, path.exact)) selected.add(path.exact);
+    else if ("error" in path) throw path.error;
+    else selected.add(path.fallback);
+  }
+  return [...selected];
+}
+
+export function addScanTargets(db: Db, args: { ledger_id: string; paths: string[]; actor_id: string }) {
+  requireNonEmptyPaths(args.paths);
+  requireWorkActor(args.actor_id);
+  const ledger = requireOpenLedger(db, args.ledger_id, {});
+  // Partial accept: validate each path independently so one bad path (missing, a
+  // directory, or escaping the project) does not reject the whole batch. Valid paths
+  // are inserted; the rest come back in rejected for the caller to fix. Ledger-level
+  // errors (unknown or closed ledger) still throw via requireOpenLedger above.
+  const accepted: string[] = [];
+  const rejected: { path: string; reason: string }[] = [];
+  for (const p of args.paths) {
+    try {
+      accepted.push(toProjectRelative(ledger.repo_path, p, { mustExistAsFile: true }));
+    } catch (e) {
+      if (!(e instanceof LedgerError)) throw e;
+      rejected.push({ path: p, reason: e.code });
+    }
+  }
+  const rels = [...new Set(accepted)];
+  const at = nowIso();
+  let added = 0, remaining = 0;
+  immediateTx(db, () => {
+    requireOpenLedger(db, args.ledger_id, {}); // re-check under the write lock
+    const stmt = db.prepare(
+      "INSERT INTO scan_targets (ledger_id, path, added_at, added_by) VALUES (?,?,?,?) ON CONFLICT(ledger_id, path) DO NOTHING",
+    );
+    for (const rel of rels) added += stmt.run(ledger.id, rel, at, args.actor_id).changes;
+    remaining = pendingScanCount(db, ledger.id);
+  });
+  // duplicates counts every accepted path that did not become a new entry (intra-
+  // batch repeats and already-tracked files); added + duplicates + rejected.length
+  // equals paths submitted.
+  return { added, duplicates: accepted.length - added, remaining, rejected };
+}
+
+export function markFilesScanned(db: Db, args: { ledger_id: string; paths: string[]; actor_id: string; assigned_to?: string; request_id?: string }) {
+  requireNonEmptyPaths(args.paths);
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["assigned_to"]);
+  if (args.assigned_to !== undefined && !args.assigned_to.trim()) {
+    throw new LedgerError("assigned_to must be non-empty when provided.");
+  }
+  const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "mark_files_done", actor_id: args.actor_id,
+    request_id: args.request_id, payload: { paths: args.paths, assigned_to: args.assigned_to } });
+  const previous = lookupWriteReceipt<{ marked_done: number; already_done: number; remaining: number; not_tracked: string[] }>(db, request);
+  if (previous !== undefined) return previous;
+  const ledger = requireOpenLedger(db, args.ledger_id, {});
+  const paths = resolveScanPaths(ledger.repo_path, args.paths);
+  const at = nowIso();
+  const assignedTo = args.assigned_to?.trim() ?? null;
+  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    let markedDone = 0, alreadyDone = 0;
+    const notTracked: string[] = [];
+    requireOpenLedger(db, args.ledger_id, {});
+    const rels = selectScanPaths(db, ledger.id, paths);
+    const cur = db.prepare("SELECT done_at FROM scan_targets WHERE ledger_id = ? AND path = ?");
+    // Update already-tracked rows only. An untracked path is reported in not_tracked,
+    // never inserted, so a nonexistent or hallucinated file cannot be marked done and
+    // inflate coverage; add_files owns inventory creation (with existence validation).
+    // A deleted-but-tracked file still updates (its row exists). Already-done rows are
+    // skipped below, so this only writes a first completion; COALESCE is retained as a
+    // defensive no-op (a pending row's assigned_to is always NULL).
+    const upd = db.prepare(
+      "UPDATE scan_targets SET done_at = ?, done_by = ?, assigned_to = COALESCE(?, assigned_to) WHERE ledger_id = ? AND path = ?",
+    );
+    for (const rel of rels) {
+      const row = cur.get(ledger.id, rel) as { done_at: string | null } | undefined;
+      if (!row) { notTracked.push(rel); continue; }
+      // An already-done file is a no-op: preserve the first completion's done_at, done_by,
+      // and assigned_to instead of overwriting attribution on a retry. To re-dispatch a
+      // file (e.g. after an agent fails), reset_files clears it first, then mark again.
+      if (row.done_at != null) { alreadyDone += 1; continue; }
+      markedDone += 1;
+      upd.run(at, args.actor_id, assignedTo, ledger.id, rel);
+    }
+    return { marked_done: markedDone, already_done: alreadyDone, remaining: pendingScanCount(db, ledger.id), not_tracked: notTracked };
+  }));
+}
+
+export function resetScanFiles(db: Db, args: { ledger_id: string; paths: string[]; actor_id?: string; request_id?: string }) {
+  requireNonEmptyPaths(args.paths);
+  if (args.request_id !== undefined) requireWorkActor(args.actor_id ?? "");
+  const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "reset_files", actor_id: args.actor_id ?? "",
+    request_id: args.request_id, payload: { paths: args.paths } });
+  const previous = lookupWriteReceipt<{ reset: number; remaining: number }>(db, request);
+  if (previous !== undefined) return previous;
+  const ledger = requireOpenLedger(db, args.ledger_id, {});
+  const paths = resolveScanPaths(ledger.repo_path, args.paths);
+  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    let reset = 0;
+    requireOpenLedger(db, args.ledger_id, {});
+    const rels = selectScanPaths(db, ledger.id, paths);
+    // Only a done file moves; clearing the assignee too so a re-queued file is
+    // genuinely unassigned. A pending or unknown path is a no-op.
+    const stmt = db.prepare(
+      "UPDATE scan_targets SET done_at = NULL, done_by = NULL, assigned_to = NULL WHERE ledger_id = ? AND path = ? AND done_at IS NOT NULL",
+    );
+    for (const rel of rels) reset += stmt.run(ledger.id, rel).changes;
+    return { reset, remaining: pendingScanCount(db, ledger.id) };
+  }));
+}
+
+export function listScanTargets(db: Db, args: {
+  ledger_id: string; status?: string; dir?: string; assigned_to?: string; cursor?: string; limit?: number;
+}) {
+  const status = args.status ? parseEnum(args.status, ["pending", "done", "all"], "status") : "pending";
+  // Existing directory aliases require filesystem canonicalization. Resolve them
+  // before opening the read transaction so filesystem I/O never pins a WAL read.
+  const dir = args.dir === undefined
+    ? undefined
+    : normalizeDirFilter(getLedger(db, args.ledger_id).repo_path, args.dir);
+
+  return readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+
+    // Global coverage summary, independent of the status/dir/assigned_to filter.
+    const counts = db.prepare(
+      "SELECT COUNT(*) AS total, COUNT(done_at) AS done FROM scan_targets WHERE ledger_id = ?",
+    ).get(ledger.id) as { total: number; done: number };
+
+    const where: string[] = ["ledger_id = ?"];
+    const params: (string | number)[] = [ledger.id];
+    if (status === "pending") where.push("done_at IS NULL");
+    else if (status === "done") where.push("done_at IS NOT NULL");
+    // Recursive directory match via a half-open range on the path: [dir/, dir+'0'),
+    // where '0' follows '/'. The literal prefix also excludes siblings whose
+    // first extra UTF-16LE code unit sorts into the indexed byte range.
+    if (dir !== undefined && dir !== "") {
+      where.push("path >= ? AND path < ? AND instr(path, ?) = 1");
+      params.push(dir + "/", dir + "0", dir + "/");
+    }
+    if (args.assigned_to !== undefined) {
+      const trimmed = args.assigned_to.trim();
+      where.push(trimmed === args.assigned_to ? "assigned_to = ?" : "(assigned_to = ? OR assigned_to = ?)");
+      params.push(args.assigned_to); if (trimmed !== args.assigned_to) params.push(trimmed);
+    }
+    const whereSql = where.join(" AND ");
+
+    const scope = JSON.stringify({ status, dir: dir ?? null, assigned_to: args.assigned_to ?? null });
+    let afterPath: string | undefined;
+    let previousFingerprint: string | undefined;
+    if (args.cursor !== undefined) {
+      const cursor = decodeScanCursor(args.cursor);
+      if (cursor.ledger_id !== ledger.id || cursor.scope !== scope) {
+        throw new LedgerError("The list_files cursor does not match this ledger or filter set. Start a new page without a cursor.", {
+          code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
+        });
+      }
+      afterPath = cursor.after_path;
+      previousFingerprint = cursor.fingerprint;
+    }
+    const { fingerprint, total } = metadataFingerprint(db.prepare(`SELECT path, done_at, done_by, assigned_to
+      FROM scan_targets WHERE ${whereSql} ORDER BY path`).raw().iterate(...params) as IterableIterator<unknown[]>);
+    if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
+      throw new LedgerError("The matching scan files changed. Restart without a cursor.", {
+        code: "CURSOR_STALE", field: "cursor", retry: "after_refresh",
+      });
+    }
+
+    const limit = boundedReadLimit(args.limit, LIST_LIMIT_DEFAULT);
+    const pageParams = [...params];
+    let sql = `SELECT path, done_at, done_by, assigned_to FROM scan_targets WHERE ${whereSql}`;
+    if (afterPath !== undefined) { sql += " AND path > ?"; pageParams.push(afterPath); }
+    sql += " ORDER BY path LIMIT ?";
+    pageParams.push(limit + 1); // one extra row reveals whether a next page exists
+    const fetched = db.prepare(sql).all(...pageParams) as {
+      path: string; done_at: string | null; done_by: string | null; assigned_to: string | null;
+    }[];
+    const hasNext = fetched.length > limit;
+    const page = fetched.slice(0, limit);
+    const nextCursor = hasNext && page.length > 0
+      ? encodeScanCursor({ version: 1, ledger_id: ledger.id, scope, after_path: page[page.length - 1].path, fingerprint })
+      : null;
+
+    return {
+      total,
+      returned: page.length,
+      next_cursor: nextCursor,
+      counts: { total: counts.total, done: counts.done, remaining: counts.total - counts.done },
+      files: page.map((r) => ({
+        path: r.path,
+        done: r.done_at != null,
+        done_at: r.done_at,
+        done_by: r.done_by,
+        assigned_to: r.assigned_to,
+      })),
+    };
+  });
+}
+
+// ---------- ordered work lists ----------
+
+function jsonText(value: unknown, field: string): string | null {
+  if (value === undefined) return null;
+  try {
+    const encoded = stringifyJsonValue(value, field, true);
+    if (encoded === undefined) throw new Error("not JSON");
+    if (encoded.length > MAX_FIELD_CHARS) {
+      throw new LedgerError(`${field} must not exceed ${MAX_FIELD_CHARS} serialized characters.`, { field });
+    }
+    return encoded;
+  } catch (error) {
+    if (error instanceof LedgerError) throw error;
+    throw new LedgerError(`${field} must be JSON-serializable.`, { field });
+  }
+}
+
+interface WorkListRow {
+  id: string; ledger_id: string; name: string; data_json: string | null;
+  assigned_to: string | null;
+  created_by: string; parent_item_id: string | null; created_at: string;
+  revision: number;
+}
+
+interface WorkItemRow {
+  id: string; list_id: string; kind: "task" | "list"; content: string; data_json: string | null;
+  position: number; status: "pending" | "done" | null; resolution_json: string | null;
+  assigned_to: string | null; created_by: string; created_at: string;
+  completed_by: string | null; completed_at: string | null; child_list_id: string | null;
+  tags: string;
+}
+
+const WORK_LIST_WITHOUT_DATA = "id, ledger_id, name, NULL AS data_json, assigned_to, created_by, parent_item_id, created_at, revision";
+const WORK_ITEM_WITHOUT_DATA = "i.id, i.list_id, i.kind, i.content, NULL AS data_json, i.position, i.status, i.resolution_json, i.assigned_to, i.created_by, i.created_at, i.completed_by, i.completed_at, i.child_list_id, i.tags";
+
+function getList(db: Db, id: string, includeData = true): WorkListRow {
+  const columns = includeData ? "*" : WORK_LIST_WITHOUT_DATA;
+  const row = db.prepare(`SELECT ${columns} FROM lists WHERE id = ?`).get(id) as WorkListRow | undefined;
+  if (!row) throw new LedgerError(`No list with id "${id}". Use list_lists with the ledger_id to discover container list IDs.`, { code: "LIST_NOT_FOUND", field: "list_id", retry: "after_refresh" });
+  return row;
+}
+
+function getWorkItem(db: Db, id: string, includeData = true): WorkItemRow & { ledger_id: string } {
+  const columns = includeData ? "i.*" : WORK_ITEM_WITHOUT_DATA;
+  const row = db.prepare(`SELECT ${columns}, l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?`)
+    .get(id) as (WorkItemRow & { ledger_id: string }) | undefined;
+  if (!row) throw new LedgerError(`Item ${id} not found.`, { code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh" });
+  return row;
+}
+
+function workId(prefix: "I" | "L"): string { return `${prefix}-${newLedgerId().slice(2)}`; }
+function parseOptionalJson(value: string | null, field: string, identity: Record<string, unknown>): unknown {
+  return value === null ? null : parseStoredJson(value, field, identity);
+}
+export function requireWorkActor(actorId:string):void{
+  if(typeof actorId!=="string"||!actorId.trim())throw new LedgerError("actor_id is required.",{field:"actor_id"});
+  assertWellFormedText(actorId, "actor_id");
+}
+function uniqueWorkIds(ids:string[]|undefined,field:string):string[]{
+  if(!ids||ids.length===0)throw new LedgerError(`${field} must contain at least one id.`,{field});
+  return [...new Set(ids)];
+}
+
+type ItemOwnerExpectation = { list_id: string; list_revision: number };
+type ItemExpectation = ItemOwnerExpectation & { item_id: string };
+type ListOwnerExpectation = { ledger_id: string; parent_list_id: string | null; list_revision: number };
+type ListAssignmentExpectation = { list_id: string; ledger_id: string; list_revision: number };
+
+function validateItemOwner(value: ItemOwnerExpectation): void {
+  if (!value || typeof value.list_id !== "string" || !Number.isSafeInteger(value.list_revision) || value.list_revision < 1) {
+    throw new LedgerError("Supply a list ID and positive list revision from the same item read.", {
+      code: "INVALID_EXPECTATION", field: "expected_owner",
+    });
+  }
+}
+
+function expectedItems(ids: string[], values?: ItemExpectation[]): Map<string, ItemOwnerExpectation> | undefined {
+  if (values === undefined) return undefined;
+  if (!Array.isArray(values) || values.length !== ids.length) {
+    throw new LedgerError("expected_items must identify every distinct item exactly once.", { code: "INVALID_EXPECTATION", field: "expected_items" });
+  }
+  const result = new Map<string, ItemOwnerExpectation>();
+  const requested = new Set(ids);
+  for (const value of values) {
+    if (!value || typeof value.item_id !== "string" || result.has(value.item_id) || !requested.has(value.item_id)) {
+      throw new LedgerError("expected_items must identify every distinct item exactly once.", { code: "INVALID_EXPECTATION", field: "expected_items" });
+    }
+    validateItemOwner(value);
+    result.set(value.item_id, value);
+  }
+  return result;
+}
+
+function requireItemOwner(db: Db, item: WorkItemRow & { ledger_id: string }, expected?: ItemOwnerExpectation, field = "expected_owner"): void {
+  if (expected === undefined) return;
+  validateItemOwner(expected);
+  if (item.list_id !== expected.list_id) throw new LedgerError("The item moved. Read get_list_item before deciding again.", {
+    code: "ITEM_MOVED", field, retry: "after_refresh",
+    extra: { current_list_id: item.list_id, current_ledger_id: item.ledger_id, suggested_tools: ["get_list_item"] },
+  });
+  const actual = getList(db, item.list_id, false).revision;
+  if (actual !== expected.list_revision) throw new LedgerError("The owning list changed. Read get_list_item before deciding again.", {
+    code: "REVISION_CONFLICT", field, retry: "after_refresh",
+    extra: { current_revision: actual, expected_revision: expected.list_revision, current_list_id: item.list_id },
+  });
+}
+
+function listSnapshot(row: WorkListRow, includeData = true) {
+  return {
+    list_id: row.id, name: row.name, ...(includeData ? { data: parseOptionalJson(row.data_json, "data", { ledger_id: row.ledger_id, list_id: row.id }) } : {}), assigned_to: row.assigned_to,
+    parent_item_id: row.parent_item_id, created_by: row.created_by, created_at: row.created_at,
+    revision: row.revision,
+  };
+}
+
+function itemSnapshot(row: WorkItemRow, includeData = true) {
+  return {
+    item_id: row.id, list_id: row.list_id, kind: row.kind, content: row.content,
+    tags: parseJsonArray(row.tags, "tags", { list_id: row.list_id, item_id: row.id }),
+    ...(includeData ? { data: parseOptionalJson(row.data_json, "data", { list_id: row.list_id, item_id: row.id }) } : {}), position: row.position, status: row.status,
+    resolution: parseOptionalJson(row.resolution_json, "resolution", { list_id: row.list_id, item_id: row.id }), assigned_to: row.assigned_to,
+    created_by: row.created_by, created_at: row.created_at, completed_by: row.completed_by,
+    completed_at: row.completed_at, child_list_id: row.child_list_id,
+  };
+}
+
+function itemRecord(row:WorkItemRow,includeData=true){const {position:_,...record}=itemSnapshot(row,includeData);return record;}
+
+export function getListItem(db: Db, args: { item_id: string; include_data?: boolean }) {
+  return readSnapshot(db, () => {
+    const includeData = args.include_data !== false;
+    const row = getWorkItem(db, args.item_id, includeData);
+    return {
+      ledger_id: row.ledger_id,
+      list_revision: getList(db, row.list_id, false).revision,
+      item: {
+        ...itemRecord(row, includeData),
+        done: row.kind === "task" ? row.status === "done" : null,
+        child_counts: row.child_list_id !== null ? taskCounts(db, row.child_list_id) : null,
+      },
+    };
+  });
+}
+
+function splitsSurrogatePair(text: string, offset: number): boolean {
+  if (offset <= 0 || offset >= text.length) return false;
+  const before = text.charCodeAt(offset - 1);
+  const after = text.charCodeAt(offset);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+export function readListItemField(db: Db, args: {
+  item_id: string;
+  field_path: string[];
+  offset?: number;
+  max_chars?: number;
+  expected_hash?: string;
+}) {
+  if (!Array.isArray(args.field_path) || args.field_path.length === 0 || args.field_path.findIndex(segment => typeof segment !== "string") !== -1) {
+    throw new LedgerError("field_path must be a non-empty array of string keys.", { code: "INVALID_FIELD_PATH", field: "field_path" });
+  }
+  const offset = args.offset === undefined ? 0 : args.offset;
+  const maxChars = args.max_chars === undefined ? 4000 : args.max_chars;
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new LedgerError("offset must be a non-negative safe integer.", { code: "INVALID_OFFSET", field: "offset" });
+  }
+  if (!Number.isSafeInteger(maxChars) || maxChars < 2 || maxChars > MAX_FIELD_CHARS) {
+    throw new LedgerError(`max_chars must be a safe integer between 2 and ${MAX_FIELD_CHARS}.`, { code: "INVALID_MAX_CHARS", field: "max_chars" });
+  }
+  if (args.expected_hash !== undefined && (typeof args.expected_hash !== "string" || !/^[0-9a-f]{64}$/i.test(args.expected_hash))) {
+    throw new LedgerError("expected_hash must be a SHA-256 hexadecimal digest.", { code: "INVALID_HASH", field: "expected_hash" });
+  }
+
+  const root = args.field_path[0];
+  const storedColumns = {
+    item_id: "id", list_id: "list_id", kind: "kind", content: "content", tags: "tags", data: "data_json",
+    status: "status", resolution: "resolution_json", assigned_to: "assigned_to", created_by: "created_by",
+    created_at: "created_at", completed_by: "completed_by", completed_at: "completed_at", child_list_id: "child_list_id",
+  } as const;
+  const column = Object.hasOwn(storedColumns, root) ? storedColumns[root as keyof typeof storedColumns] : undefined;
+  const selected = root === "done" ? ", i.kind, i.status" : root === "child_counts" ? ", i.child_list_id"
+    : column === undefined ? "" : `, i.${column} AS selected_value`;
+  const result = readSnapshot(db, () => {
+    // Only an allowlisted root enters SQL. The owning-list join checks identity
+    // without loading other item payloads or walking an unrelated subtree.
+    const row = db.prepare(`SELECT i.list_id, l.ledger_id${selected}
+      FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?`).get(args.item_id) as {
+        list_id: string; ledger_id: string; selected_value: string | null;
+        kind?: "task" | "list"; status?: "pending" | "done" | null; child_list_id?: string | null;
+      } | undefined;
+    if (!row) throw new LedgerError(`Item ${args.item_id} not found.`, { code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh" });
+    const identity = { list_id: row.list_id, item_id: args.item_id };
+    let value: unknown;
+    if (root === "done") value = row.kind === "task" ? row.status === "done" : null;
+    else if (root === "child_counts") value = row.child_list_id !== null ? taskCounts(db, row.child_list_id!) : null;
+    else if (column === undefined) {
+      throw new LedgerError("No field exists at the requested field_path.", { code: "FIELD_NOT_FOUND", field: "field_path", retry: "after_refresh" });
+    } else if (root === "tags") value = parseJsonArray(row.selected_value!, "tags", identity);
+    else if (root === "data" || root === "resolution") value = row.selected_value === null ? null : parseStoredJson(row.selected_value, root, identity, true);
+    else value = row.selected_value;
+    return { ledger_id: row.ledger_id, value };
+  });
+  let field: unknown = result.value;
+  for (const segment of args.field_path.slice(1)) {
+    if (field === null || typeof field !== "object" || isDeferredJsonNumber(field) || !Object.hasOwn(field, segment)
+      || (Array.isArray(field) && !/^(0|[1-9]\d*)$/.test(segment))) {
+      throw new LedgerError("No field exists at the requested field_path.", { code: "FIELD_NOT_FOUND", field: "field_path", retry: "after_refresh" });
+    }
+    field = (field as Record<string, unknown>)[segment];
+  }
+  assertNotDeferredJsonNumber(field);
+  const encoded = stringifyJsonValue(field, "field_path");
+  if (encoded === undefined) {
+    throw new LedgerError("The requested field is not JSON-serializable.", { code: "FIELD_NOT_SERIALIZABLE", field: "field_path" });
+  }
+  const valueType = field === null ? "null" : Array.isArray(field) ? "array"
+    : typeof field === "string" ? "string" : typeof field === "number" ? "number"
+      : typeof field === "boolean" ? "boolean" : "object";
+  const text = typeof field === "string" ? field : encoded;
+  // Hash the typed JSON value so strings and nonstrings with the same displayed
+  // text differ, and JSON escaping preserves unpaired surrogate distinctions.
+  const hash = createHash("sha256").update(encoded, "utf8").digest("hex");
+  if (args.expected_hash !== undefined && args.expected_hash.toLowerCase() !== hash) {
+    throw new LedgerError("The field changed. Restart the read from offset 0.", {
+      code: "FIELD_CHANGED", field: "expected_hash", retry: "after_refresh", extra: { current_hash: hash },
+    });
+  }
+  if (offset > text.length || splitsSurrogatePair(text, offset)) {
+    throw new LedgerError("offset must be within the field and must not split a surrogate pair.", {
+      code: "INVALID_OFFSET", field: "offset", extra: { length: text.length },
+    });
+  }
+  let end = Math.min(text.length, offset + maxChars);
+  if (splitsSurrogatePair(text, end)) end--;
+  return {
+    item_id: args.item_id,
+    ledger_id: result.ledger_id,
+    value_type: valueType,
+    value: text.slice(offset, end),
+    length: text.length,
+    hash,
+    offset,
+    next_offset: end < text.length ? end : null,
+  };
+}
+
+function taskCounts(db: Db, listId: string): { total: number; done: number; remaining: number } {
+  // Hex encoding makes path membership exact even for legacy IDs containing
+  // separators. Keep the cycle-closing row, but never expand it again.
+  const counts = db.prepare(`WITH RECURSIVE subtree(id,path,cycle,wrong_ledger) AS (
+    SELECT ?, '/' || hex(?) || '/', 0, 0 UNION ALL
+    SELECT i.child_list_id, s.path || hex(i.child_list_id) || '/',
+      instr(s.path, '/' || hex(i.child_list_id) || '/') > 0,
+      child.ledger_id IS NOT parent.ledger_id FROM subtree s
+    JOIN lists parent ON parent.id=s.id
+    JOIN list_items i ON i.list_id=s.id
+    LEFT JOIN lists child ON child.id=i.child_list_id
+    WHERE i.kind='list' AND s.cycle=0 AND s.wrong_ledger=0
+  )
+  SELECT COUNT(i.id) AS total, COALESCE(SUM(i.status='done'),0) AS done,
+    COALESCE(MAX(s.cycle),0) AS cycle, COALESCE(MAX(s.wrong_ledger),0) AS wrong_ledger
+  FROM subtree s LEFT JOIN list_items i ON s.id=i.list_id AND i.kind='task'`)
+    .get(listId, listId) as { total: number; done: number; cycle: number; wrong_ledger: number };
+  if (counts.wrong_ledger) throw new LedgerError("List hierarchy crosses ledger ownership. Inspect its child links.", {
+    code: "LIST_LEDGER_MISMATCH", field: "list_id", retry: "manual_decision", extra: { list_id: listId },
+  });
+  if (counts.cycle) throw new LedgerError("List hierarchy contains a cycle.", {
+    code: "LIST_CYCLE", field: "list_id", extra: { list_id: listId },
+  });
+  return { total: counts.total, done: counts.done, remaining: counts.total - counts.done };
+}
+
+function taskCountsByLedger(db: Db, ledgerId: string): Map<string,{total:number;done:number;remaining:number}> {
+  const rows=db.prepare(`WITH RECURSIVE subtree(root_id,id,path,cycle,wrong_ledger) AS (
+    SELECT id,id,'/' || hex(id) || '/',0,0 FROM lists WHERE ledger_id=?
+    UNION ALL
+    SELECT s.root_id,i.child_list_id,s.path || hex(i.child_list_id) || '/',
+      instr(s.path, '/' || hex(i.child_list_id) || '/') > 0,
+      child.ledger_id IS NOT parent.ledger_id FROM subtree s
+    JOIN lists parent ON parent.id=s.id
+    JOIN list_items i ON i.list_id=s.id
+    LEFT JOIN lists child ON child.id=i.child_list_id
+    WHERE i.kind='list' AND s.cycle=0 AND s.wrong_ledger=0
+  )
+  SELECT s.root_id,COUNT(i.id) AS total,COALESCE(SUM(i.status='done'),0) AS done,MAX(s.cycle) AS cycle,MAX(s.wrong_ledger) AS wrong_ledger
+  FROM subtree s LEFT JOIN list_items i ON i.list_id=s.id AND i.kind='task'
+  GROUP BY s.root_id`).all(ledgerId) as Array<{root_id:string;total:number;done:number;cycle:number;wrong_ledger:number}>;
+  const foreign = rows.find(row => row.wrong_ledger);
+  if (foreign) throw new LedgerError("List hierarchy crosses ledger ownership. Inspect its child links.", {
+    code: "LIST_LEDGER_MISMATCH", field: "ledger_id", retry: "manual_decision", extra: { ledger_id: ledgerId, list_id: foreign.root_id },
+  });
+  const cyclic = rows.find(row => row.cycle);
+  if (cyclic) throw new LedgerError("List hierarchy contains a cycle.", {
+    code: "LIST_CYCLE", field: "ledger_id", extra: { ledger_id: ledgerId, list_id: cyclic.root_id },
+  });
+  return new Map(rows.map(row=>[row.root_id,{total:row.total,done:row.done,remaining:row.total-row.done}]));
+}
+
+function recordWorkEvent(db: Db, args: {
+  ledger_id: string; list_id: string | null; related_list_id?: string | null; subject_kind: "list" | "item"; subject_id: string;
+  actor_id: string; event_type: string; old_value?: unknown; new_value?: unknown; at?: string;
+}): void {
+  const identity = { ledger_id: args.ledger_id, list_id: args.list_id, subject_id: args.subject_id,
+    ...(args.subject_kind === "item" ? { item_id: args.subject_id } : {}) };
+  for (const value of [args.old_value, args.new_value]) {
+    if (value !== null && typeof value === "object") {
+      for (const field of ["position", "revision"] as const) {
+        if (!Object.hasOwn(value, field)) continue;
+        const number = (value as Record<string, unknown>)[field];
+        if (typeof number === "number" && (!Number.isFinite(number) || (Number.isInteger(number) && !Number.isSafeInteger(number)))) {
+          throw new LedgerError(`The stored ${field} cannot be retained exactly in history. The original record was left unchanged.`, {
+            code: `UNREPRESENTABLE_HISTORY_${field.toUpperCase()}`, field, retry: "manual_decision", extra: identity,
+          });
+        }
+      }
+    }
+  }
+  db.prepare(`INSERT INTO work_events
+    (ledger_id,list_id,related_list_id,subject_kind,subject_id,actor_id,event_type,old_value_json,new_value_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(
+    args.ledger_id, args.list_id, args.related_list_id ?? null, args.subject_kind, args.subject_id, args.actor_id, args.event_type,
+    args.old_value === undefined ? null : stringifyJsonValue(args.old_value, "old_value"),
+    args.new_value === undefined ? null : stringifyJsonValue(args.new_value, "new_value"), args.at ?? nowIso(),
+  );
+}
+
+function itemOrder(db: Db, listId: string): { ids: string[]; positions: Map<string, number> } {
+  const rows = db.prepare("SELECT id,position FROM list_items WHERE list_id=? ORDER BY position,id")
+    .all(listId) as { id: string; position: number }[];
+  return { ids: rows.map(row => row.id), positions: new Map(rows.map(row => [row.id, row.position])) };
+}
+
+function renumberItems(db: Db, listId: string, ids: string[], positions: ReadonlyMap<string, number>): void {
+  const update = db.prepare("UPDATE list_items SET list_id=?, position=? WHERE id=?");
+  ids.forEach((id, index) => {
+    const position = (index + 1) * 1000;
+    // The map contains only this list's members. A newly moved item is absent
+    // and must update its owner even when its numeric position is unchanged.
+    if (positions.get(id) !== position) update.run(listId, position, id);
+  });
+}
+
+function bumpListsAndAncestors(db: Db, initialIds: Iterable<string>): void {
+  const pending = [...initialIds];
+  const seen = new Set<string>();
+  const parent = db.prepare(`SELECT l.revision,l.ledger_id,l.parent_item_id,pi.list_id AS parent_list_id,
+    pi.kind AS parent_kind,pi.child_list_id AS parent_child_id,pl.ledger_id AS parent_ledger_id
+    FROM lists l LEFT JOIN list_items pi ON pi.id=l.parent_item_id
+    LEFT JOIN lists pl ON pl.id=pi.list_id WHERE l.id=?`);
+  while (pending.length > 0) {
+    const id = pending.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const row = parent.get(id) as { revision: number; ledger_id: string; parent_item_id: string | null;
+      parent_list_id: string | null; parent_kind: string | null; parent_child_id: string | null; parent_ledger_id: string | null } | undefined;
+    if (row && row.parent_item_id !== null && (row.parent_list_id === null || row.parent_kind !== "list"
+      || row.parent_child_id !== id || row.parent_ledger_id !== row.ledger_id)) {
+      throw new LedgerError("The list and its parent item do not have matching ownership and links.", {
+        code: "LIST_PARENT_MISMATCH", field: "list_id", retry: "manual_decision", extra: { list_id: id },
+      });
+    }
+    if (row && (!Number.isSafeInteger(row.revision) || row.revision >= Number.MAX_SAFE_INTEGER)) {
+      throw new LedgerError("List revision is exhausted.", { code: "REVISION_EXHAUSTED" });
+    }
+    db.prepare("UPDATE lists SET revision=revision+1 WHERE id=?").run(id);
+    if (row && row.parent_list_id !== null) pending.push(row.parent_list_id);
+  }
+}
+
+export const MAX_LIST_DEPTH = 32;
+const LIST_TREE_MAX_CHARS = 40_000;
+const LIST_TREE_ENTRY_LIMIT = 500;
+
+function listDepth(db: Db, listId: string): number {
+  let current = getList(db, listId);
+  let depth = 1;
+  const seen = new Set([current.id]);
+  while (current.parent_item_id !== null) {
+    const parentItem = getWorkItem(db, current.parent_item_id);
+    if (seen.has(parentItem.list_id)) throw new LedgerError("List hierarchy contains a cycle.", { code: "LIST_CYCLE" });
+    seen.add(parentItem.list_id);
+    current = getList(db, parentItem.list_id);
+    depth += 1;
+  }
+  return depth;
+}
+
+function subtreeDepthAndIds(db: Db, rootListId: string): { depth: number; ids: Set<string> } {
+  const rows = db.prepare(`WITH RECURSIVE tree(id, depth) AS (
+    SELECT ?, 1 UNION ALL
+    SELECT i.child_list_id, tree.depth + 1 FROM tree
+    JOIN list_items i ON i.list_id=tree.id WHERE i.child_list_id IS NOT NULL AND tree.depth <= ?
+  ) SELECT id, depth FROM tree`).iterate(rootListId, MAX_LIST_DEPTH) as Iterable<{ id: string; depth: number }>;
+  const ids = new Set<string>();
+  let depth = 1;
+  for (const row of rows) { ids.add(row.id); depth = Math.max(depth, row.depth); }
+  return { depth, ids };
+}
+
+function assertValidListMove(db: Db, item: WorkItemRow, targetListId: string): void {
+  if (item.child_list_id === null) return;
+  const subtree = subtreeDepthAndIds(db, item.child_list_id);
+  if (subtree.ids.has(targetListId)) {
+    throw new LedgerError("A nested list cannot be moved into itself or one of its descendants.", { code: "LIST_CYCLE" });
+  }
+  if (listDepth(db, targetListId) + subtree.depth > MAX_LIST_DEPTH) {
+    throw new LedgerError(`List nesting cannot exceed ${MAX_LIST_DEPTH} levels.`, { code: "LIST_DEPTH_EXCEEDED" });
+  }
+}
+
+function listNameTaken(name:string,ledgerId:string):LedgerError{
+  return new LedgerError(`A root list named "${name}" already exists in ledger "${ledgerId}". Choose a different name or use list_lists to recover it.`,
+    {code:"LIST_NAME_TAKEN",field:"name",retry:"never",extra:{suggested_tools:["list_lists"]}});
+}
+
+export function createList(db: Db, args: { ledger_id: string; name: string; actor_id: string; data?: unknown; assigned_to?: string }) {
+  requireRawText(args, ["name", "assigned_to"]);
+  requireWorkActor(args.actor_id); if (!args.name?.trim()) throw new LedgerError("name is required.");
+  if (args.assigned_to !== undefined && !args.assigned_to.trim()) throw new LedgerError("assigned_to must be non-empty when provided.");
+  const data = jsonText(args.data, "data");
+  const id = workId("L");
+  immediateTx(db, () => {
+    requireOpenLedger(db, args.ledger_id, {});
+    if(db.prepare("SELECT 1 FROM lists WHERE ledger_id=? AND parent_item_id IS NULL AND name=?").get(args.ledger_id,args.name.trim()))
+      throw listNameTaken(args.name.trim(),args.ledger_id);
+    const at = nowIso();
+    try{db.prepare(`INSERT INTO lists
+      (id,ledger_id,name,data_json,assigned_to,created_by,parent_item_id,created_at)
+      VALUES (?,?,?,?,?,?,NULL,?)`).run(id,args.ledger_id,args.name.trim(),data,args.assigned_to?.trim() ?? null,args.actor_id,at);
+    }catch(error){if((error as Error&{code?:string}).code==="SQLITE_CONSTRAINT_UNIQUE")throw listNameTaken(args.name.trim(),args.ledger_id);throw error;}
+    recordWorkEvent(db, { ledger_id:args.ledger_id,list_id:id,subject_kind:"list",subject_id:id,
+      actor_id:args.actor_id,event_type:"created",new_value:listSnapshot(getList(db,id)),at });
+  });
+  return { list_id: id };
+}
+
+export function addListItem(db: Db, args: {
+  list_id: string; kind?: string; content: string; data?: unknown; child_list_data?: unknown;
+  actor_id: string; assigned_to?: string; before_item_id?: string; after_item_id?: string;
+  tags?: string[];
+}) {
+  if (!args.content?.trim() || !args.actor_id?.trim()) throw new LedgerError("content and actor_id are required.");
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["content", "assigned_to"]);
+  if (args.before_item_id !== undefined && args.after_item_id !== undefined) {
+    throw new LedgerError("Use either before_item_id or after_item_id, not both.", { code: "LIST_ANCHOR_CONFLICT" });
+  }
+  if (args.assigned_to !== undefined && !args.assigned_to.trim()) throw new LedgerError("assigned_to must be non-empty when provided.");
+  const data = jsonText(args.data, "data");
+  const childData = jsonText(args.child_list_data, "child_list_data");
+  const tags = canonicalTags(args.tags ?? []);
+  const encodedTags = JSON.stringify(tags);
+  if (encodedTags.length > MAX_FIELD_CHARS) throw new LedgerError("Serialized tags exceed the field limit.", { code: "INVALID_TAG", field: "tags" });
+  const id = workId("I");
+  let childListId: string | null = null;
+  immediateTx(db, () => {
+    const list = getList(db, args.list_id); requireOpenLedger(db, list.ledger_id, {});
+    const { ids, positions } = itemOrder(db, list.id);
+    let insertAt = ids.length;
+    const anchor = args.before_item_id ?? args.after_item_id;
+    if (anchor !== undefined) {
+      const anchorItem = getWorkItem(db, anchor);
+      if (anchorItem.list_id !== list.id) {
+        throw new LedgerError("Anchor item belongs to another list.", {
+          code: "LIST_ANCHOR_MISMATCH",
+          field: args.before_item_id !== undefined ? "before_item_id" : "after_item_id",
+        });
+      }
+      insertAt = ids.indexOf(anchor) + (args.after_item_id !== undefined ? 1 : 0);
+    }
+    const kind = args.kind ?? "task";
+    if (kind !== "task" && kind !== "list") throw new LedgerError("kind must be task or list.");
+    if (kind === "list") {
+      if (tags.length) throw new LedgerError("Tags belong to task items, not structural nested-list entries.", { code: "INVALID_TAG_OWNER", field: "tags" });
+      if (listDepth(db, list.id) >= MAX_LIST_DEPTH) throw new LedgerError(`List nesting cannot exceed ${MAX_LIST_DEPTH} levels.`, { code:"LIST_DEPTH_EXCEEDED" });
+      childListId = workId("L");
+    } else if (args.child_list_data !== undefined) {
+      throw new LedgerError("child_list_data is valid only when kind=list.", { field:"child_list_data" });
+    }
+    const at = nowIso();
+    if (childListId) db.prepare(`INSERT INTO lists
+      (id,ledger_id,name,data_json,assigned_to,created_by,parent_item_id,created_at)
+      VALUES (?,?,?,?,?,?,?,?)`).run(childListId,list.ledger_id,args.content.trim(),childData,args.assigned_to?.trim() ?? null,args.actor_id,id,at);
+    ids.splice(insertAt,0,id);
+    db.prepare(`INSERT INTO list_items
+      (id,list_id,kind,content,data_json,position,status,assigned_to,created_by,created_at,child_list_id,tags)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+        id,list.id,kind,args.content.trim(),data,(insertAt+1)*1000,
+        kind === "task" ? "pending" : null,kind === "task" ? args.assigned_to?.trim() ?? null : null,args.actor_id,at,childListId,
+        encodedTags,
+      );
+    positions.set(id, (insertAt + 1) * 1000);
+    renumberItems(db,list.id,ids,positions);
+    bumpListsAndAncestors(db,[list.id]);
+    const item = getWorkItem(db,id);
+    recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:list.id,subject_kind:"item",subject_id:id,
+      actor_id:args.actor_id,event_type:"created",new_value:itemSnapshot(item),at});
+    if (childListId) recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:childListId,subject_kind:"list",subject_id:childListId,
+      actor_id:args.actor_id,event_type:"created",new_value:listSnapshot(getList(db,childListId)),at});
+  });
+  return { item_id: id, child_list_id: childListId };
+}
+
+export function moveListItem(db: Db, args: {
+  item_id: string; actor_id: string; source_list_id: string; target_list_id: string;
+  expected_source_revision: number; expected_target_revision: number;
+  before_item_id?: string; after_item_id?: string;
+}) {
+  if (args.before_item_id !== undefined && args.after_item_id !== undefined) {
+    throw new LedgerError("Use either before_item_id or after_item_id, not both.", { code: "LIST_ANCHOR_CONFLICT" });
+  }
+  requireWorkActor(args.actor_id);
+  let result = { moved:false, list_id:"" };
+  immediateTx(db, () => {
+    const item = getWorkItem(db,args.item_id);
+    if (item.list_id !== args.source_list_id) {
+      throw new LedgerError("The item moved to another source list. Read get_list_item before deciding on another move.", {
+        code: "ITEM_MOVED", field: "source_list_id", retry: "after_refresh",
+        extra: { current_list_id: item.list_id, current_ledger_id: item.ledger_id, suggested_tools: ["get_list_item"] },
+      });
+    }
+    const source = getList(db,item.list_id,false);
+    requireOpenLedger(db, item.ledger_id, {});
+    const anchorId = args.before_item_id ?? args.after_item_id;
+    if (anchorId === item.id) throw new LedgerError("An item cannot anchor itself.");
+    const anchor = anchorId !== undefined ? getWorkItem(db,anchorId) : undefined;
+    const target = getList(db,args.target_list_id);
+    if (target.ledger_id !== item.ledger_id) {
+      throw new LedgerError("Items cannot move across ledgers.", { code: "LIST_CROSS_LEDGER_MOVE", field: "target_list_id" });
+    }
+    if (anchor && anchor.list_id !== target.id) {
+      throw new LedgerError("The anchor does not belong to target_list_id.", { code: "LIST_ANCHOR_MISMATCH", field: "target_list_id" });
+    }
+    for (const [field, actual, expected] of [
+      ["expected_source_revision", source.revision, args.expected_source_revision],
+      ["expected_target_revision", target.revision, args.expected_target_revision],
+    ] as const) {
+      if (!Number.isSafeInteger(expected) || expected < 1) {
+        throw new LedgerError(`${field} must be a positive safe integer.`, { code: "INVALID_REVISION", field });
+      }
+      if (actual !== expected) {
+        throw new LedgerError("The list changed. Read its latest state before deciding again.", {
+          code: "REVISION_CONFLICT", field, retry: "after_refresh",
+          extra: { current_revision: actual, expected_revision: expected },
+        });
+      }
+    }
+    assertValidListMove(db,item,target.id);
+    const sourceOrder = itemOrder(db,item.list_id);
+    const originalSourceIds = sourceOrder.ids;
+    const sourceIds = originalSourceIds.filter(id => id !== item.id);
+    const targetOrder = target.id === item.list_id ? sourceOrder : itemOrder(db,target.id);
+    const targetIds = target.id === item.list_id ? sourceIds : targetOrder.ids;
+    let insertAt = targetIds.length;
+    if (anchorId !== undefined) insertAt = targetIds.indexOf(anchorId) + (args.after_item_id !== undefined ? 1 : 0);
+    targetIds.splice(insertAt,0,item.id);
+    const noOp = target.id === item.list_id && originalSourceIds.every((id,index) => id === targetIds[index]);
+    result = { moved:!noOp, list_id:target.id };
+    if (noOp) return;
+    const before = itemSnapshot(item);
+    if (target.id !== item.list_id) renumberItems(db,item.list_id,sourceIds,sourceOrder.positions);
+    renumberItems(db,target.id,targetIds,targetOrder.positions);
+    bumpListsAndAncestors(db,new Set([item.list_id,target.id]));
+    const after = itemSnapshot(getWorkItem(db,item.id));
+    recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:target.id,subject_kind:"item",subject_id:item.id,
+      related_list_id:item.list_id===target.id?null:item.list_id,actor_id:args.actor_id,event_type:"moved",old_value:before,new_value:after});
+  });
+  return result;
+}
+
+export function removeListItem(db: Db, args: { item_id: string; actor_id: string; expected_owner?: ItemOwnerExpectation }) {
+  requireWorkActor(args.actor_id);
+  immediateTx(db, () => {
+    const item = getWorkItem(db,args.item_id);
+    requireItemOwner(db, item, args.expected_owner);
+    requireOpenLedger(db, item.ledger_id, {});
+    if (item.child_list_id !== null) {
+      const child = getList(db, item.child_list_id);
+      if (item.kind !== "list" || child.ledger_id !== item.ledger_id || child.parent_item_id !== item.id) {
+        throw new LedgerError("The item and child list do not have matching ownership and links. Inspect the hierarchy before removing it.", {
+          code: "LIST_PARENT_MISMATCH", field: "item_id", retry: "manual_decision",
+          extra: { item_id: item.id, list_id: child.id, ledger_id: item.ledger_id, child_ledger_id: child.ledger_id },
+        });
+      }
+    }
+    if (item.child_list_id !== null && (db.prepare("SELECT COUNT(*) AS c FROM list_items WHERE list_id=?").get(item.child_list_id) as {c:number}).c > 0) {
+      throw new LedgerError("Cannot remove a non-empty nested list.", { code: "LIST_NOT_EMPTY", field: "item_id" });
+    }
+    const at=nowIso();
+    recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:item.id,
+      actor_id:args.actor_id,event_type:"removed",old_value:itemSnapshot(item),at});
+    if (item.child_list_id !== null) recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.child_list_id,subject_kind:"list",subject_id:item.child_list_id,
+      actor_id:args.actor_id,event_type:"removed",old_value:listSnapshot(getList(db,item.child_list_id)),at});
+    db.prepare("DELETE FROM list_items WHERE id=?").run(item.id);
+    if (item.child_list_id !== null) db.prepare("DELETE FROM lists WHERE id=?").run(item.child_list_id);
+    const order = itemOrder(db,item.list_id);
+    renumberItems(db,item.list_id,order.ids,order.positions);
+    bumpListsAndAncestors(db,[item.list_id]);
+  });
+  return { removed: true };
+}
+
+export function removeList(db: Db,args:{list_id:string;actor_id:string;expected_owner?:ListOwnerExpectation}) {
+  requireWorkActor(args.actor_id);
+  immediateTx(db,()=>{
+    const list=getList(db,args.list_id);
+    const parentItem = list.parent_item_id === null ? null : getWorkItem(db, list.parent_item_id);
+    if (parentItem !== null && (parentItem.kind !== "list" || parentItem.child_list_id !== list.id || parentItem.ledger_id !== list.ledger_id)) {
+      throw new LedgerError("The list and its parent item do not have matching ownership and links. Inspect the hierarchy before removing it.", {
+        code:"LIST_PARENT_MISMATCH", field:"list_id", retry:"manual_decision",
+        extra:{list_id:list.id,ledger_id:list.ledger_id,parent_item_id:parentItem.id},
+      });
+    }
+    if (args.expected_owner !== undefined) {
+      const expected = args.expected_owner;
+      if (!expected || typeof expected.ledger_id !== "string"
+        || (expected.parent_list_id !== null && typeof expected.parent_list_id !== "string")
+        || !Number.isSafeInteger(expected.list_revision) || expected.list_revision < 1) {
+        throw new LedgerError("Supply the ledger, parent list, and revision from the same list read.", { code:"INVALID_EXPECTATION",field:"expected_owner" });
+      }
+      const parent = parentItem?.list_id ?? null;
+      if (list.ledger_id !== expected.ledger_id || parent !== expected.parent_list_id) {
+        throw new LedgerError("The list moved. Read get_list_tree before deciding again.", { code:"LIST_MOVED",field:"expected_owner",retry:"after_refresh",
+          extra:{current_ledger_id:list.ledger_id,current_parent_list_id:parent,current_revision:list.revision} });
+      }
+      if (list.revision !== expected.list_revision) {
+        throw new LedgerError("The list changed. Read its current state before deciding again.", { code:"REVISION_CONFLICT",field:"list_revision",retry:"after_refresh",
+          extra:{current_revision:list.revision,expected_revision:expected.list_revision} });
+      }
+    }
+    requireOpenLedger(db,list.ledger_id,{});
+    if ((db.prepare("SELECT COUNT(*) AS c FROM list_items WHERE list_id=?").get(list.id) as {c:number}).c>0) {
+      throw new LedgerError("Cannot remove a non-empty list. Remove its items first.", { code: "LIST_NOT_EMPTY", field: "list_id" });
+    }
+    const at=nowIso();
+    recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:list.id,subject_kind:"list",subject_id:list.id,
+      actor_id:args.actor_id,event_type:"removed",old_value:listSnapshot(list),at});
+    if (parentItem !== null) {
+      const parent=parentItem;
+      recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:parent.list_id,subject_kind:"item",subject_id:parent.id,
+        actor_id:args.actor_id,event_type:"removed",old_value:itemSnapshot(parent),at});
+      db.prepare("DELETE FROM list_items WHERE id=?").run(parent.id);
+      db.prepare("DELETE FROM lists WHERE id=?").run(list.id);
+      const order = itemOrder(db,parent.list_id);
+      renumberItems(db,parent.list_id,order.ids,order.positions);
+      bumpListsAndAncestors(db,[parent.list_id]);
+    } else db.prepare("DELETE FROM lists WHERE id=?").run(list.id);
+  });
+  return {removed:true};
+}
+
+export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: string; resolution?: unknown; expected_items?: ItemExpectation[] }) {
+  requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.item_ids,"item_ids");
+  const expectations = expectedItems(ids, args.expected_items);
+  const resolution = jsonText(args.resolution, "resolution"); let marked = 0; let already = 0;
+  const changedLists=new Set<string>();
+  immediateTx(db, () => { for (const id of ids) {
+    const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
+    if (item.kind !== "task") throw new LedgerError("Only task items can be completed.", { code:"ITEM_NOT_TASK",field:"item_ids" });
+    if (item.status === "done") { already++; continue; }
+    const at = nowIso();
+    db.prepare("UPDATE list_items SET status='done',resolution_json=?,completed_by=?,completed_at=? WHERE id=?").run(resolution,args.actor_id,at,id);
+    recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,
+      actor_id:args.actor_id,event_type:"completed",old_value:itemSnapshot(item),new_value:itemSnapshot(getWorkItem(db,id)),at});
+    changedLists.add(item.list_id);
+    marked++;
+  } bumpListsAndAncestors(db,changedLists); });
+  return { marked_done: marked, already_done: already };
+}
+
+export function reopenListItems(db: Db, args: { item_ids: string[]; actor_id: string; expected_items?: ItemExpectation[] }) {
+  requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.item_ids,"item_ids");
+  const expectations = expectedItems(ids, args.expected_items);
+  let reopened = 0; const changedLists=new Set<string>(); immediateTx(db, () => { for (const id of ids) {
+    const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
+    if (item.kind !== "task") throw new LedgerError("Only task items can be reopened.", { code:"ITEM_NOT_TASK",field:"item_ids" });
+    const at = nowIso();
+    const changed = db.prepare("UPDATE list_items SET status='pending',resolution_json=NULL,completed_by=NULL,completed_at=NULL WHERE id=? AND status='done'").run(id).changes;
+    if (changed) {
+      recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,
+        actor_id:args.actor_id,event_type:"reopened",old_value:itemSnapshot(item),new_value:itemSnapshot(getWorkItem(db,id)),at});
+      changedLists.add(item.list_id);
+    }
+    reopened += changed;
+  } bumpListsAndAncestors(db,changedLists); }); return { reopened };
+}
+
+export function assignListItems(db: Db, args: { item_ids: string[]; assigned_to: string | null; actor_id: string; expected_items?: ItemExpectation[] }) {
+  requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.item_ids,"item_ids");
+  const expectations = expectedItems(ids, args.expected_items);
+  requireRawText(args, ["assigned_to"]);
+  if (args.assigned_to !== null && !args.assigned_to.trim()) throw new LedgerError("assigned_to must be non-empty when provided.");
+  let assigned = 0; const changedLists=new Set<string>();
+  immediateTx(db, () => { for (const id of ids) {
+    const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
+    if (item.kind !== "task") throw new LedgerError("Assign the child list itself with assign_lists; list-link items are structural.", { code:"ITEM_NOT_TASK",field:"item_ids" });
+    const next=args.assigned_to?.trim() ?? null; if(item.assigned_to===next) continue;
+    db.prepare("UPDATE list_items SET assigned_to=? WHERE id=?").run(next,id); assigned++;
+    recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,
+      actor_id:args.actor_id,event_type:"assigned",old_value:itemSnapshot(item),new_value:itemSnapshot(getWorkItem(db,id))});
+    changedLists.add(item.list_id);
+  } bumpListsAndAncestors(db,changedLists); });
+  return { assigned };
+}
+
+export function assignLists(db:Db,args:{list_ids:string[];assigned_to:string|null;actor_id:string;expected_lists?:ListAssignmentExpectation[]}){let assigned=0;
+  requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.list_ids,"list_ids");
+  let expected: Map<string, ListAssignmentExpectation> | undefined;
+  if (args.expected_lists !== undefined) {
+    if (!Array.isArray(args.expected_lists) || args.expected_lists.length !== ids.length) {
+      throw new LedgerError("expected_lists must identify every distinct list exactly once.", { code:"INVALID_EXPECTATION",field:"expected_lists" });
+    }
+    expected = new Map();
+    const requested = new Set(ids);
+    for (const value of args.expected_lists) {
+      if (!value || typeof value.list_id !== "string" || !requested.has(value.list_id) || expected.has(value.list_id)
+        || typeof value.ledger_id !== "string" || !value.ledger_id.trim()
+        || !Number.isSafeInteger(value.list_revision) || value.list_revision < 1) {
+        throw new LedgerError("expected_lists must identify every distinct list, owning ledger and positive revision.", { code:"INVALID_EXPECTATION",field:"expected_lists" });
+      }
+      expected.set(value.list_id, value);
+    }
+  }
+  requireRawText(args, ["assigned_to"]);
+  if(args.assigned_to!==null&&!args.assigned_to.trim())throw new LedgerError("assigned_to must be non-empty when provided.");
+  const next = args.assigned_to?.trim() ?? null;
+  immediateTx(db,()=>{for(const id of ids){const list=getList(db,id);const observation=expected?.get(id);
+    if (observation && list.ledger_id !== observation.ledger_id) throw new LedgerError("The list moved to another ledger. Read it before deciding again.", {
+      code:"LIST_MOVED",field:"expected_lists",retry:"after_refresh",extra:{list_id:id,current_ledger_id:list.ledger_id,current_revision:list.revision},
+    });
+    if (observation && list.revision !== observation.list_revision) throw new LedgerError("The list changed. Read it before deciding again.", {
+      code:"REVISION_CONFLICT",field:"expected_lists",retry:"after_refresh",extra:{list_id:id,current_revision:list.revision,expected_revision:observation.list_revision},
+    });
+    requireOpenLedger(db,list.ledger_id,{});
+    if(list.assigned_to===next)continue;
+    if(!Number.isSafeInteger(list.revision)||list.revision>=Number.MAX_SAFE_INTEGER) {
+      throw new LedgerError("List revision is exhausted.", {code:"REVISION_EXHAUSTED"});
+    }
+    db.prepare("UPDATE lists SET assigned_to=?,revision=revision+1 WHERE id=?").run(next,id);
+    recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:id,subject_kind:"list",subject_id:id,actor_id:args.actor_id,
+      event_type:"assigned",old_value:listSnapshot(list),new_value:listSnapshot(getList(db,id))}); assigned++;
+  }}); return {assigned};
+}
+
+interface WorkCursor {version:1;scope:string;after:string;revision?:number;fingerprint?:string}
+function encodeWorkCursor(cursor:WorkCursor):string{return encodeBoundedCursor(cursor);}
+function decodeWorkCursor(input:string,tool:string):WorkCursor{try{const c=JSON.parse(Buffer.from(input,"base64url").toString("utf8")) as WorkCursor;
+  if(!c||Array.isArray(c)||c.version!==1||typeof c.scope!=="string"||typeof c.after!=="string"
+    ||(c.revision!==undefined&&(!Number.isSafeInteger(c.revision)||c.revision<1))
+    ||(c.fingerprint!==undefined&&(typeof c.fingerprint!=="string"||!/^[0-9a-f]{64}$/.test(c.fingerprint))))throw new Error();return c;
+}catch{throw new LedgerError(`Invalid ${tool} cursor. Use next_cursor from the previous page.`,{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});}}
+
+export function listLists(db: Db, args: { ledger_id: string; limit?:number; cursor?:string; include_data?:boolean }) {
+  return readSnapshot(db,()=>{
+  const includeData = args.include_data !== false;
+  const ledger = getLedger(db,args.ledger_id); const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT); const scope=ledger.id;
+  let afterCreated:string|undefined,afterId:string|undefined,previousFingerprint:string|undefined;
+  if(args.cursor!==undefined){const c=decodeWorkCursor(args.cursor,"list_lists");if(c.scope!==scope)throw new LedgerError("The list_lists cursor does not match this ledger.",
+    {code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
+    try {
+      const parsed: unknown = JSON.parse(c.after);
+      if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") throw new Error("invalid cursor");
+      [afterCreated,afterId]=parsed as [string,string];
+      if (c.fingerprint === undefined) throw new Error("missing fingerprint");
+      previousFingerprint=c.fingerprint;
+    } catch {
+      throw new LedgerError("Invalid list_lists cursor. Restart without a cursor.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+    }
+  }
+  const { fingerprint, total }=metadataFingerprint(db.prepare("SELECT created_at,id FROM lists WHERE ledger_id=? ORDER BY created_at,id")
+    .raw().iterate(ledger.id) as IterableIterator<unknown[]>);
+  if(previousFingerprint!==undefined&&previousFingerprint!==fingerprint)throw new LedgerError("The matching lists changed. Restart without a cursor.",
+    {code:"CURSOR_STALE",field:"cursor",retry:"after_refresh"});
+  const params:unknown[]=[ledger.id]; let after="";
+  if(afterCreated!==undefined){after=" AND (l.created_at>? OR (l.created_at=? AND l.id>?))";params.push(afterCreated,afterCreated,afterId);}
+  params.push(limit+1);
+  const rows = db.prepare(`SELECT ${includeData ? "l.*" : WORK_LIST_WITHOUT_DATA} FROM lists l
+    WHERE l.ledger_id=?${after} ORDER BY l.created_at,l.id LIMIT ?`).all(...params) as WorkListRow[];
+  const counts=taskCountsByLedger(db,ledger.id);
+  const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
+  return {total,returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:JSON.stringify([last.created_at,last.id]),fingerprint}):null,
+    lists:page.map(r=>({...listSnapshot(r,includeData),counts:counts.get(r.id)??{total:0,done:0,remaining:0}}))};});
+}
+
+type ListTreePosition = {
+  entry_kind: "list" | "item";
+  subject_id: string;
+  list_id: string;
+  depth: number;
+};
+
+type ListTreeEntry =
+  | {
+      entry_kind: "list";
+      depth: number;
+      list: ReturnType<typeof listSnapshot> & {
+        parent_list_id: string | null;
+        counts: { total: number; done: number; remaining: number };
+      };
+    }
+  | {
+      entry_kind: "item";
+      depth: number;
+      item: ReturnType<typeof itemRecord> & {
+        done: boolean | null;
+        child_counts: { total: number; done: number; remaining: number } | null;
+      };
+    };
+
+/**
+ * Return one bounded, depth-first view over root lists or one selected subtree.
+ * The serialized budget counts entries, not the response wrapper. The first
+ * entry is always returned, matching get_bugs' soft-budget behavior.
+ */
+export function getListTree(db: Db, args: { ledger_id: string; root_list_id?: string; max_chars?: number; include_data?: boolean }) {
+  return readSnapshot(db, () => {
+    const ledger = getLedger(db, args.ledger_id);
+    const includeData = args.include_data !== false;
+    const maxChars = args.max_chars ?? LIST_TREE_MAX_CHARS;
+    if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
+      throw new LedgerError("max_chars must be a positive safe integer.", {
+        code: "INVALID_MAX_CHARS",
+        field: "max_chars",
+      });
+    }
+
+    const countsByList = args.root_list_id !== undefined ? new Map<string, ReturnType<typeof taskCounts>>() : taskCountsByLedger(db, ledger.id);
+    let roots: Iterable<WorkListRow>;
+    if (args.root_list_id !== undefined) {
+      const root = getList(db, args.root_list_id, includeData);
+      if (root.ledger_id !== ledger.id) {
+        throw new LedgerError("root_list_id belongs to another ledger.", {
+          code: "LIST_LEDGER_MISMATCH",
+          field: "root_list_id",
+        });
+      }
+      roots = [root];
+    } else {
+      roots = db.prepare(`SELECT ${includeData ? "*" : WORK_LIST_WITHOUT_DATA} FROM lists
+        WHERE ledger_id=? AND parent_item_id IS NULL
+        ORDER BY created_at,id LIMIT ?`).iterate(ledger.id, LIST_TREE_ENTRY_LIMIT + 1) as IterableIterator<WorkListRow>;
+    }
+
+    const entries: ListTreeEntry[] = [];
+    const countsFor = (listId: string): ReturnType<typeof taskCounts> => {
+      let counts = countsByList.get(listId);
+      if (!counts) {
+        counts = taskCounts(db, listId);
+        countsByList.set(listId, counts);
+      }
+      return counts;
+    };
+    const seenLists = new Set<string>();
+    let serializedChars = 0;
+    let truncated = false;
+    let truncatedReason: "max_chars" | "entry_limit" | null = null;
+    let truncatedAt: ListTreePosition | null = null;
+
+    const entryLimitReached = (position: ListTreePosition): boolean => {
+      if (entries.length < LIST_TREE_ENTRY_LIMIT) return false;
+      truncated = true;
+      truncatedReason = "entry_limit";
+      truncatedAt = position;
+      return true;
+    };
+
+    const include = (entry: ListTreeEntry, position: ListTreePosition): boolean => {
+      const size = JSON.stringify(entry).length;
+      if (entries.length > 0 && serializedChars + size > maxChars) {
+        truncated = true;
+        truncatedReason = "max_chars";
+        truncatedAt = position;
+        return false;
+      }
+      entries.push(entry);
+      serializedChars += size;
+      return true;
+    };
+
+    const walk = (list: WorkListRow, depth: number): boolean => {
+      if (seenLists.has(list.id)) {
+        throw new LedgerError("List hierarchy contains a cycle.", { code: "LIST_CYCLE" });
+      }
+      seenLists.add(list.id);
+      const counts = countsFor(list.id);
+      let parentListId: string | null = null;
+      if (list.parent_item_id !== null) {
+        const parent = db.prepare("SELECT i.list_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?")
+          .get(list.parent_item_id) as { list_id: string } | undefined;
+        if (!parent) throw new LedgerError(`Item ${list.parent_item_id} not found.`, { code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh" });
+        parentListId = parent.list_id;
+      }
+      const listPosition = { entry_kind: "list", subject_id: list.id, list_id: list.id, depth } satisfies ListTreePosition;
+      if (entryLimitReached(listPosition)) return false;
+      const listEntry: ListTreeEntry = {
+        entry_kind: "list",
+        depth,
+        list: {
+          ...listSnapshot(list, includeData),
+          parent_list_id: parentListId,
+          counts,
+        },
+      };
+      if (!include(listEntry, listPosition)) return false;
+
+      const queryLimit = Math.max(1, LIST_TREE_ENTRY_LIMIT - entries.length + 1);
+      const items = db.prepare(`SELECT ${includeData ? "i.*" : WORK_ITEM_WITHOUT_DATA}
+        FROM list_items i WHERE i.list_id=? ORDER BY i.position,i.id LIMIT ?`)
+        .iterate(list.id, queryLimit) as IterableIterator<WorkItemRow>;
+      for (const item of items) {
+        const itemDepth = depth + 1;
+        const itemPosition = { entry_kind: "item", subject_id: item.id, list_id: item.list_id, depth: itemDepth } satisfies ListTreePosition;
+        if (entryLimitReached(itemPosition)) return false;
+        const itemEntry: ListTreeEntry = {
+          entry_kind: "item",
+          depth: itemDepth,
+          item: {
+            ...itemRecord(item, includeData),
+            done: item.kind === "task" ? item.status === "done" : null,
+            child_counts: item.child_list_id !== null ? countsFor(item.child_list_id) : null,
+          },
+        };
+        if (!include(itemEntry, itemPosition)) return false;
+        if (item.child_list_id !== null && !walk(getList(db, item.child_list_id, includeData), depth + 2)) return false;
+      }
+      return true;
+    };
+
+    for (const root of roots) {
+      if (!walk(root, 0)) break;
+    }
+
+    return {
+      ledger_id: ledger.id,
+      root_list_id: args.root_list_id ?? null,
+      max_chars: maxChars,
+      entry_limit: LIST_TREE_ENTRY_LIMIT,
+      serialized_entry_chars: serializedChars,
+      returned: entries.length,
+      truncated,
+      truncated_reason: truncatedReason,
+      truncated_at: truncatedAt,
+      entries,
+    };
+  });
+}
+
+export function listItems(db: Db, args: { list_id: string; status?: string; limit?:number; cursor?:string; include_data?:boolean }) {
+  return readSnapshot(db,()=>{
+  const includeData = args.include_data !== false;
+  const list = getList(db,args.list_id,includeData); const status = args.status ?? "all";
+  if (!["pending","done","all"].includes(status)) throw new LedgerError("status must be pending, done, or all.");
+  const scope=JSON.stringify({list_id:list.id,status,...(status==="pending"?{unfinished:"non-done"}:{})});let afterPos:number|undefined,afterId:string|undefined;
+  if(args.cursor!==undefined){const c=decodeWorkCursor(args.cursor,"list_items");
+    if(c.scope!==scope){
+      // Old pending cursors are safe only when the expanded filter includes no
+      // legacy statuses that the old server omitted.
+      const legacyScope=JSON.stringify({list_id:list.id,status});
+      const legacySafe=status==="pending" && c.scope===legacyScope && !db.prepare(`SELECT 1 FROM list_items
+        WHERE list_id=? AND kind='task' AND (status IS NULL OR status COLLATE BINARY NOT IN ('pending','done')) LIMIT 1`).get(list.id);
+      if(!legacySafe)throw new LedgerError("The list_items cursor does not match this list and filter. Restart without a cursor.",
+        {code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
+    }
+    try {
+      const parsed: unknown = JSON.parse(c.after);
+      if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "number" || !Number.isFinite(parsed[0])
+        || typeof parsed[1] !== "string" || c.revision === undefined) throw new Error("invalid cursor");
+      [afterPos,afterId]=parsed as [number,string];
+    } catch {
+      throw new LedgerError("Invalid list_items cursor. Restart without a cursor.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+    }
+    if(c.revision!==list.revision)throw new LedgerError("The list_items cursor is stale. Restart without a cursor.",
+      {code:"CURSOR_STALE",field:"cursor",retry:"after_refresh"});}
+  const statusSql=status==="all"?"":status==="pending"?" AND i.kind='task' AND i.status IS NOT 'done'":" AND i.kind='task' AND i.status='done'";
+  const baseParams:unknown[]=[list.id];
+  if (afterId !== undefined) {
+    const anchor = db.prepare(`SELECT i.position FROM list_items i WHERE i.id=? AND i.list_id=?${statusSql}`)
+      .get(afterId, ...baseParams) as { position: number } | undefined;
+    if (!anchor || anchor.position !== afterPos) {
+      throw new LedgerError("Invalid list_items cursor position. Restart without a cursor.", {code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+    }
+  }
+  const total=(db.prepare(`SELECT COUNT(*) AS c FROM list_items i WHERE i.list_id=?${statusSql}`).get(...baseParams) as {c:number}).c;
+  const counts=taskCounts(db,list.id);
+  // The cursor's number may be a rounded legacy INTEGER. Order using the exact
+  // SQLite value belonging to its checked anchor, never that JS approximation.
+  const pageParams=[...baseParams];let after="";if(afterId!==undefined){after=" AND (i.position,i.id)>((SELECT position FROM list_items WHERE id=?),?)";pageParams.push(afterId,afterId);}
+  const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);pageParams.push(limit+1);
+  const rows=db.prepare(`SELECT ${includeData ? "i.*" : WORK_ITEM_WITHOUT_DATA} FROM list_items i WHERE i.list_id=?${statusSql}${after} ORDER BY i.position,i.id LIMIT ?`).all(...pageParams) as WorkItemRow[];
+  const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
+  return {list:listSnapshot(list,includeData),total,returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,revision:list.revision,after:stringifyJsonValue([last.position,last.id],"cursor")!}):null,
+    counts,items:page.map(r=>({...itemRecord(r,includeData),done:r.kind==="task"?r.status==="done":null,
+      child_counts:r.child_list_id !== null ? taskCounts(db,r.child_list_id):null}))};});
+}
+
+export function listWorkHistory(db:Db,args:{ledger_id:string;list_id?:string;item_id?:string;limit?:number;cursor?:string}){
+  return readSnapshot(db,()=>{
+  getLedger(db,args.ledger_id);const scope=JSON.stringify({ledger_id:args.ledger_id,list_id:args.list_id??null,item_id:args.item_id??null});
+  let afterId:bigint|undefined;if(args.cursor!==undefined){const c=decodeWorkCursor(args.cursor,"list_work_history");
+    if(c.scope!==scope)throw new LedgerError("The history cursor does not match these filters.",
+      {code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
+    if(!/^(0|-?[1-9][0-9]{0,18})$/.test(c.after)||BigInt(c.after)>9223372036854775807n||BigInt(c.after)<-9223372036854775808n) {
+      throw new LedgerError("Invalid list_work_history cursor. Restart without a cursor.",
+        {code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+    }
+    afterId=BigInt(c.after);
+  }
+  const where:string[]=[];const params:unknown[]=[];
+  if(afterId!==undefined){where.push("id>?");params.push(afterId);}
+  if (args.item_id !== undefined) {
+    const historical = db.prepare("SELECT 1 FROM work_events WHERE ledger_id=? AND subject_kind='item' AND subject_id=? LIMIT 1").get(args.ledger_id,args.item_id);
+    const current = db.prepare("SELECT 1 FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=? AND l.ledger_id=?").get(args.item_id,args.ledger_id);
+    if (!historical && !current) throw new LedgerError("The item has no current or historical membership in this ledger.",{code:"ITEM_NOT_FOUND",field:"item_id"});
+  } else { where.push("ledger_id=?"); params.push(args.ledger_id); }
+  if(args.list_id !== undefined){where.push("(list_id=? OR related_list_id=?)");params.push(args.list_id,args.list_id);}if(args.item_id !== undefined){where.push("subject_kind='item' AND subject_id=?");params.push(args.item_id);}
+  const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);params.push(limit+1);
+  const rows=db.prepare(`SELECT * FROM work_events WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`).safeIntegers(true).all(...params) as {id:bigint;ledger_id:string;list_id:string|null;related_list_id:string|null;subject_kind:string;subject_id:string;actor_id:string;event_type:string;old_value_json:string|null;new_value_json:string|null;created_at:string}[];
+  const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
+  return{returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:String(last.id)}):null,events:page.map(r=>{
+    const identity={event_id:r.id.toString(),ledger_id:r.ledger_id,list_id:r.list_id,...(r.subject_kind==="item"?{item_id:r.subject_id}:{})};
+    return {event_id:r.id.toString(),ledger_id:r.ledger_id,list_id:r.list_id,related_list_id:r.related_list_id,subject_kind:r.subject_kind,subject_id:r.subject_id,actor_id:r.actor_id,event_type:r.event_type,
+      old_value:parseOptionalJson(r.old_value_json,"old_value",identity),new_value:parseOptionalJson(r.new_value_json,"new_value",identity),created_at:r.created_at};
+  })};});
+}
+
+// ---------- find_similar_bugs ----------
+
+interface SimilarBugsArgs {
+  ledger_id: string;
+  min_title_similarity?: number;
+  actionable_only?: boolean;
+  top?: number;
+}
+
+// Location-independent dedup. find_duplicate_candidates only clusters bugs whose
+// line ranges overlap, so two finders who anchor the same defect at different lines
+// (a producer-side vs a consumer-side anchor) never compare. This returns ranked
+// PAIRS of bugs whose titles meet the threshold, regardless of location. Pairs (not
+// transitive clusters) so every reported score is the exact pairwise similarity, and
+// top bounds the output even at a low threshold. Candidates for mark_duplicate, never
+// a merge. O(n^2) comparisons. The output working set remains bounded by `top`.
+export function findSimilarBugs(db: Db, args: SimilarBugsArgs) {
+  const ledger = getLedger(db, args.ledger_id);
+  const threshold = args.min_title_similarity === undefined ? 0.5 : args.min_title_similarity;
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new LedgerError("min_title_similarity must be a finite number between 0 and 1.", {
+      code: "INVALID_FILTER", field: "min_title_similarity",
+    });
+  }
+  const top = boundedReadLimit(args.top, DUPLICATE_TOP_DEFAULT, "top");
+  const actionableOnly = args.actionable_only !== false;
+
+  const where = ["b.ledger_id = ?", "b.duplicate_of_uid IS NULL"];
+  if (actionableOnly) where.push("b.resolution = 'open' AND b.verdict != 'refuted'");
+  const rows = db.prepare(
+    `SELECT b.seq, b.public_id, b.title, b.verdict, b.resolution, l.path, l.start_line, l.end_line
+     FROM bugs b LEFT JOIN bug_locations l ON l.ledger_id = b.ledger_id AND l.bug_seq = b.seq AND l.idx = 0
+     WHERE ${where.join(" AND ")} ORDER BY b.seq`,
+  ).all(ledger.id) as {
+    seq: number; public_id: string | null; title: string; verdict: string; resolution: string;
+    path: string | null; start_line: number | null; end_line: number | null;
+  }[];
+
+  const tokens = rows.map((r) => titleTokens(r.title));
+  // Strongest first; stable tiebreak so paging is deterministic.
+  const byScore = (a: { i: number; j: number; score: number }, b: { i: number; j: number; score: number }) =>
+    b.score - a.score || rows[a.i].seq - rows[b.i].seq || rows[a.j].seq - rows[b.j].seq;
+  const pairs: { i: number; j: number; score: number }[] = [];
+  let totalPairs = 0;
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      const s = jaccard(tokens[i], tokens[j]);
+      if (s < threshold) continue;
+      totalPairs += 1;
+      // Keep the raw score for ranking and trimming; rounding here would collapse
+      // distinct scores into the same bucket and let the seq tiebreak drop a strictly
+      // stronger pair. Round only at output. (Restores the "trim stays exact" property.)
+      pairs.push({ i, j, score: s });
+      // At a very low threshold the qualifying pairs are O(n^2); keep only the
+      // strongest `top` so the working set stays O(top). Trimmed pairs rank below
+      // the kept ones and can never re-enter the final top, so this stays exact.
+      if (pairs.length >= top * 4) { pairs.sort(byScore); pairs.length = top; }
+    }
+  }
+  pairs.sort(byScore);
+  const page = pairs.slice(0, top);
+  const entry = (r: typeof rows[number]) => {
+    const bugId = r.public_id ?? formatBugId(r.seq);
+    const identity = { ledger_id: ledger.id, bug_id: bugId, path: r.path, location_idx: 0 };
+    return {
+      bug_id: bugId,
+      title: r.title,
+      file: r.path,
+      start_line: r.path === null ? null : storedLineCoordinate(r.start_line, "start_line", identity),
+      end_line: r.path === null ? null : storedLineCoordinate(r.end_line, "end_line", identity),
+      verdict: r.verdict,
+      resolution: r.resolution,
+    };
+  };
+  return {
+    total_pairs: totalPairs,
+    returned: page.length,
+    pairs: page.map((p) => ({
+      title_similarity: Math.round(p.score * 100) / 100,
+      bugs: [entry(rows[p.i]), entry(rows[p.j])],
+    })),
+  };
+}
+
+export const ATTACHMENT_LIMIT_BYTES = 16 * 1024 * 1024;
+
+interface AttachmentOwnerArgs {
+  ledger_id: string;
+  bug_id?: string;
+  item_id?: string;
+}
+
+export interface AttachmentMetadata {
+  attachment_id: string;
+  ledger_id: string;
+  subject_kind: "ledger" | "bug" | "item";
+  subject_id: string;
+  name: string;
+  char_length: number;
+  byte_length: number;
+  hash: string;
+  created_at: string;
+  created_by: string;
+  metadata?: AttachmentMetadataInput;
+}
+
+type StoredAttachmentMetadata = Omit<AttachmentMetadata, "metadata"> & { metadata_json: unknown };
+const ATTACHMENT_METADATA_COLUMNS = "id AS attachment_id, ledger_id, subject_kind, subject_id, name, char_length, byte_length, content_hash AS hash, created_at, created_by, metadata_json";
+
+export function attachmentSubject(db: Db, args: AttachmentOwnerArgs): { kind: AttachmentMetadata["subject_kind"]; id: string } {
+  if (args.bug_id !== undefined && args.item_id !== undefined) {
+    throw new LedgerError("Use at most one of bug_id and item_id.", { code: "ATTACHMENT_OWNER_CONFLICT", field: "item_id" });
+  }
+  if (args.bug_id !== undefined) return { kind: "bug", id: formatBugId(resolveBugSeq(db, args.ledger_id, args.bug_id)) };
+  if (args.item_id !== undefined) {
+    if (typeof args.item_id !== "string") {
+      throw new LedgerError("item_id must be a string.", { code: "INVALID_ATTACHMENT_OWNER", field: "item_id" });
+    }
+    return { kind: "item", id: args.item_id };
+  }
+  return { kind: "ledger", id: args.ledger_id };
+}
+
+function storageReadLimit(value: number | undefined): number {
+  const limit = value === undefined ? LIST_LIMIT_DEFAULT : value;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT_MAX) {
+    throw new LedgerError(`limit must be a safe integer between 1 and ${LIST_LIMIT_MAX}.`, { code: "INVALID_LIMIT", field: "limit" });
+  }
+  return limit;
+}
+
+export function addAttachment(db: Db, args: AttachmentOwnerArgs & {
+  name: string; content: string; actor_id: string; metadata?: AttachmentMetadataInput; expected_context?: AttachmentContext; request_id?: string;
+}): AttachmentMetadata {
+  if (typeof args.name !== "string" || !args.name.trim() || args.name.length > MAX_FIELD_CHARS) {
+    throw new LedgerError(`name must be non-empty and at most ${MAX_FIELD_CHARS} characters.`, { code: "INVALID_ATTACHMENT_NAME", field: "name" });
+  }
+  if (typeof args.actor_id !== "string" || !args.actor_id.trim() || args.actor_id.length > MAX_FIELD_CHARS) {
+    throw new LedgerError(`actor_id must be non-empty and at most ${MAX_FIELD_CHARS} characters.`, { code: "INVALID_ACTOR", field: "actor_id" });
+  }
+  requireRawText(args, ["name", "actor_id"]);
+  if (typeof args.content !== "string") {
+    throw new LedgerError("content must be a string.", { code: "INVALID_ATTACHMENT_CONTENT", field: "content" });
+  }
+  if (/[\uD800-\uDFFF]/u.test(args.content)) {
+    throw new LedgerError("content must not contain unpaired UTF-16 surrogates.", { code: "INVALID_ATTACHMENT_CONTENT", field: "content" });
+  }
+  const byteLength = Buffer.byteLength(args.content, "utf8");
+  if (byteLength > ATTACHMENT_LIMIT_BYTES) {
+    throw new LedgerError(`content must not exceed ${ATTACHMENT_LIMIT_BYTES} UTF-8 bytes.`, {
+      code: "ATTACHMENT_TOO_LARGE", field: "content", extra: { byte_length: byteLength, limit_bytes: ATTACHMENT_LIMIT_BYTES },
+    });
+  }
+  const producerMetadata = args.metadata === undefined ? undefined : normalizeAttachmentMetadata(args.metadata);
+  const expectedContext = args.expected_context === undefined ? undefined : normalizeAttachmentContext(args.expected_context);
+  const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "add_attachment", actor_id: args.actor_id,
+    request_id: args.request_id, payload: { bug_id: args.bug_id, item_id: args.item_id, name: args.name, content: args.content,
+      metadata: args.metadata, expected_context: args.expected_context } });
+  const previous = lookupWriteReceipt<AttachmentMetadata>(db, request);
+  if (previous !== undefined) return previous;
+  const hash = createHash("sha256").update(args.content, "utf8").digest("hex");
+  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    getLedger(db, args.ledger_id);
+    const subject = attachmentSubject(db, args);
+    requireOpenLedger(db, args.ledger_id, {});
+    if (subject.kind === "bug") getBugRow(db, args.ledger_id, parseBugId(subject.id));
+    if (subject.kind === "item" && getWorkItem(db, subject.id).ledger_id !== args.ledger_id) {
+      throw new LedgerError("The attachment owner belongs to another ledger.", { code: "ATTACHMENT_OWNER_MISMATCH", field: "item_id" });
+    }
+    const destination: AttachmentContext = { ledger_id: args.ledger_id, kind: subject.kind,
+      record_id: subject.kind === "bug" ? publicBugId(db, args.ledger_id, parseBugId(subject.id)) : subject.id };
+    for (const [field, context] of [["expected_context", expectedContext], ["metadata.context", producerMetadata?.context]] as const) {
+      if (context && (context.ledger_id !== destination.ledger_id || context.kind !== destination.kind || context.record_id !== destination.record_id)) {
+        throw new LedgerError("The declared attachment context does not match the destination.", {
+          code: "ATTACHMENT_CONTEXT_MISMATCH", field, extra: { expected_context: context, destination_context: destination },
+        });
+      }
+    }
+    if (producerMetadata) requireAttachmentReferences(db, producerMetadata);
+    const id = `A-${newLedgerId().slice(2)}`;
+    const at = nowIso();
+    db.prepare(`INSERT INTO attachments
+      (id, ledger_id, subject_kind, subject_id, name, content, char_length, byte_length, content_hash, created_at, created_by, metadata_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, args.ledger_id, subject.kind, subject.id, args.name, args.content, args.content.length, byteLength, hash, at, args.actor_id,
+        producerMetadata === undefined ? null : JSON.stringify(producerMetadata));
+    return publicAttachmentMetadata(db, db.prepare(`SELECT ${ATTACHMENT_METADATA_COLUMNS} FROM attachments WHERE id=?`).get(id) as StoredAttachmentMetadata);
+  }));
+}
+
+export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: number; cursor?: string }) {
+  return readSnapshot(db, () => {
+  getLedger(db, args.ledger_id);
+  const subject = attachmentSubject(db, args);
+  const limit = storageReadLimit(args.limit);
+  const scope = JSON.stringify({ ledger_id: args.ledger_id, subject_kind: subject.kind, subject_id: subject.id });
+  let afterId: string | undefined;
+  let previousFingerprint: string | undefined;
+  if (args.cursor !== undefined) {
+    const cursor = decodeWorkCursor(args.cursor, "list_attachments");
+    if (cursor.scope !== scope) {
+      throw new LedgerError("The attachment cursor does not match this owner.", { code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh" });
+    }
+    if (cursor.fingerprint === undefined) {
+      throw new LedgerError("Invalid list_attachments cursor. Restart without a cursor.", {
+        code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+      });
+    }
+    afterId = cursor.after;
+    previousFingerprint = cursor.fingerprint;
+  }
+    const bugOwner = subject.kind === "bug" ? getBugRow(db, args.ledger_id, parseBugId(subject.id)) : undefined;
+    const publicOwnerId = bugOwner ? bugOwner.public_id ?? formatBugId(bugOwner.seq) : subject.id;
+    // Item existence is deliberately unchecked: its evidence remains available
+    // after removal. Bugs cannot be removed, so missing bug owners are errors.
+    const ownerWhere = bugOwner
+      ? "ledger_id=? AND subject_kind=? AND ledger_attachment_bug_seq(subject_id)=?"
+      : "ledger_id=? AND subject_kind=? AND subject_id=?";
+    const ownerParams = [args.ledger_id, subject.kind, bugOwner ? bugOwner.seq : subject.id];
+    const { fingerprint, total } = metadataFingerprint(db.prepare(`SELECT ${ATTACHMENT_METADATA_COLUMNS} FROM attachments
+      WHERE ${ownerWhere} ORDER BY id`).raw().iterate(...ownerParams) as IterableIterator<unknown[]>);
+    if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
+      throw new LedgerError("The matching attachments changed. Restart without a cursor.", {
+        code: "CURSOR_STALE", field: "cursor", retry: "after_refresh",
+      });
+    }
+    if (afterId !== undefined && !db.prepare(`SELECT 1 FROM attachments WHERE id=? AND ${ownerWhere}`)
+      .get(afterId, ...ownerParams)) {
+      throw new LedgerError("Invalid list_attachments cursor position. Restart without a cursor.", {
+        code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+      });
+    }
+    const rows = db.prepare(`SELECT ${ATTACHMENT_METADATA_COLUMNS} FROM attachments
+      WHERE ${ownerWhere}${afterId === undefined ? "" : " AND id>?"}
+      ORDER BY id LIMIT ?`).all(...ownerParams, ...(afterId === undefined ? [] : [afterId]), limit + 1) as StoredAttachmentMetadata[];
+    const hasNext = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    return {
+      total,
+      returned: page.length,
+      next_cursor: hasNext && last ? encodeWorkCursor({ version: 1, scope, after: last.attachment_id, fingerprint }) : null,
+      attachments: page.map(row => publicAttachmentMetadata(db, row, publicOwnerId)),
+    };
+  });
+}
+
+function publicAttachmentMetadata(db: Db, stored: StoredAttachmentMetadata, publicOwnerId?: string): AttachmentMetadata {
+  const { metadata_json, ...metadata } = stored;
+  const producerMetadata = readAttachmentMetadata(metadata_json);
+  return { ...metadata,
+    ...(metadata.subject_kind === "bug" ? { subject_id: publicOwnerId ?? publicBugId(db, metadata.ledger_id, parseBugId(metadata.subject_id)) } : {}),
+    ...(producerMetadata === undefined ? {} : { metadata: producerMetadata }) };
+}
+
+interface AttachmentReadCacheEntry {
+  attachmentId: string;
+  hash: string;
+  dataVersion: number;
+  totalChanges: bigint;
+  content: string;
+}
+
+// Retain at most one body process-wide, conservatively charging two bytes per
+// UTF-16 code unit. Weak ownership does not keep a database connection alive.
+const ATTACHMENT_READ_CACHE_BYTES = 32 * 1024 * 1024;
+const attachmentReadCache = new WeakMap<Db, AttachmentReadCacheEntry>();
+let attachmentReadCacheOwner: WeakRef<Db> | undefined;
+
+function clearAttachmentReadCache(): void {
+  const owner = attachmentReadCacheOwner?.deref();
+  if (owner) attachmentReadCache.delete(owner);
+  attachmentReadCacheOwner = undefined;
+}
+
+export function readAttachment(db: Db, args: { attachment_id: string; offset?: number; max_chars?: number; expected_hash?: string }) {
+  const offset = args.offset === undefined ? 0 : args.offset;
+  const maxChars = args.max_chars === undefined ? 4000 : args.max_chars;
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new LedgerError("offset must be a non-negative safe integer.", { code: "INVALID_OFFSET", field: "offset" });
+  }
+  if (!Number.isSafeInteger(maxChars) || maxChars < 2 || maxChars > MAX_FIELD_CHARS) {
+    throw new LedgerError(`max_chars must be a safe integer between 2 and ${MAX_FIELD_CHARS}.`, { code: "INVALID_MAX_CHARS", field: "max_chars" });
+  }
+  if (args.expected_hash !== undefined && (typeof args.expected_hash !== "string" || !/^[0-9a-f]{64}$/i.test(args.expected_hash))) {
+    throw new LedgerError("expected_hash must be a SHA-256 hexadecimal digest.", { code: "INVALID_HASH", field: "expected_hash" });
+  }
+  // An existing transaction may read uncommitted content and later roll back.
+  // Such reads must neither reuse nor populate the cross-call body cache.
+  const cacheAllowed = !db.inTransaction;
+  const read = () => {
+    const metadata = db.prepare(`SELECT ${ATTACHMENT_METADATA_COLUMNS} FROM attachments WHERE id=?`)
+      .get(args.attachment_id) as StoredAttachmentMetadata | undefined;
+    if (!metadata) {
+      throw new LedgerError("Attachment not found.", { code: "ATTACHMENT_NOT_FOUND", field: "attachment_id", retry: "after_refresh" });
+    }
+    if (args.expected_hash !== undefined && args.expected_hash.toLowerCase() !== metadata.hash) {
+      throw new LedgerError("The attachment hash does not match. Restart the read from offset 0.", {
+        code: "FIELD_CHANGED", field: "expected_hash", retry: "after_refresh", extra: { current_hash: metadata.hash },
+      });
+    }
+    const dataVersion = cacheAllowed ? db.pragma("data_version", { simple: true }) as number : undefined;
+    const totalChanges = cacheAllowed ? db.prepare("SELECT total_changes()").pluck().safeIntegers(true).get() as bigint : undefined;
+    const cached = cacheAllowed ? attachmentReadCache.get(db) : undefined;
+    let content: string;
+    if (cached && cached.attachmentId === args.attachment_id && cached.hash === metadata.hash
+      && cached.dataVersion === dataVersion && cached.totalChanges === totalChanges) {
+      content = cached.content;
+    } else {
+      // Decode the bytes in the database's own encoding before trusting the
+      // logical UTF-8 hash. SQLite's normal TEXT conversion can replace invalid
+      // bytes with U+FFFD, concealing corruption of an original U+FFFD.
+      const stored = db.prepare("SELECT typeof(content) AS content_type, CASE WHEN typeof(content)='text' THEN CAST(content AS BLOB) END AS content_bytes FROM attachments WHERE id=?")
+        .get(args.attachment_id) as { content_type: string; content_bytes: unknown } | undefined;
+      const encoding = db.pragma("encoding", { simple: true }) as string;
+      let body: string | undefined;
+      let invalidEncoding = false;
+      if (stored?.content_type === "text" && Buffer.isBuffer(stored.content_bytes)) {
+        try {
+          body = new TextDecoder(encoding.toLowerCase(), { fatal: true, ignoreBOM: true }).decode(stored.content_bytes);
+        } catch {
+          invalidEncoding = true;
+        }
+      }
+      const computedHash = typeof body === "string" ? createHash("sha256").update(body, "utf8").digest("hex") : undefined;
+      const computedCharLength = typeof body === "string" ? body.length : undefined;
+      const computedByteLength = typeof body === "string" ? Buffer.byteLength(body, "utf8") : undefined;
+      if (typeof body !== "string" || computedHash !== metadata.hash
+        || computedCharLength !== metadata.char_length || computedByteLength !== metadata.byte_length) {
+        throw new LedgerError("Stored attachment content does not match its recorded integrity metadata.", {
+          code: "ATTACHMENT_INTEGRITY_ERROR", field: "attachment_id", retry: "manual_decision",
+          extra: { attachment_id: metadata.attachment_id,
+            recorded_hash: metadata.hash, recorded_char_length: metadata.char_length, recorded_byte_length: metadata.byte_length,
+            ...(typeof body === "string"
+              ? { computed_hash: computedHash, computed_char_length: computedCharLength, computed_byte_length: computedByteLength }
+              : { content_type: stored?.content_type ?? "undefined", ...(invalidEncoding ? { invalid_encoding: encoding } : {}) }),
+          },
+        });
+      }
+      content = body;
+      if (cacheAllowed) {
+        clearAttachmentReadCache();
+        if (content.length <= ATTACHMENT_READ_CACHE_BYTES / 2) {
+          attachmentReadCache.set(db, {
+            attachmentId: args.attachment_id, hash: metadata.hash,
+            dataVersion: dataVersion!, totalChanges: totalChanges!, content,
+          });
+          attachmentReadCacheOwner = new WeakRef(db);
+        }
+      }
+    }
+    if (offset > content.length || splitsSurrogatePair(content, offset)) {
+      throw new LedgerError("offset must be within the attachment and must not split a surrogate pair.", {
+        code: "INVALID_OFFSET", field: "offset", extra: { length: content.length },
+      });
+    }
+    let end = Math.min(content.length, offset + maxChars);
+    if (splitsSurrogatePair(content, end)) end--;
+    return { ...publicAttachmentMetadata(db, metadata), value: content.slice(offset, end), offset, next_offset: end < content.length ? end : null };
+  };
+  return cacheAllowed ? readSnapshot(db, read) : read();
+}
+
+export function setBugWorkFields(db: Db, args: {
+  ledger_id: string;
+  bug_id: string;
+  actor_id: string;
+  assigned_to?: string | null;
+  work_state?: string | null;
+  blocking_reason?: string | null;
+}) {
+  requireWorkActor(args.actor_id);
+  const fields = ["assigned_to", "work_state", "blocking_reason"] as const;
+  const updates: { field: typeof fields[number]; value: string | null }[] = [];
+  for (const field of fields) {
+    const value = args[field];
+    if (value === undefined) continue;
+    if (value !== null && (typeof value !== "string" || !value.trim() || value.length > MAX_FIELD_CHARS)) {
+      throw new LedgerError(`${field} must be null or a non-empty string of at most ${MAX_FIELD_CHARS} characters.`, {
+        code: "INVALID_WORK_FIELD", field,
+      });
+    }
+    if (value !== null) assertWellFormedText(value, field);
+    updates.push({ field, value: value === null ? null : value.trim() });
+  }
+  if (updates.length === 0) {
+    throw new LedgerError("Provide at least one work field to update.", { code: "EMPTY_CHANGE_SET" });
+  }
+  return immediateTx(db, () => {
+    requireOpenLedger(db, args.ledger_id, {});
+    const seq = resolveBugSeq(db, args.ledger_id, args.bug_id);
+    const bug = getBugRow(db, args.ledger_id, seq);
+    const changed: string[] = [];
+    for (const { field, value } of updates) {
+      if (bug[field] === value) continue;
+      db.prepare(`UPDATE bugs SET ${field}=? WHERE ledger_id=? AND seq=?`).run(value, args.ledger_id, seq);
+      logEdit(db, args.ledger_id, seq, args.actor_id, field, bug[field], value, {});
+      changed.push(field);
+    }
+    return { changed };
+  });
+}
+
+interface BugChangeCursor {
+  version: 1;
+  scope: string[] | null;
+  after_id: string;
+  after_triage_id?: string;
+}
+
+type BugChangePosition = { lifecycle: bigint; triage: bigint };
+
+function changeFeedSelection(db: Db, ledgerIds: string[] | undefined): string[] | null {
+  if (ledgerIds === undefined) return null;
+  if (!Array.isArray(ledgerIds) || ledgerIds.length < 1 || ledgerIds.length > 500
+    || ledgerIds.findIndex(id => typeof id !== "string" || !id.trim()) !== -1) {
+    throw new LedgerError("ledger_ids must contain between 1 and 500 non-empty ledger IDs.", {
+      code: "INVALID_LEDGER_SELECTION", field: "ledger_ids",
+    });
+  }
+  const selected = [...new Set(ledgerIds)].sort();
+  const found = new Set((db.prepare(`SELECT id FROM ledgers WHERE id IN (${selected.map(() => "?").join(",")})`)
+    .all(...selected) as { id: string }[]).map(row => row.id));
+  const missing = selected.filter(id => !found.has(id));
+  if (missing.length > 0) {
+    throw new LedgerError("One or more selected ledgers do not exist. Use find_ledgers to look up the intended ledgers and replace the missing IDs in ledger_ids.", {
+      code: "LEDGER_NOT_FOUND", field: "ledger_ids", retry: "after_refresh", extra: { missing_ledger_ids: missing },
+    });
+  }
+  return selected;
+}
+
+function changeFeedMaximum(db: Db, editRowid: string): BugChangePosition {
+  const lifecycle = (db.prepare("SELECT id FROM bug_events ORDER BY id DESC LIMIT 1").safeIntegers(true)
+    .get() as { id: bigint } | undefined)?.id ?? 0n;
+  const triage = (db.prepare(`SELECT ${editRowid} FROM edit_log ORDER BY ${editRowid} DESC LIMIT 1`)
+    .safeIntegers(true).pluck().get() as bigint | undefined) ?? 0n;
+  return { lifecycle, triage };
+}
+
+function encodeBugChangeCursor(scope: string[] | null, position: BugChangePosition): string {
+  return encodeBoundedCursor({ version: 1, scope, after_id: position.lifecycle.toString(),
+    after_triage_id: position.triage.toString() } satisfies BugChangeCursor);
+}
+
+function bugChangePosition(value: unknown): bigint {
+  if (typeof value !== "string" || !/^(0|-?[1-9]\d{0,18})$/.test(value)) throw new Error("Invalid event ID");
+  const id = BigInt(value);
+  if (id < -9223372036854775808n || id > 9223372036854775807n) throw new Error("Invalid event ID");
+  return id;
+}
+
+function decodeBugChangeCursor(input: string, scope: string[] | null): { lifecycle: bigint; triage?: bigint } {
+  let cursor: Partial<BugChangeCursor>;
+  let position: { lifecycle: bigint; triage?: bigint };
+  try {
+    cursor = JSON.parse(Buffer.from(input, "base64url").toString("utf8")) as Partial<BugChangeCursor>;
+    if (!cursor || typeof cursor !== "object" || cursor.version !== 1
+      || !(cursor.scope === null || (Array.isArray(cursor.scope) && cursor.scope.findIndex(id => typeof id !== "string") === -1))) {
+      throw new Error("invalid cursor");
+    }
+    position = { lifecycle: bugChangePosition(cursor.after_id), ...(cursor.after_triage_id === undefined ? {} : { triage: bugChangePosition(cursor.after_triage_id) }) };
+  } catch {
+    throw new LedgerError("Invalid list_bug_changes cursor.", { code: "INVALID_CURSOR", field: "cursor" });
+  }
+  if (JSON.stringify(cursor.scope) !== JSON.stringify(scope)) {
+    throw new LedgerError("The change cursor does not match this ledger selection.", {
+      code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
+    });
+  }
+  return position;
+}
+
+export function bugChangeCursor(db: Db, ledger_ids?: string[]): string {
+  return readSnapshot(db, () => encodeBugChangeCursor(changeFeedSelection(db, ledger_ids), changeFeedMaximum(db, editLogRowid(db))));
+}
+
+function triageChangePage(db: Db, selected: string[] | null, after: bigint | undefined, maximum: bigint, limit: number, editRowid: string) {
+  const filter = selected === null ? "" : `WHERE historical_ledger_id IN (${selected.map(() => "?").join(",")})`;
+  // A move relocates the audit rows with their bug. The first subsequent move
+  // records the ledger that owned the bug when this edit was made.
+  const rows = db.prepare(`WITH edits AS (
+      SELECT e.${editRowid} AS id, e.ledger_id, e.bug_seq, e.at, e.actor,
+        CASE WHEN e.field='verdict' AND e.new_value='refuted' THEN 'refuted'
+          WHEN e.field='verdict' THEN 'refutation_cleared'
+          WHEN e.new_value IS NULL THEN 'duplicate_cleared'
+          WHEN e.old_value IS NULL THEN 'duplicate_marked'
+          ELSE 'duplicate_retargeted' END AS event_type,
+        COALESCE((SELECT m.old_value FROM edit_log m
+          WHERE m.ledger_id=e.ledger_id AND m.bug_seq=e.bug_seq AND m.${editRowid}>e.${editRowid} AND m.field='ledger_id'
+          ORDER BY m.${editRowid} LIMIT 1), e.ledger_id) AS historical_ledger_id
+      FROM edit_log e WHERE ${after === undefined ? "" : `e.${editRowid}>? AND `}e.${editRowid}<=? AND e.old_value IS NOT e.new_value
+        AND (e.field IN ('duplicate_of','duplicate_of_uid')
+          OR (e.field='verdict' AND (e.old_value='refuted' OR e.new_value='refuted')))
+    ) SELECT edits.*, b.ledger_id AS current_ledger_id, b.seq AS current_seq, b.public_id
+      FROM edits LEFT JOIN bugs b ON b.ledger_id=edits.ledger_id AND b.seq=edits.bug_seq
+      ${filter} ORDER BY edits.id LIMIT ?`).safeIntegers(true)
+    .all(...(after === undefined ? [] : [after]), maximum, ...(selected ?? []), limit + 1) as {
+      id: bigint; historical_ledger_id: string; current_ledger_id: string | null; current_seq: bigint | null;
+      public_id: string | null; at: string; actor: string;
+      event_type: "duplicate_marked" | "duplicate_cleared" | "duplicate_retargeted" | "refuted" | "refutation_cleared";
+    }[];
+  const hasMore = rows.length > limit;
+  const page = rows.slice(0, limit);
+  return {
+    nextAfter: hasMore ? page[page.length - 1].id : maximum,
+    hasMore,
+    changes: page.map(row => ({
+      event_id: row.id.toString(), ledger_id: row.historical_ledger_id, current_ledger_id: row.current_ledger_id,
+      current_bug_id: row.current_seq === null ? null : row.public_id ?? formatBugId(row.current_seq),
+      event_type: row.event_type, at: row.at, actor_id: row.actor,
+    })),
+  };
+}
+
+export function listBugChanges(db: Db, args: { ledger_ids?: string[]; cursor?: string; limit?: number }) {
+  const limit = storageReadLimit(args.limit);
+  return readSnapshot(db, () => {
+    const selected = changeFeedSelection(db, args.ledger_ids);
+    const after: { lifecycle?: bigint; triage?: bigint } = args.cursor === undefined ? {} : decodeBugChangeCursor(args.cursor, selected);
+    const editRowid = editLogRowid(db);
+    const maximum = changeFeedMaximum(db, editRowid);
+    if ((after.lifecycle !== undefined && after.lifecycle > maximum.lifecycle) || (after.triage !== undefined && after.triage > maximum.triage)) {
+      throw new LedgerError("The change cursor is ahead of this database.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+    }
+    const selectedSql = selected === null ? "" : ` AND ledger_id IN (${selected.map(() => "?").join(",")})`;
+    const rows = db.prepare(`SELECT id, ledger_id, bug_seq, bug_uid, event_type, at, actor_id, old_resolution, new_resolution
+      FROM bug_events WHERE ${after.lifecycle === undefined ? "" : "id>? AND "}id<=?${selectedSql} ORDER BY id LIMIT ?`).safeIntegers(true)
+      .all(...(after.lifecycle === undefined ? [] : [after.lifecycle]), maximum.lifecycle, ...(selected ?? []), limit + 1) as {
+        id: bigint; ledger_id: string; bug_seq: bigint; event_type: "filed" | "resolved" | "reopened";
+        at: string; actor_id: string; old_resolution: string | null; new_resolution: string | null; bug_uid: string | null;
+      }[];
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit);
+    const nextAfter = hasMore ? page[page.length - 1].id : maximum.lifecycle;
+    const triage = triageChangePage(db, selected, after.triage, maximum.triage, limit, editRowid);
+    type CurrentBug = { ledger_id: string; seq: number; public_id: string | null };
+    const currentByUid = new Map<string, CurrentBug | undefined>();
+    let currentQuery: ReturnType<Db["prepare"]> | undefined;
+    return {
+      returned: page.length,
+      triage_changes: triage.changes,
+      next_cursor: encodeBugChangeCursor(selected, { lifecycle: nextAfter, triage: triage.nextAfter }),
+      has_more: hasMore || triage.hasMore,
+      changes: page.map(row => {
+        if (row.bug_uid !== null && !currentByUid.has(row.bug_uid)) {
+          currentQuery ??= db.prepare("SELECT ledger_id,seq,public_id FROM bugs WHERE uid=?");
+          currentByUid.set(row.bug_uid, currentQuery.get(row.bug_uid) as CurrentBug | undefined);
+        }
+        const current = row.bug_uid === null ? undefined : currentByUid.get(row.bug_uid);
+        return {
+        event_id: row.id.toString(), ledger_id: row.ledger_id, bug_id: current?.public_id ?? formatBugId(row.bug_seq),
+        current_ledger_id: current?.ledger_id ?? null,
+        current_bug_id: current ? current.public_id ?? formatBugId(current.seq) : null,
+        event_type: row.event_type, at: row.at, actor_id: row.actor_id,
+        old_resolution: row.old_resolution, new_resolution: row.new_resolution,
+      }; }),
+    };
+  });
+}
+
+export function queryTimestamp(value: string, field: string): string {
+  const instant = timestampMillis(value);
+  if (instant !== undefined) return new Date(instant).toISOString();
+  throw new LedgerError(`${field} must be a valid ISO 8601 timestamp with an explicit timezone and at most millisecond precision.`, {
+    code: "INVALID_TIMESTAMP", field,
+  });
+}
+
+function absoluteQueryPath(input: string, field: "file" | "dir"): string {
+  try {
+    const path = /^file:/i.test(input) ? fileURLToPath(input) : input;
+    if (!isAbsolute(path)) throw new Error("not absolute");
+    return resolve("/", field === "file" && path !== "/"
+      ? resolveRememberedFile("/", path) : toProjectRelative("/", path, { allowProjectRoot: true }));
+  } catch {
+    throw new LedgerError(`${field} must be an absolute filesystem path or a valid file:// URL.`, { code: "INVALID_PATH", field });
+  }
+}
+
+export function summarizeLedgers(db: Db, args: { ledger_ids?: string[]; since?: string }) {
+  const since = args.since === undefined ? undefined : queryTimestamp(args.since, "since");
+  return readSnapshot(db, () => {
+    const selected = changeFeedSelection(db, args.ledger_ids);
+    requireKnownResolutions(db, { ledger_ids: selected });
+    // Pin the database snapshot before taking the report time, including when
+    // all-ledger selection itself performs no read.
+    const changeCursor = bugChangeCursor(db, selected ?? undefined);
+    const asOf = nowIso();
+    if (since !== undefined && Date.parse(since) > Date.parse(asOf)) {
+      throw new LedgerError("since must not be later than the report timestamp.", { code: "INVALID_TIMESTAMP", field: "since" });
+    }
+    const selectionSql = selected === null ? "" : ` WHERE ledger_id IN (${selected.map(() => "?").join(",")})`;
+    const counts = db.prepare(`SELECT COUNT(*) AS total,
+      COALESCE(SUM(resolution='open'),0) AS open,
+      COALESCE(SUM(resolution='open' AND duplicate_of_uid IS NULL AND verdict!='refuted'),0) AS actionable_open,
+      COALESCE(SUM(resolution!='open'),0) AS closed,
+      COALESCE(SUM(resolution='fixed'),0) AS fixed,
+      COALESCE(SUM(resolution='already_fixed'),0) AS already_fixed,
+      COALESCE(SUM(resolution='wont_fix'),0) AS wont_fix
+      FROM bugs${selectionSql}`).get(...(selected ?? [])) as {
+        total: number; open: number; actionable_open: number; closed: number; fixed: number; already_fixed: number; wont_fix: number;
+      };
+    let interval: {
+      since: string; until: string; filed: number; closure_events: number; reopening_events: number;
+      event_membership: "ledger_at_event"; distinct_membership: "current_ledger";
+      closure_events_by_resolution: { fixed: number; already_fixed: number; wont_fix: number };
+      distinct_currently_closed: {
+        total: number; fixed: number; already_fixed: number; wont_fix: number; counts_complete: boolean;
+        missing_identity_events: number; missing_identity_events_scope: "all_ledgers_all_time";
+        missing_current_identity: number; missing_closure_history: number;
+      };
+    } | null = null;
+    if (since !== undefined) {
+      const changes = db.prepare(`SELECT
+        COALESCE(SUM(event_type='filed'),0) AS filed,
+        COALESCE(SUM(event_type='resolved' AND old_resolution='open' AND new_resolution!='open'),0) AS closure_events,
+        COALESCE(SUM(event_type='reopened' AND old_resolution!='open' AND new_resolution='open'),0) AS reopening_events,
+        COALESCE(SUM(event_type='resolved' AND old_resolution='open' AND new_resolution='fixed'),0) AS fixed,
+        COALESCE(SUM(event_type='resolved' AND old_resolution='open' AND new_resolution='already_fixed'),0) AS already_fixed,
+        COALESCE(SUM(event_type='resolved' AND old_resolution='open' AND new_resolution='wont_fix'),0) AS wont_fix
+        FROM bug_events WHERE ledger_timestamp_millis(at,'at',ledger_id,CAST(id AS TEXT)) BETWEEN ? AND ?${selected === null ? "" : ` AND ledger_id IN (${selected.map(() => "?").join(",")})`}`)
+        .get(Date.parse(since), Date.parse(asOf), ...(selected ?? [])) as {
+          filed: number; closure_events: number; reopening_events: number; fixed: number; already_fixed: number; wont_fix: number;
+        };
+      // Match search_bugs.resolved_since: the latest actual closure is ordered
+      // by event id, follows the stable UID across moves, and ignores later
+      // closed-to-closed administrative corrections. Materialize only selected
+      // closed-row metadata so each indexed UID history lookup runs once.
+      const distinct = db.prepare(`WITH closed AS MATERIALIZED (
+        SELECT b.uid,b.resolution,b.ledger_id,COALESCE(b.public_id,'B-'||printf('%03d',b.seq)) AS bug_id,
+          (SELECT e.at FROM bug_events e WHERE e.bug_uid=NULLIF(b.uid,'')
+            AND e.event_type='resolved' AND e.old_resolution='open' AND e.new_resolution!='open'
+            ORDER BY e.id DESC LIMIT 1) AS closure_at
+        FROM bugs b WHERE b.resolution!='open'${selected === null ? "" : ` AND b.ledger_id IN (${selected.map(() => "?").join(",")})`}
+      ), dated AS MATERIALIZED (
+        SELECT uid,resolution,closure_at,
+          ledger_timestamp_millis(closure_at,'resolved_at',ledger_id,bug_id) BETWEEN ? AND ? AS in_interval
+        FROM closed
+      ) SELECT COUNT(DISTINCT CASE WHEN in_interval THEN uid END) AS total,
+        COUNT(DISTINCT CASE WHEN in_interval AND resolution='fixed' THEN uid END) AS fixed,
+        COUNT(DISTINCT CASE WHEN in_interval AND resolution='already_fixed' THEN uid END) AS already_fixed,
+        COUNT(DISTINCT CASE WHEN in_interval AND resolution='wont_fix' THEN uid END) AS wont_fix,
+        COALESCE(SUM(uid IS NULL OR uid=''),0) AS missing_current_identity,
+        COALESCE(SUM(uid IS NOT NULL AND uid!='' AND closure_at IS NULL),0) AS missing_closure_history
+        FROM dated`).get(...(selected ?? []), Date.parse(since), Date.parse(asOf)) as {
+          total: number; fixed: number; already_fixed: number; wont_fix: number;
+          missing_current_identity: number; missing_closure_history: number;
+        };
+      // Unknown historical identities cannot safely be assigned to a current
+      // ledger after moves. Report global uncertainty without guessing from
+      // the old local bug number or reading unrelated event timestamps.
+      const missingIdentity = (db.prepare(`SELECT COUNT(*) AS n FROM bug_events e
+        WHERE e.event_type='resolved' AND e.old_resolution='open' AND e.new_resolution!='open'
+          AND NOT EXISTS (SELECT 1 FROM bugs b WHERE b.uid=NULLIF(e.bug_uid,''))`).get() as { n: number }).n;
+      const { fixed, already_fixed, wont_fix, ...eventCounts } = changes;
+      // UTC can fall outside four-digit years even when the accepted local
+      // timestamp does not. Keep a replayable spelling of that same instant.
+      const reportedSince = /^[+-]/.test(since)
+        ? args.since!.replace("t", "T").replace(/z$/i, "Z").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
+        : since;
+      interval = {
+        since: reportedSince, until: asOf, ...eventCounts,
+        event_membership: "ledger_at_event", distinct_membership: "current_ledger",
+        closure_events_by_resolution: { fixed, already_fixed, wont_fix },
+        distinct_currently_closed: {
+          ...distinct,
+          counts_complete: missingIdentity === 0 && distinct.missing_current_identity === 0 && distinct.missing_closure_history === 0,
+          missing_identity_events: missingIdentity, missing_identity_events_scope: "all_ledgers_all_time",
+        },
+      };
+    }
+    const ledgerCount = selected === null
+      ? (db.prepare("SELECT COUNT(*) AS n FROM ledgers").get() as { n: number }).n
+      : selected.length;
+    return { as_of: asOf, ledger_count: ledgerCount, counts, interval, change_cursor: changeCursor };
+  });
+}
+
+const SEARCH_PROSE_FIELDS = ["code_path", "invariant", "failure", "evidence", "reproduction", "smallest_safe_fix",
+  "false_positive_risk", "possible_duplicate_note", "verdict_rationale", "counter_evidence", "resolution_reason"] as const;
+
+interface CrossLedgerBugRow {
+  ledger_id: string; seq: number; public_id?: string | null; title: string; created_at: string; resolution: string; verdict: string; severity: string;
+  tags: string; reporter_model: string | null; assigned_to: string | null; work_state: string | null;
+  blocking_reason: string | null; repo_path: string;
+}
+
+export interface BugSearchArgs {
+  ledger_ids?: string[];
+  bug_id?: string;
+  query?: string;
+  status?: "open" | "closed" | "all";
+  tags?: string[];
+  file?: string;
+  dir?: string;
+  created_since?: string;
+  resolved_since?: string;
+  assigned_to?: string | null;
+  work_state?: string;
+  has_blocker?: boolean;
+  limit?: number;
+  cursor?: string;
+  severity?: string;
+  verdict?: string;
+  actionable_only?: boolean;
+  whole_word?: boolean;
+  reporter_actor?: string;
+}
+
+export function normalizeBugSearch(args: BugSearchArgs) {
+  const limit = storageReadLimit(args.limit);
+  const status = args.status === undefined ? "all" : args.status;
+  if (!["open", "closed", "all"].includes(status)) {
+    throw new LedgerError("status must be open, closed, or all.", { code: "INVALID_FILTER", field: "status" });
+  }
+  if (args.query !== undefined && (typeof args.query !== "string" || !args.query.trim())) {
+    throw new LedgerError("query must be non-empty when provided.", { code: "INVALID_FILTER", field: "query" });
+  }
+  if (args.whole_word !== undefined && typeof args.whole_word !== "boolean") {
+    throw new LedgerError("whole_word must be a boolean.", { code: "INVALID_FILTER", field: "whole_word" });
+  }
+  if (args.whole_word === true && args.query === undefined) {
+    throw new LedgerError("whole_word requires a query.", { code: "INVALID_FILTER", field: "whole_word" });
+  }
+  if (args.reporter_actor !== undefined && (typeof args.reporter_actor !== "string" || !args.reporter_actor.trim())) {
+    throw new LedgerError("reporter_actor must be a non-empty actor label.", { code: "INVALID_FILTER", field: "reporter_actor" });
+  }
+  if (args.assigned_to !== undefined && args.assigned_to !== null
+    && (typeof args.assigned_to !== "string" || !args.assigned_to.trim())) {
+    throw new LedgerError("assigned_to must be null or a non-empty string.", { code: "INVALID_FILTER", field: "assigned_to" });
+  }
+  if (args.work_state !== undefined && (typeof args.work_state !== "string" || !args.work_state.trim())) {
+    throw new LedgerError("work_state must be non-empty when provided.", { code: "INVALID_FILTER", field: "work_state" });
+  }
+  if (args.has_blocker !== undefined && typeof args.has_blocker !== "boolean") {
+    throw new LedgerError("has_blocker must be a boolean.", { code: "INVALID_FILTER", field: "has_blocker" });
+  }
+  const query = args.query?.trim().toLowerCase();
+  const exactId = args.bug_id === undefined ? undefined : canonicalReference(args.bug_id);
+  const tags = canonicalTags(args.tags ?? []);
+  const file = args.file === undefined ? undefined : absoluteQueryPath(args.file, "file");
+  const rawFile = args.file === undefined ? undefined : /^file:/i.test(args.file) ? fileURLToPath(args.file) : args.file;
+  const fileExact = rawFile === undefined || rawFile.split(sep).includes("..") ? undefined : resolve(rawFile);
+  const dir = args.dir === undefined ? undefined : absoluteQueryPath(args.dir, "dir");
+  const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
+  const resolvedSince = args.resolved_since === undefined ? undefined : queryTimestamp(args.resolved_since, "resolved_since");
+  const assignedTo = args.assigned_to;
+  const workState = args.work_state?.trim();
+  if (resolvedSince !== undefined && status === "open") {
+    throw new LedgerError("resolved_since requires currently closed bugs and conflicts with status=open.", {
+      code: "INVALID_FILTER", field: "resolved_since",
+    });
+  }
+
+  const severity = args.severity === undefined ? undefined : parseEnum(args.severity, SEVERITIES, "severity");
+  const verdict = args.verdict === undefined ? undefined : parseEnum(args.verdict, VERDICTS, "verdict");
+  if (args.actionable_only !== undefined && typeof args.actionable_only !== "boolean") {
+    throw new LedgerError("actionable_only must be a boolean.", { code: "INVALID_FILTER", field: "actionable_only" });
+  }
+  return { args, limit, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
+}
+
+export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalizeBugSearch>, compactKeys = false) {
+  const { args, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
+  if (file !== undefined || dir !== undefined) registerLocationPath(db);
+  const selected = changeFeedSelection(db, args.ledger_ids);
+  const scope = JSON.stringify({ ledger_ids: selected, query: query ?? null, status, tags, file: file ?? null, dir: dir ?? null,
+    ...(fileExact !== undefined && fileExact !== file ? { file_exact: fileExact } : {}),
+    created_since: createdSince ?? null, resolved_since: resolvedSince ?? null,
+    ...(assignedTo === undefined ? {} : { assigned_to: assignedTo }), work_state: workState ?? null, has_blocker: args.has_blocker ?? null,
+    ...(severity === undefined ? {} : { severity }), ...(verdict === undefined ? {} : { verdict }),
+    ...(args.actionable_only === undefined ? {} : { actionable_only: args.actionable_only }),
+    ...(args.whole_word === true ? { whole_word: true } : {}),
+    ...(args.reporter_actor === undefined ? {} : { reporter_actor: args.reporter_actor }),
+    ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
+  const matchesText = query === undefined ? undefined : textMatcher(query, args.whole_word === true);
+  function* rows(after?: readonly [string, number]) {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (selected !== null) { where.push(`b.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
+    if (exactId !== undefined) {
+      where.push(exactId.seq === undefined ? "b.public_id=?" : "b.seq=? AND b.public_id IS NULL");
+      params.push(exactId.seq ?? exactId.id);
+    }
+    if (severity !== undefined) { where.push("b.severity=?"); params.push(severity); }
+    if (verdict !== undefined) { where.push("b.verdict=?"); params.push(verdict); }
+    if (args.reporter_actor !== undefined) { where.push("b.reporter_actor COLLATE BINARY=?"); params.push(args.reporter_actor); }
+    if (args.actionable_only === true) where.push("b.resolution='open' AND b.verdict!='refuted' AND b.duplicate_of_uid IS NULL");
+    if (status === "open") where.push("b.resolution='open'");
+    if (status === "closed" || resolvedSince !== undefined) where.push("b.resolution!='open'");
+    if (createdSince !== undefined) {
+      where.push("ledger_timestamp_millis(b.created_at,'created_at',b.ledger_id,COALESCE(b.public_id,'B-'||printf('%03d',b.seq)))>=?");
+      params.push(Date.parse(createdSince));
+    }
+    if (resolvedSince !== undefined) {
+      where.push(`ledger_timestamp_millis((SELECT e.at FROM bug_events e WHERE e.bug_uid=b.uid
+        AND e.event_type='resolved' AND e.old_resolution='open' AND e.new_resolution!='open' ORDER BY e.id DESC LIMIT 1),
+        'resolved_at',b.ledger_id,COALESCE(b.public_id,'B-'||printf('%03d',b.seq)))>=?`);
+      params.push(Date.parse(resolvedSince));
+    }
+    if (assignedTo === null) where.push("b.assigned_to IS NULL");
+    else if (assignedTo !== undefined) {
+      const trimmed = assignedTo.trim();
+      where.push(trimmed === assignedTo ? "b.assigned_to=?" : "(b.assigned_to=? OR b.assigned_to=?)");
+      params.push(assignedTo); if (trimmed !== assignedTo) params.push(trimmed);
+    }
+    if (workState !== undefined) { where.push("b.work_state=?"); params.push(workState); }
+    if (args.has_blocker !== undefined) where.push(args.has_blocker ? "b.blocking_reason IS NOT NULL" : "b.blocking_reason IS NULL");
+    if (file !== undefined) {
+      if (fileExact !== undefined && fileExact !== file) {
+        where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq AND
+          (${ABSOLUTE_LOCATION_SQL}=? OR (${ABSOLUTE_LOCATION_SQL}=? AND NOT EXISTS
+            (SELECT 1 FROM bug_locations original WHERE original.ledger_id=b.ledger_id AND
+              ledger_absolute_location(l.repo_path,original.path)=?))))`);
+        params.push(fileExact, file, fileExact);
+      } else {
+        where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq AND ${ABSOLUTE_LOCATION_SQL}=?)`);
+        params.push(file);
+      }
+    }
+    if (dir !== undefined) {
+      where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq
+        AND (${ABSOLUTE_LOCATION_SQL}=? OR instr(${ABSOLUTE_LOCATION_SQL},?)=1))`);
+      params.push(dir, dir === "/" ? "/" : `${dir}/`);
+    }
+    if (tags.length > 0) {
+      for (const row of db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.tags FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`)
+        .iterate(...params) as IterableIterator<{ ledger_id: string; seq: number; public_id: string | null; tags: string }>) {
+        validateFilterArray(row.tags, "tags", { ledger_id: row.ledger_id, bug_id: row.public_id ?? formatBugId(row.seq) });
+      }
+      where.push(`NOT EXISTS (SELECT 1 FROM json_each(?) AS requested_tag
+        WHERE NOT EXISTS (SELECT 1 FROM json_each(b.tags) AS stored_tag
+          WHERE stored_tag.type='text' AND ledger_normalize_tag(stored_tag.value)=requested_tag.value))`);
+      params.push(JSON.stringify(tags));
+    }
+    const columns = compactKeys ? "b.ledger_id, b.seq" + (query === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
+    const continuation = after ? ", (b.ledger_id>? OR (b.ledger_id=? AND b.seq>?)) AS is_after_cursor" : "";
+    const candidates = db.prepare(`SELECT ${columns}${continuation}${query === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")}`}
+      FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}
+      ORDER BY b.ledger_id, b.seq`);
+    const notes = query === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
+    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+      if (query !== undefined && ![row.title, row.blocking_reason,
+        ...SEARCH_PROSE_FIELDS.filter(field => field !== "reproduction").map(field => row[field])]
+        .some(value => typeof value === "string" && matchesText!(value))) {
+        let matched = false;
+        if (typeof row.reproduction === "string") {
+          try {
+            JSON.parse(row.reproduction, (_key, value: unknown) => {
+              if (typeof value === "string" && matchesText!(value)) matched = true;
+              return value;
+            });
+          } catch {
+            matched = matchesText!(row.reproduction);
+          }
+        }
+        if (!matched) {
+          for (const note of notes!.iterate(row.ledger_id, row.seq) as IterableIterator<{ note_id: string; text: unknown }>) {
+            if (typeof note.text !== "string") throw new LedgerError("Stored note text is not a string.", {
+              code: "INVALID_STORED_FIELD", field: "text", retry: "manual_decision",
+              extra: { ledger_id: row.ledger_id, bug_id: publicBugId(db, row.ledger_id, row.seq), note_id: note.note_id },
+            });
+            if (matchesText!(note.text)) { matched = true; break; }
+          }
+        }
+        if (!matched) continue;
+      }
+      yield row;
+    }
+  }
+  return { scope, rows };
+}
+
+export function searchBugs(db: Db, args: BugSearchArgs) {
+  const normalized = normalizeBugSearch(args);
+  const { limit } = normalized;
+  return readSnapshot(db, () => {
+    const { scope, rows } = bugSearchMatches(db, normalized, true);
+    let after: [string, number] | undefined;
+    let previousFingerprint: string | undefined;
+    if (args.cursor !== undefined) {
+      const cursor = decodeWorkCursor(args.cursor, "search_bugs");
+      if (cursor.scope !== scope) {
+        throw new LedgerError("The search cursor does not match these filters.", { code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh" });
+      }
+      if (cursor.fingerprint === undefined) {
+        throw new LedgerError("Restart search_bugs without a cursor; this cursor has no membership fingerprint.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+      }
+      previousFingerprint = cursor.fingerprint;
+      try {
+        const parsed: unknown = JSON.parse(cursor.after);
+        if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || !parsed[0]
+          || !Number.isSafeInteger(parsed[1]) || parsed[1] < 1) throw new Error("invalid cursor");
+        after = parsed as [string, number];
+      } catch {
+        throw new LedgerError("Invalid search_bugs cursor.", { code: "INVALID_CURSOR", field: "cursor" });
+      }
+    }
+    const page: Pick<CrossLedgerBugRow, "ledger_id" | "seq">[] = [];
+    const membershipHash = createHash("sha256");
+    let total = 0;
+    for (const row of rows(after)) {
+      total++;
+      membershipHash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
+      if (after && !row.is_after_cursor) continue;
+      if (page.length <= limit) {
+        page.push({ ledger_id: row.ledger_id, seq: row.seq });
+      }
+    }
+    const fingerprint = membershipHash.digest("hex");
+    if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
+      throw new LedgerError("The matching bugs changed. Restart without a cursor.", { code: "CURSOR_STALE", field: "cursor", retry: "after_refresh" });
+    }
+    const hasNext = page.length > limit;
+    const returned = page.slice(0, limit);
+    const last = returned.at(-1);
+    const locations = db.prepare("SELECT idx,path,start_line,end_line FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx");
+    // Hydrate only returned metadata after membership validation, within the
+    // same snapshot. Unreturned prose and metadata need not reach JavaScript.
+    type SearchSummaryRow = CrossLedgerBugRow & Pick<BugRow, "duplicate_of_uid" | "reporter_actor" | "verifier_actor">;
+    const byLedger = new Map<string, Map<number, SearchSummaryRow | undefined>>();
+    for (const row of returned) {
+      let rows = byLedger.get(row.ledger_id);
+      if (!rows) { rows = new Map(); byLedger.set(row.ledger_id, rows); }
+      rows.set(row.seq, undefined);
+    }
+    for (const [ledgerId, rows] of byLedger) {
+      for (const record of db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.title,b.created_at,b.resolution,b.verdict,b.severity,b.tags,
+          b.reporter_model,b.reporter_actor,b.verifier_actor,b.duplicate_of_uid,b.assigned_to,b.work_state,b.blocking_reason,l.repo_path
+        FROM bugs b JOIN ledgers l ON l.id=b.ledger_id
+        WHERE b.ledger_id=? AND b.seq IN (${[...rows.keys()].map(() => "?").join(",")})`)
+        .iterate(ledgerId, ...rows.keys()) as Iterable<SearchSummaryRow>) {
+        rows.set(record.seq, record);
+      }
+    }
+    let resolveCanonical: CanonicalResolver | undefined;
+    return {
+      total,
+      returned: returned.length,
+      next_cursor: hasNext && last ? encodeWorkCursor({ version: 1, scope, after: JSON.stringify([last.ledger_id, last.seq]), fingerprint }) : null,
+      bugs: returned.map(key => {
+        const row = byLedger.get(key.ledger_id)!.get(key.seq)!;
+        const bugId = row.public_id ?? formatBugId(row.seq);
+        return {
+          ledger_id: row.ledger_id, bug_id: bugId, title: row.title, created_at: row.created_at,
+          resolution: row.resolution, verdict: row.verdict, severity: row.severity,
+          actionable: isActionableBug(row), self_verified: row.verifier_actor !== null && row.verifier_actor === row.reporter_actor,
+          ...(row.duplicate_of_uid == null ? {} : { canonical_bug_ref: (resolveCanonical ??= makeCanonicalResolver(db))(row.duplicate_of_uid).ref }),
+          tags: parseJsonArray(row.tags, "tags", { ledger_id: row.ledger_id, bug_id: bugId }),
+          reporter_model: row.reporter_model, assigned_to: row.assigned_to, work_state: row.work_state, blocking_reason: row.blocking_reason,
+          locations: (locations.all(row.ledger_id, row.seq) as { idx: number; path: string; start_line: number; end_line: number }[])
+            .map(location => {
+              const identity = { ledger_id: row.ledger_id, bug_id: bugId, path: location.path, location_idx: location.idx };
+              return { path: location.path, absolute_path: resolve(row.repo_path, location.path),
+                start_line: storedLineCoordinate(location.start_line, "start_line", identity),
+                end_line: storedLineCoordinate(location.end_line, "end_line", identity), primary: location.idx === 0 };
+            }),
+        };
+      }),
+    };
+  });
+}
+
+interface CrossDuplicateBug {
+  ledger_id: string;
+  seq: number;
+  public_id: string | null;
+  title: string;
+  resolution: string;
+  repo_path: string;
+}
+
+export function findCrossLedgerDuplicates(db: Db, args: {
+  ledger_ids?: string[];
+  mode?: "location" | "title";
+  include_resolved?: boolean;
+  min_similarity?: number;
+  limit?: number;
+}) {
+  const mode = args.mode === undefined ? "location" : args.mode;
+  const limit = storageReadLimit(args.limit);
+  const threshold = args.min_similarity === undefined ? 0.6 : args.min_similarity;
+  if (mode !== "location" && mode !== "title") {
+    throw new LedgerError("mode must be location or title.", { code: "INVALID_FILTER", field: "mode" });
+  }
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new LedgerError("min_similarity must be between 0 and 1.", { code: "INVALID_FILTER", field: "min_similarity" });
+  }
+  if (args.include_resolved !== undefined && typeof args.include_resolved !== "boolean") {
+    throw new LedgerError("include_resolved must be a boolean.", { code: "INVALID_FILTER", field: "include_resolved" });
+  }
+  const publicBug = (bug: Pick<CrossDuplicateBug, "ledger_id" | "seq" | "public_id" | "title" | "resolution">) => ({
+    ledger_id: bug.ledger_id, bug_id: bug.public_id ?? formatBugId(bug.seq), title: bug.title, resolution: bug.resolution,
+  });
+  return readSnapshot(db, () => {
+    const selected = changeFeedSelection(db, args.ledger_ids);
+    const where: string[] = [];
+    const params: string[] = [];
+    if (selected !== null) { where.push(`b.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
+    if (args.include_resolved === false) where.push("b.resolution='open'");
+    const whereSql = where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`;
+    if (mode === "location") {
+      registerLocationPath(db);
+      // Full-path equality excludes unrelated repositories sharing a relative
+      // filename. Grouping collapses repeated and additional-anchor overlaps.
+      const matches = db.prepare(`WITH candidate_locations AS (
+        SELECT b.ledger_id, b.seq, loc.start_line, loc.end_line, ${ABSOLUTE_LOCATION_SQL} AS absolute_path
+        FROM bug_locations loc JOIN bugs b ON b.ledger_id=loc.ledger_id AND b.seq=loc.bug_seq
+        JOIN ledgers l ON l.id=b.ledger_id${whereSql}${whereSql ? " AND " : " WHERE "}
+          typeof(loc.start_line)='integer' AND typeof(loc.end_line)='integer'
+          AND loc.start_line>=1 AND loc.end_line>=loc.start_line AND loc.end_line<=9007199254740991
+      ), overlap_pairs AS (
+        SELECT a.ledger_id AS left_ledger_id, a.seq AS left_seq, z.ledger_id AS right_ledger_id, z.seq AS right_seq,
+          json_group_array(DISTINCT a.absolute_path) AS files_json
+        FROM candidate_locations a JOIN candidate_locations z
+          ON a.absolute_path=z.absolute_path AND a.ledger_id<z.ledger_id
+          AND a.start_line<=z.end_line AND z.start_line<=a.end_line
+        GROUP BY a.ledger_id,a.seq,z.ledger_id,z.seq
+      ) SELECT p.*, ba.public_id AS left_public_id, ba.title AS left_title, ba.resolution AS left_resolution,
+          bz.public_id AS right_public_id, bz.title AS right_title, bz.resolution AS right_resolution
+        FROM overlap_pairs p JOIN bugs ba ON ba.ledger_id=p.left_ledger_id AND ba.seq=p.left_seq
+          JOIN bugs bz ON bz.ledger_id=p.right_ledger_id AND bz.seq=p.right_seq
+        ORDER BY p.left_ledger_id,p.left_seq,p.right_ledger_id,p.right_seq`);
+      const pairs: { left: ReturnType<typeof publicBug>; right: ReturnType<typeof publicBug>; similarity: number; files: string[] }[] = [];
+      let total = 0;
+      for (const row of matches.iterate(...params) as IterableIterator<{
+        left_ledger_id: string; left_seq: number; left_public_id: string | null; left_title: string; left_resolution: string;
+        right_ledger_id: string; right_seq: number; right_public_id: string | null; right_title: string; right_resolution: string; files_json: string;
+      }>) {
+        total++;
+        if (pairs.length < limit) pairs.push({
+          left: publicBug({ ledger_id: row.left_ledger_id, seq: row.left_seq, public_id: row.left_public_id, title: row.left_title, resolution: row.left_resolution }),
+          right: publicBug({ ledger_id: row.right_ledger_id, seq: row.right_seq, public_id: row.right_public_id, title: row.right_title, resolution: row.right_resolution }),
+          similarity: 1,
+          files: parseJsonArray(row.files_json).sort(),
+        });
+      }
+      return { total, returned: pairs.length, truncated: total > pairs.length, pairs };
+    }
+
+    const rows = db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.title,b.resolution,l.repo_path
+      FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${whereSql} ORDER BY b.ledger_id,b.seq`).all(...params) as CrossDuplicateBug[];
+    if (rows.length < 2 || rows[0].ledger_id === rows[rows.length - 1].ledger_id) {
+      return { total: 0, returned: 0, truncated: false, pairs: [] };
+    }
+    const tokens = rows.map(row => titleTokens(row.title));
+    type RankedPair = { left: CrossDuplicateBug; right: CrossDuplicateBug; similarity: number };
+    const compareBug = (a: CrossDuplicateBug, b: CrossDuplicateBug) =>
+      a.ledger_id < b.ledger_id ? -1 : a.ledger_id > b.ledger_id ? 1 : a.seq - b.seq;
+    const compare = (a: RankedPair, b: RankedPair) => b.similarity - a.similarity
+      || compareBug(a.left, b.left) || compareBug(a.right, b.right);
+    const ranked: RankedPair[] = [];
+    let total = 0;
+    // Rows are grouped by ledger. Only cross-ledger pairs can contribute;
+    // those comparisons remain quadratic in a balanced selection.
+    let nextLedgerStart = 0;
+    for (let i = 0; i < rows.length; i++) {
+      if (i === nextLedgerStart) {
+        nextLedgerStart = i + 1;
+        while (nextLedgerStart < rows.length && rows[nextLedgerStart].ledger_id === rows[i].ledger_id) nextLedgerStart++;
+      }
+      for (let j = nextLedgerStart; j < rows.length; j++) {
+        const similarity = jaccard(tokens[i], tokens[j]);
+        if (similarity < threshold) continue;
+        total++;
+        const pair = { left: rows[i], right: rows[j], similarity };
+        let low = 0;
+        let high = ranked.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (compare(pair, ranked[middle]) < 0) high = middle;
+          else low = middle + 1;
+        }
+        if (low < limit) {
+          ranked.splice(low, 0, pair);
+          if (ranked.length > limit) ranked.pop();
+        }
+      }
+    }
+    const fileQuery = db.prepare("SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=?");
+    const fileCache = new Map<string, Set<string>>();
+    const filesFor = (bug: CrossDuplicateBug): Set<string> => {
+      const key = JSON.stringify([bug.ledger_id, bug.seq]);
+      let files = fileCache.get(key);
+      if (!files) {
+        files = new Set((fileQuery.all(bug.ledger_id, bug.seq) as { path: string }[]).map(row => resolve(bug.repo_path, row.path)));
+        fileCache.set(key, files);
+      }
+      return files;
+    };
+    const pairs = ranked.map(pair => ({
+      left: publicBug(pair.left),
+      right: publicBug(pair.right),
+      similarity: pair.similarity,
+      files: [...filesFor(pair.left)].filter(file => filesFor(pair.right).has(file)).sort(),
+    }));
+    return { total, returned: pairs.length, truncated: total > pairs.length, pairs };
+  });
+}

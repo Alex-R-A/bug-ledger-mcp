@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.ledger-build/
+coverage/
+*.db
+*.db-shm
+*.db-wal
+tmp-hunt/
+.serena/
+prebuilds/

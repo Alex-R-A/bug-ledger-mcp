@@ -1,0 +1,75 @@
+import { createRequire } from "node:module";
+import { LedgerError } from "./util.js";
+import { nativeHelperPath } from "./native-paths.js";
+
+interface NativeCapture {
+  openSource(root: string, path: string, rootDev: bigint, rootIno: bigint): number;
+  openPrivateLog?: (directory: number, filename: string) => number;
+  tryFileLock?: (descriptor: number, exclusive: boolean) => boolean;
+}
+
+let nativeCapture: NativeCapture | undefined;
+function loadNativeCapture(): NativeCapture {
+  if (nativeCapture) return nativeCapture;
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    throw new LedgerError("Source capture requires macOS or Linux with kernel-constrained file opens.", {
+      code: "LOCATION_CAPTURE_UNSUPPORTED", field: "location.path", retry: "manual_decision",
+    });
+  }
+  const filename = nativeHelperPath("native-capture.node");
+  try {
+    const loaded: unknown = createRequire(import.meta.url)(filename);
+    if (typeof loaded !== "object" || loaded === null || !("openSource" in loaded)
+      || typeof loaded.openSource !== "function") throw new Error("Invalid native capture module.");
+    nativeCapture = loaded as NativeCapture;
+    return nativeCapture;
+  } catch (cause) {
+    const error = new LedgerError("The native source-capture helper is missing or incompatible. Install a verified release containing its matching helper, or build an isolated release before installation.", {
+      code: "LOCATION_CAPTURE_UNAVAILABLE", field: "location.path", retry: "manual_decision",
+    });
+    error.cause = cause;
+    throw error;
+  }
+}
+
+export function openCapturedSource(root: string, path: string, rootDev: bigint, rootIno: bigint): number {
+  try {
+    return loadNativeCapture().openSource(root, path, rootDev, rootIno);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "NATIVE_CAPTURE_UNSUPPORTED") {
+      throw new LedgerError("The operating system does not support the constrained file opens required for source capture.", {
+        code: "LOCATION_CAPTURE_UNSUPPORTED", field: "location.path", retry: "manual_decision",
+      });
+    }
+    if (code === "NATIVE_CAPTURE_ARGUMENT") {
+      throw new LedgerError("Source capture requires a canonical project-relative file path without NUL bytes or parent traversal.", {
+        code: "LOCATION_PATH_INVALID", field: "location.path",
+      });
+    }
+    if (code === "NATIVE_CAPTURE_IO") {
+      const failure = new LedgerError(`Source capture failed: ${(error as Error).message}`, {
+        code: "LOCATION_CAPTURE_IO", field: "location.path", retry: "manual_decision",
+      });
+      failure.cause = error;
+      throw failure;
+    }
+    throw error;
+  }
+}
+
+export function openPrivateLog(directory: number, filename: string): number {
+  const open = loadNativeCapture().openPrivateLog;
+  if (typeof open !== "function") {
+    throw new LedgerError("The native helper cannot safely open diagnostic logs.", {
+      code: "LOCATION_CAPTURE_UNAVAILABLE", retry: "manual_decision",
+    });
+  }
+  return open(directory, filename);
+}
+
+export function tryFileLock(descriptor: number, exclusive: boolean): boolean {
+  const lock = loadNativeCapture().tryFileLock;
+  if (typeof lock !== "function") throw new Error("The native helper cannot guard database identities. Build a matching Ledger release.");
+  return lock(descriptor, exclusive);
+}
