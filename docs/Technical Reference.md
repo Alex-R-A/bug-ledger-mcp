@@ -319,7 +319,11 @@ creates the database if it does not exist, at `--database` when given, else
 `LEDGER_DB`, else the versioned default under `~/.ledger`, and then runs the
 installer described below with the installed server and that database. Setup
 refuses to run from an `npx` cache, because npm may delete that copy. The rest
-of this section describes installing from a source checkout.
+of this section describes installing from a source checkout:
+
+```sh
+git clone https://github.com/Alex-R-A/bug-ledger-mcp.git
+```
 
 If Ledger already works in another supported app, add a missing registration
 from this checkout, with its dependencies installed:

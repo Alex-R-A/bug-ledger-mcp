@@ -108,6 +108,11 @@ opencode has no remove command: delete the `ledger` entry under `mcp` in
 `~/.config/opencode/opencode.json` (or `opencode.jsonc`). Your bug records stay
 in the database file in `~/.ledger`; delete it only if you no longer want them.
 
+## Questions and problems
+
+Report bugs and ask questions at
+[github.com/Alex-R-A/bug-ledger-mcp/issues](https://github.com/Alex-R-A/bug-ledger-mcp/issues).
+
 ## License
 
 Apache-2.0.
