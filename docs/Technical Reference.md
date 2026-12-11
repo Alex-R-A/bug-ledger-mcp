@@ -154,7 +154,9 @@ bug work. Queue entries have their own work state. `remaining_work` and
 
 To monitor changes, take a cursor from `summarize_ledgers` and poll
 `list_bug_changes`. Its `triage_changes` stream shows duplicate and refutation
-edits alongside the separate filing and resolution stream.
+edits, and moves between ledgers, alongside the separate filing and resolution
+stream. A bug filed as refuted appears there as a refutation. A move is reported
+to monitors of both ledgers.
 
 Use `ledger_summary` for a ledger's severity totals instead of reading every
 report. A reporter-filtered compact search can provide current severity and

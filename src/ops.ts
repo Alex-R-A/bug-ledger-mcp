@@ -977,6 +977,9 @@ export function addBug(db: Db, args: AddBugArgs, internal?: InternalBugReceipt):
     // Spec: every forced write is logged with its reason. A forced add (e.g.
     // past a sealed ledger) must leave a trace beyond the row itself.
     if (args.force) logEdit(db, ledger.id, seq, args.actor_id, "created", null, "forced", args);
+    // A bug filed as refuted is excluded from actionable totals from the start;
+    // record the verdict edit so the change feed reports it like verify_bug does.
+    if (initialVerdict === "refuted") logEdit(db, ledger.id, seq, args.actor_id, "verdict", "pending", "refuted", args);
     // Build all database-dependent response fields before committing. A hint
     // or public-ID lookup failure must roll back the report, not invite a retry
     // after a successful insert.
@@ -4083,29 +4086,33 @@ export function bugChangeCursor(db: Db, ledger_ids?: string[]): string {
 }
 
 function triageChangePage(db: Db, selected: string[] | null, after: bigint | undefined, maximum: bigint, limit: number, editRowid: string) {
-  const filter = selected === null ? "" : `WHERE historical_ledger_id IN (${selected.map(() => "?").join(",")})`;
+  const placeholders = selected === null ? "" : selected.map(() => "?").join(",");
+  // A move concerns both ledgers: it is reported to monitors of either one.
+  const filter = selected === null ? "" : `WHERE historical_ledger_id IN (${placeholders}) OR from_ledger_id IN (${placeholders})`;
   // A move relocates the audit rows with their bug. The first subsequent move
   // records the ledger that owned the bug when this edit was made.
   const rows = db.prepare(`WITH edits AS (
       SELECT e.${editRowid} AS id, e.ledger_id, e.bug_seq, e.at, e.actor,
-        CASE WHEN e.field='verdict' AND e.new_value='refuted' THEN 'refuted'
+        CASE WHEN e.field='ledger_id' THEN 'moved'
+          WHEN e.field='verdict' AND e.new_value='refuted' THEN 'refuted'
           WHEN e.field='verdict' THEN 'refutation_cleared'
           WHEN e.new_value IS NULL THEN 'duplicate_cleared'
           WHEN e.old_value IS NULL THEN 'duplicate_marked'
           ELSE 'duplicate_retargeted' END AS event_type,
         COALESCE((SELECT m.old_value FROM edit_log m
           WHERE m.ledger_id=e.ledger_id AND m.bug_seq=e.bug_seq AND m.${editRowid}>e.${editRowid} AND m.field='ledger_id'
-          ORDER BY m.${editRowid} LIMIT 1), e.ledger_id) AS historical_ledger_id
+          ORDER BY m.${editRowid} LIMIT 1), e.ledger_id) AS historical_ledger_id,
+        CASE WHEN e.field='ledger_id' THEN e.old_value END AS from_ledger_id
       FROM edit_log e WHERE ${after === undefined ? "" : `e.${editRowid}>? AND `}e.${editRowid}<=? AND e.old_value IS NOT e.new_value
-        AND (e.field IN ('duplicate_of','duplicate_of_uid')
+        AND (e.field IN ('duplicate_of','duplicate_of_uid','ledger_id')
           OR (e.field='verdict' AND (e.old_value='refuted' OR e.new_value='refuted')))
     ) SELECT edits.*, b.ledger_id AS current_ledger_id, b.seq AS current_seq, b.public_id
       FROM edits LEFT JOIN bugs b ON b.ledger_id=edits.ledger_id AND b.seq=edits.bug_seq
       ${filter} ORDER BY edits.id LIMIT ?`).safeIntegers(true)
-    .all(...(after === undefined ? [] : [after]), maximum, ...(selected ?? []), limit + 1) as {
-      id: bigint; historical_ledger_id: string; current_ledger_id: string | null; current_seq: bigint | null;
+    .all(...(after === undefined ? [] : [after]), maximum, ...(selected ?? []), ...(selected ?? []), limit + 1) as {
+      id: bigint; historical_ledger_id: string; from_ledger_id: string | null; current_ledger_id: string | null; current_seq: bigint | null;
       public_id: string | null; at: string; actor: string;
-      event_type: "duplicate_marked" | "duplicate_cleared" | "duplicate_retargeted" | "refuted" | "refutation_cleared";
+      event_type: "duplicate_marked" | "duplicate_cleared" | "duplicate_retargeted" | "refuted" | "refutation_cleared" | "moved";
     }[];
   const hasMore = rows.length > limit;
   const page = rows.slice(0, limit);
@@ -4113,7 +4120,7 @@ function triageChangePage(db: Db, selected: string[] | null, after: bigint | und
     nextAfter: hasMore ? page[page.length - 1].id : maximum,
     hasMore,
     changes: page.map(row => ({
-      event_id: row.id.toString(), ledger_id: row.historical_ledger_id, current_ledger_id: row.current_ledger_id,
+      event_id: row.id.toString(), ledger_id: row.historical_ledger_id, from_ledger_id: row.from_ledger_id, current_ledger_id: row.current_ledger_id,
       current_bug_id: row.current_seq === null ? null : row.public_id ?? formatBugId(row.current_seq),
       event_type: row.event_type, at: row.at, actor_id: row.actor,
     })),

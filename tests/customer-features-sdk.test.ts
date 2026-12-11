@@ -574,17 +574,21 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(first).toMatchObject({ has_more: true, returned: 0, changes: [], triage_changes: [{ ledger_id: ledger,
       current_ledger_id: target.ledger_id, current_bug_id: moved.bug_id, event_type: "duplicate_marked" }] });
     const second = await call<{ next_cursor: string }>("list_bug_changes", { ...selected, cursor: first.next_cursor, limit: 1 });
-    expect(second).toMatchObject({ has_more: false, returned: 0, changes: [], triage_changes: [{ ledger_id: ledger,
+    expect(second).toMatchObject({ has_more: true, returned: 0, changes: [], triage_changes: [{ ledger_id: ledger,
       current_ledger_id: ledger, current_bug_id: refuted.bug_id, event_type: "refuted" }] });
-    expect(await call("list_bug_changes", { ledger_ids: [target.ledger_id] })).toMatchObject({ triage_changes: [] });
+    // The move is reported to monitors of both ledgers, addressed to its destination.
+    const third = await call<{ next_cursor: string }>("list_bug_changes", { ...selected, cursor: second.next_cursor, limit: 1 });
+    const movedEvent = { ledger_id: target.ledger_id, from_ledger_id: ledger, current_ledger_id: target.ledger_id, current_bug_id: moved.bug_id, event_type: "moved" };
+    expect(third).toMatchObject({ has_more: false, returned: 0, changes: [], triage_changes: [movedEvent] });
+    expect(await call("list_bug_changes", { ledger_ids: [target.ledger_id] })).toMatchObject({ triage_changes: [movedEvent] });
     const { after_id } = JSON.parse(Buffer.from(before.change_cursor, "base64url").toString("utf8"));
     const legacy = Buffer.from(JSON.stringify({ version: 1, scope: [ledger], after_id })).toString("base64url");
     expect(await call("list_bug_changes", { ...selected, cursor: legacy })).toMatchObject({ returned: 0, triage_changes: [
-      { event_type: "duplicate_marked" }, { event_type: "refuted" },
+      { event_type: "duplicate_marked" }, { event_type: "refuted" }, { event_type: "moved" },
     ] });
     await call("correct_bug", { ...address(refuted), expected_revision: checked.revision, actor_id: actor,
       override_reason: "Review refuted status", changes: { verdict: "pending" } });
-    expect(await call("list_bug_changes", { ...selected, cursor: second.next_cursor })).toMatchObject({ triage_changes: [
+    expect(await call("list_bug_changes", { ...selected, cursor: third.next_cursor })).toMatchObject({ triage_changes: [
       { current_bug_id: refuted.bug_id, event_type: "refutation_cleared" },
     ] });
   });

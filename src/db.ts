@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "nod
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
-import { assertWellFormedText, normalizeEnum, parseBugId, sqliteLockKind } from "./util.js";
+import { assertWellFormedText, normalizeEnum, openLedgerDatabasePaths, parseBugId, sqliteLockKind } from "./util.js";
 import { registerTimestampSortKey, storedTimestampMillis } from "./timestamps.js";
 import { acquireDatabaseGuard, type DatabaseGuard } from "./db-guard.js";
 import { nativeHelperPath } from "./native-paths.js";
@@ -1578,11 +1578,13 @@ export function openDb(
     guard ??= acquireDatabaseGuard(dbPath);
     guard.assertPath();
     const connection = db, retained = guard, close = db.close.bind(db);
+    openLedgerDatabasePaths.add(dbPath);
     db.close = () => {
       try { return close(); }
       finally {
         if (!connection.open) {
           if (configUmask !== undefined) { process.umask(configUmask); configUmask = undefined; }
+          openLedgerDatabasePaths.delete(dbPath);
           retained.release();
         }
       }

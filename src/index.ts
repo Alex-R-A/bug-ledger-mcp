@@ -17,7 +17,7 @@ import {
   markDuplicate, reopenBug, reopenLedgerIntent, reportBug, resolveBug, setBugWork, verifyBug,
 } from "./workflow.js";
 import {
-  CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, MAX_NORMALIZED_LOOKUP_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS, assertWellFormedText, newLedgerId, normalizeEnum, sqliteLockKind, stringifyJsonValue,
+  CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS, assertWellFormedText, newLedgerId, normalizeEnum, sqliteLockKind, stringifyJsonValue,
 } from "./util.js";
 import { BUG_NOTE_ID_PATTERN, isBugReference } from "./identity.js";
 import {
@@ -157,8 +157,8 @@ const boundedJson = z.unknown().refine((value) => {
     const encoded = stringifyJsonValue(value, "value", true);
     return encoded !== undefined && encoded.length <= MAX_FIELD_CHARS;
   } catch { return false; }
-}, `Must be JSON-serializable, contain only finite numbers and safe integers, preserve the exact decimal value without negative zero, and not exceed ${MAX_FIELD_CHARS} serialized characters. Send otherwise unrepresentable exact values as strings.`)
-  .describe("JSON up to 40000 serialized characters. Numeric values must retain their exact decimal value and integers must be safe; use strings for other exact values.");
+}, `Must be JSON-serializable, contain only finite numbers and safe integers, preserve the exact decimal value without negative zero, nest at most ${MAX_JSON_DEPTH} levels, and not exceed ${MAX_FIELD_CHARS} serialized characters. Send otherwise unrepresentable exact values as strings.`)
+  .describe(`JSON up to ${MAX_FIELD_CHARS} serialized characters and ${MAX_JSON_DEPTH} nesting levels. Numeric values must retain their exact decimal value and integers must be safe; use strings for other exact values.`);
 const tag = inputText.refine(
   (value) => normalizeEnum(value).length > 0,
   "Tag must contain at least one character after normalization.",
@@ -411,7 +411,7 @@ COUNTS, DATES AND MONITORING
 - list_bugs defaults to actionable_only=true. False removes that restriction while keeping other filters. Omitted actionable_only is disabled by contradictory verdict/resolution/duplicate filters; explicit true still wins.
 - search_bugs defaults to status=all. Its open filter means unresolved and can include refuted/duplicate reports. actionable_only=true requires open, unrefuted, nonduplicate reports; severity and verdict filters combine with AND in either view.
 - summarize_ledgers.counts.open includes all unresolved reports; counts.actionable_open excludes refuted findings and duplicates. since adds historical event counts and closure_events_by_resolution, plus distinct_currently_closed for current-ledger members whose latest actual closure is in the interval. One bug may close/reopen repeatedly; event and distinct counts answer different questions. Check counts_complete and missing identity/history counts before treating distinct cohorts as complete.
-- list_bug_changes returns lifecycle changes and separate triage_changes for duplicate edits and refutations. Start from summarize_ledgers.change_cursor to see new activity in both streams. Triage entries explain edits that can change actionable totals; several edits can refer to the same bug.
+- list_bug_changes returns lifecycle changes and separate triage_changes for duplicate edits, refutations and moves between ledgers. Start from summarize_ledgers.change_cursor to see new activity in both streams. Triage entries explain edits that can change actionable totals; several edits can refer to the same bug.
 - For distinct bugs closed now since a timestamp, use search_bugs(status="closed", resolved_since=..., view="compact", fields=["resolution"]). total counts matching current bugs; page records only when their identities are needed.
 - Current totals follow current ownership. Interval events remain attributed to the ledger where they occurred, so a move can change selected totals without filing/closure events.
 - resolved_since selects bugs closed NOW whose latest actual closure meets the bound; later reopened bugs are excluded. completed_since similarly selects tasks done NOW. These conflict with status=open or status=pending respectively.
@@ -493,7 +493,7 @@ MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
 
 PROJECTS AND PRODUCT FEEDBACK
 - create_project/find_projects/get_project/update_project manage named first-class projects. create_ledger automatically links its legacy key project. link_project_ledger/unlink_project_ledger support multiple memberships without rewriting ledger.project_key; project_summary(project_key) retains legacy grouping.
-- link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain attributed project context; project pages budget serialized records or explicit discovery stubs and have no first-record exception. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
+- link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain attributed project context; project pages budget serialized records or explicit discovery stubs and have no first-record exception, except that list_project_notes with max_chars omitted always returns its first note. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
 - report_mcp_feedback submits an explicit suspected Ledger MCP bug or feature request to the shared product inbox, not a project defect. actor_id, model and request_id are mandatory. Only supplied content/references and server build context are captured; no automatic private argument or database-path capture. Do not submit secrets.
 - list_mcp_feedback returns bounded metadata only. get_mcp_feedback reads a report with bounded history continuation. triage_mcp_feedback requires expected_revision, status, reason, actor_id and model; statuses are manual labels, never proof of a confirmed code bug or changes to project work.
 
@@ -679,7 +679,7 @@ server.registerTool("append_project_note", {
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, args => run(() => appendProjectNote(db, args)));
 server.registerTool("list_project_notes", {
-  description: "Read attributed project notes oldest first by timestamp under a whole-record character budget. Unknown historical timestamps sort first. Restart on CURSOR_STALE or CURSOR_MISMATCH; no first-record budget exception.",
+  description: "Read attributed project notes oldest first by timestamp under a whole-record character budget. Unknown historical timestamps sort first. Restart on CURSOR_STALE or CURSOR_MISMATCH. With max_chars omitted, the first note is returned even if it exceeds the default budget; an explicit max_chars has no first-record exception.",
   inputSchema: z.strictObject({ project_id: nonBlank, ...projectPageInput }),
   outputSchema: z.strictObject({ project_id: z.string(), ...projectPageOutput, notes: z.array(projectNoteRecord) }),
   annotations: { readOnlyHint: true, openWorldHint: false },
@@ -1720,7 +1720,7 @@ server.registerTool("set_bug_work", {
 }, (args) => run(() => setBugWork(db, args)));
 
 server.registerTool("list_bug_changes", {
-  description: "Monitor filing, resolution and reopening in changes, plus duplicate and refutation edits in triage_changes. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection.",
+  description: "Monitor filing, resolution and reopening in changes, plus duplicate, refutation and move edits in triage_changes. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection.",
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection, cursor: cursorInput.optional().describe("Omit for history, or use summarize_ledgers.change_cursor for future activity. Older cursors resume lifecycle activity and start triage history at its beginning. Use the same ledger selection. Discard after restoring, replacing or compacting the database."),
     limit: z.number().int().min(1).max(500).optional().describe("Maximum records in each stream, applied separately to changes and triage_changes."),
@@ -1733,9 +1733,9 @@ server.registerTool("list_bug_changes", {
       old_resolution: outputResolution.nullable(), new_resolution: outputResolution.nullable(),
     })).describe("Event addresses are historical; current_ledger_id/current_bug_id identify current ownership, or null when unavailable."),
     triage_changes: z.array(z.strictObject({
-      event_id: z.string().regex(/^(0|-?[1-9][0-9]*)$/), ledger_id: z.string(), current_ledger_id: z.string().nullable(), current_bug_id: z.string().nullable(),
-      event_type: z.enum(["duplicate_marked", "duplicate_cleared", "duplicate_retargeted", "refuted", "refutation_cleared"]), at: z.string(), actor_id: z.string(),
-    })).describe("Duplicate and refutation edits in audit-log order. ledger_id is the event ledger. Use the current address to read the bug. IDs and ordering are separate from lifecycle events. Several edits can affect one bug."),
+      event_id: z.string().regex(/^(0|-?[1-9][0-9]*)$/), ledger_id: z.string(), from_ledger_id: z.string().nullable(), current_ledger_id: z.string().nullable(), current_bug_id: z.string().nullable(),
+      event_type: z.enum(["duplicate_marked", "duplicate_cleared", "duplicate_retargeted", "refuted", "refutation_cleared", "moved"]), at: z.string(), actor_id: z.string(),
+    })).describe("Duplicate, refutation and move edits in audit-log order. ledger_id is the event ledger; for moved it is the destination and from_ledger_id the source, and the event is reported to monitors of either ledger. from_ledger_id is null for other events. Use the current address to read the bug. IDs and ordering are separate from lifecycle events. Several edits can affect one bug."),
     returned: z.number().int().min(0).describe("The number of lifecycle changes in changes."),
     next_cursor: z.string().describe("Save for the next poll even when both streams are empty."),
     has_more: z.boolean().describe("True when more records are available in either stream."),

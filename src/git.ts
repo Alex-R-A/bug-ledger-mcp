@@ -11,6 +11,8 @@ export function gitReadEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
+const TRACKED_LISTING_MAX_BYTES = 512 * 1024 * 1024;
+
 function isOutputOverflow(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOBUFS";
 }
@@ -28,8 +30,10 @@ export function captureDirtyState(projectPath: string): boolean | null {
   }
   if (status.trim().length > 0) return true;
   try {
+    // A clean tree still lists every tracked path, so the 1 MiB default buffer
+    // would turn any large repository into an unknown state.
     const tracked = execFileSync("git", ["ls-files", "-v", "-z", "--full-name", "--recurse-submodules", "--", ":/"], {
-      cwd: projectPath, env: gitReadEnvironment(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      cwd: projectPath, env: gitReadEnvironment(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: TRACKED_LISTING_MAX_BYTES,
     });
     // Git can hide modifications to flagged tracked paths. A clean status is
     // insufficient to establish their contents, including in submodules.

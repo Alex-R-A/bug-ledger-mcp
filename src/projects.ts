@@ -255,13 +255,13 @@ function stale(previous: ProjectCursor | undefined, current: string): void {
   if (previous !== undefined && previous.fingerprint !== current) throw new LedgerError("The matching records changed. Restart without a cursor.", { code: "CURSOR_STALE", field: "cursor", retry: "after_refresh" });
 }
 
-function page<T>(rows: Iterable<T>, args: { limit: number; maxChars: number; total: number; scope: string; fingerprint: string }, identify: (row: T) => string) {
+function page<T>(rows: Iterable<T>, args: { limit: number; maxChars: number; total: number; scope: string; fingerprint: string; firstRecordExempt?: boolean }, identify: (row: T) => string) {
   // Sum serialized record characters only; the response wrapper, cursor, array
   // separators and framing are excluded. This is not a UTF-8 transport budget.
   const records: T[] = []; let chars = 0, hasNext = false;
   for (const row of rows) {
     const size = JSON.stringify(row).length;
-    if (records.length === args.limit || chars + size > args.maxChars) {
+    if (records.length === args.limit || (chars + size > args.maxChars && !(args.firstRecordExempt && !records.length))) {
       if (!records.length) throw new LedgerError("max_chars is too small for the next complete record.", { code: "BUDGET_TOO_SMALL", field: "max_chars", extra: { required_chars: size } });
       hasNext = true; break;
     }
@@ -324,7 +324,9 @@ export function listProjectNotes(db: Db, args: PageArgs & { project_id: string }
         yield { note_id, ...rest };
       }
     })();
-    const result = page(projected, { ...options, ...info, scope }, row => JSON.stringify([row.created_at, row.note_id]));
+    // An accepted note can serialize past the default budget (40000 text chars
+    // plus JSON escaping), so a default page always returns its first note.
+    const result = page(projected, { ...options, ...info, scope, firstRecordExempt: args.max_chars === undefined }, row => JSON.stringify([row.created_at, row.note_id]));
     const { records: notes, ...rest } = result; return { project_id: project.id, ...rest, notes };
   });
 }

@@ -56,7 +56,39 @@ export function assertWellFormedText(value: string, field: string): void {
   }
 }
 
+// Paths of Ledger databases this process has open. Opening and closing a
+// second descriptor on one of them, or on a sidecar, releases this process's
+// SQLite POSIX locks, so source capture refuses them.
+export const openLedgerDatabasePaths = new Set<string>();
+
+// Task and queue data must read back through JSON.parse with a reviver, which
+// exhausts the stack at a lower nesting depth than JSON.stringify accepts.
+export const MAX_JSON_DEPTH = 256;
+
+function assertJsonDepth(value: unknown, field: string): void {
+  // Iterative, and bounded by node count so a cyclic or very wide value cannot
+  // run long: anything with more nodes than MAX_FIELD_CHARS is oversized anyway.
+  const stack: [unknown, number][] = [[value, 0]];
+  let visited = 0;
+  while (stack.length) {
+    const [entry, depth] = stack.pop()!;
+    if (entry === null || typeof entry !== "object") continue;
+    if (depth >= MAX_JSON_DEPTH) {
+      throw new LedgerError(`${field} must not nest arrays or objects more than ${MAX_JSON_DEPTH} levels deep.`, { code: "JSON_TOO_DEEP", field });
+    }
+    for (const child of Object.values(entry)) {
+      if (++visited > MAX_FIELD_CHARS) {
+        throw new LedgerError(`${field} must not exceed ${MAX_FIELD_CHARS} serialized characters.`, { code: "INVALID_JSON", field });
+      }
+      stack.push([child, depth + 1]);
+    }
+  }
+}
+
+// safeIntegersOnly is the task and queue data mode: it also enforces exact
+// numbers and MAX_JSON_DEPTH so every accepted value reads back.
 export function stringifyJsonValue(value: unknown, field = "value", safeIntegersOnly = false): string | undefined {
+  if (safeIntegersOnly) assertJsonDepth(value, field);
   return JSON.stringify(value, (_key, entry: unknown) => {
     if (typeof entry === "number" && !Number.isFinite(entry)) {
       throw new LedgerError(`${field} must contain only finite numbers.`, {
@@ -98,10 +130,10 @@ export const CATEGORIES = [
   "maintainability", "api_contract", "database", "configuration", "other",
 ] as const;
 
-// Normalize enum echo variants: case, surrounding space, internal spaces/hyphens,
-// apostrophes ("WON'T FIX" -> wont_fix).
+// Normalize enum echo variants: Unicode composition (NFC), case, surrounding
+// space, internal spaces/hyphens, apostrophes ("WON'T FIX" -> wont_fix).
 export function normalizeEnum(input: string): string {
-  return input.trim().toLowerCase().replace(/['’]/g, "").replace(/[\s-]+/g, "_");
+  return input.normalize("NFC").trim().toLowerCase().replace(/['’]/g, "").replace(/[\s-]+/g, "_");
 }
 
 // Tags are a free-form, normalized set, not a closed enum: any label is accepted,

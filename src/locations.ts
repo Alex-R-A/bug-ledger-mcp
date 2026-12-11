@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, readSync, realpathSync, statSync, typ
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
-import { LedgerError, MAX_FIELD_CHARS } from "./util.js";
+import { LedgerError, MAX_FIELD_CHARS, openLedgerDatabasePaths } from "./util.js";
 import { openCapturedSource } from "./native-capture.js";
 import type { Db } from "./db.js";
 
@@ -124,7 +124,25 @@ function sourceChanged(path: string): LedgerError {
   });
 }
 
+function sameFile(path: string, target: BigIntStats): boolean {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return stat.dev === target.dev && stat.ino === target.ino;
+  } catch { return false; }
+}
+
+function refuseOpenDatabase(path: string, target: BigIntStats): void {
+  for (const database of openLedgerDatabasePaths) {
+    if (["", "-wal", "-shm", "-journal"].some(suffix => sameFile(database + suffix, target))) {
+      throw new LedgerError(`"${path}" is a database file Ledger has open. Reading it here would release Ledger's SQLite locks, so it cannot be a bug location.`, {
+        code: "LOCATION_IS_LEDGER_DATABASE", field: "location.path", extra: { path },
+      });
+    }
+  }
+}
+
 function readValidatedFile({ path, realRoot, rootStat, stat: expected }: ResolvedProjectFile): Buffer {
+  refuseOpenDatabase(path, expected);
   let fd: number;
   try {
     // The native helper pins the root and constrains every path component in the
@@ -596,7 +614,11 @@ export function resolveAndCapture(projectPath: string, loc: LocationAnchorInput,
   const snippet = normalizeLineEndings(loc.snippet, file.path);
   const matches = exactMatches(file.matchContent, snippet);
   if (matches.count === 1) {
-    const start = lineAtOffset(matchLineStarts, matches.positions[0]);
+    // A leading "\n" terminates the previous line rather than quoting it, the
+    // same reasoning as the trailing terminator below, so start after it.
+    let first = 0;
+    while (first < snippet.length - 1 && snippet[first] === "\n") first++;
+    const start = lineAtOffset(matchLineStarts, matches.positions[0] + first);
     // end is the line of the snippet's LAST character, not start + its newline
     // count: a trailing "\n" is a line terminator, not a spanned line, and would
     // otherwise push end_line and the captured excerpt one line past the quoted text.
