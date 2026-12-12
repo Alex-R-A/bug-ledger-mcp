@@ -10,7 +10,7 @@ import {
   removeListItem, setListItemsDone, reopenListItems, listItems,
   assignListItems, listLists, getListTree, getListItem, readListItemField, removeList, assignLists, listWorkHistory,
   addAttachment, listAttachments, readAttachment, listBugChanges, ATTACHMENT_LIMIT_BYTES,
-  summarizeLedgers, searchBugs, MAX_SEARCH_QUERIES, findCrossLedgerDuplicates, getBugsByReference,
+  summarizeLedgers, searchBugs, BUG_CHANGES, MAX_SEARCH_QUERIES, findCrossLedgerDuplicates, getBugsByReference,
 } from "./ops.js";
 import {
   appendNoteIntent, closeLedgerIntent, correctBug, createLedgerIntent, getBugs,
@@ -22,12 +22,11 @@ import {
 import { BUG_NOTE_ID_PATTERN, isBugReference } from "./identity.js";
 import {
   addRelatedLink, appendLedgerNote, listLedgerNotes, listRelatedLinks, moveBug, moveTask,
-  removeRelatedLink, searchTasks, setItemTags, tagCloud,
-} from "./extended-ops.js";
+  removeRelatedLink, searchTasks, setItemTags, tagCloud, editTask } from "./extended-ops.js";
 import { getCompactBugs, COMPACT_BUG_FIELDS } from "./compact-reads.js";
 import { searchCompactBugs } from "./compact-search.js";
 import { findSimilarToBug, findSimilarToDraft, searchAttachments } from "./discovery.js";
-import { createQueue, enqueueQueueItem, finishQueueItem, listQueueItems, listQueues, parkQueueItem, queueItemOutput, releaseQueueItem, resumeQueueItem, takeQueueItem } from "./queues.js";
+import { createQueue, enqueueQueueItem, enqueueQueueItems, finishQueueItem, listQueueItems, listQueues, parkQueueItem, queueItemOutput, releaseQueueItem, resumeQueueItem, takeQueueItem } from "./queues.js";
 import { appendBugLocations, APPEND_LOCATION_LIMIT, BUG_LOCATION_LIMIT } from "./bug-locations.js";
 import { addBugReference, listBugReferences, removeBugReference } from "./bug-references.js";
 import { readBugField, readBugFields, readBugNote, listBugNotes, BUG_FIELD_ROOTS, MAX_BUG_FIELD_SELECTIONS, MAX_BUG_FIELD_PATH_SEGMENTS } from "./bug-fields.js";
@@ -372,11 +371,12 @@ CHOOSE THE SMALLEST READ
 - list_lists: discover containers. list_items: page one container's direct entries. Set include_data=false to omit stored data payloads. get_list_tree: inspect the hierarchy or one subtree.
 - search_tasks: query task leaves across ledgers. For tasks currently done since a time, use completed_since; the response's total field is the count, so you need not page through the tasks.
 - list_queues: discover FIFO/LIFO queues. list_queue_items: inspect waiting, reserved, parked or finished entries without taking work.
-- list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots.
+- search_bugs(changed_since=...): catch up on bugs filed, judged, noted, reassigned, resolved or edited since a time, without a saved cursor. list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots.
 - find_overlapping_bugs: same-ledger location-overlap clusters. find_similar_titles: same-ledger title pairs. find_cross_ledger_duplicates: qualified pairs from different ledgers.
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
 - add_bug_reference/list_bug_references: directed evidence references from a bug to another bug, including a bug in a closed ledger. Use add_related_link for undirected associations; it needs both ledgers open.
+- hotspots: where bugs cluster, by file or directory, in one ledger or a whole project_key. Drill down with dir, and use depth to compare sibling directories. Say "reports" when you present the counts: several ledgers may hold the same bug.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
@@ -390,7 +390,7 @@ IDENTITY AND SETUP
 REPORT, REVIEW AND RESOLVE
 - Search for an existing finding first. report_bug creates a separate report; repeated reports are not deduplicated on write. append_bug_note adds observations or disagreement without replacing the report or advancing its revision; the ledger must be open.
 - report_bug requires model attribution, title, concrete code_path, invariant, failure, reproduction, evidence, smallest_safe_fix, severity, confidence, categories and a source location. Use advertised enum values; free-form labels belong in tags.
-- append_bug_locations adds newly affected files/ranges or snippets to an existing bug with expected_revision. It preserves the original primary anchor, excerpts and hashes; duplicate ranges are no-ops. New hashes describe bytes captured when appending, not the original report time or a frozen checkout. Actor/time remain in history.
+- append_bug_locations adds newly affected files/ranges or snippets to an existing bug with expected_revision. It preserves the original primary anchor, excerpts and hashes; duplicate ranges are no-ops. New hashes describe bytes captured when appending, not the original report time or a frozen checkout. Actor/time remain in history. With replace_primary=true and one location it instead points the bug at its current code; the old primary and its captured text move to the edit history.
 - model states the reporting LLM's provider, model name and version as exposed by the harness. Do not invent identity/version details. Attribution is self-reported, not evidence that the finding is correct.
 - reproduction contains nonempty steps, observed and expected. For static review, steps may be a code-path walk; distinguish inferred behavior from an executed reproduction.
 - A location is {path,start_line,end_line?} or {path,snippet}. Paths may be absolute or repository-relative, must resolve inside the physical repository, and lines are inclusive and 1-based. Omitted end_line selects one line.
@@ -438,6 +438,7 @@ READ SIZE AND SOURCE CHECKS
 - Their max_chars is a soft budget over serialized bug records in UTF-16 units, minimum 1000/default 40000. Wrappers, omitted addresses, errors and transport are excluded. The first valid record may exceed the budget; re-request omitted tails.
 - Qualified reads never silently redirect moved addresses. Per-address lookup errors are still reported beyond the record budget. Invalid arguments, malformed stored values or storage failures fail the whole call.
 - include_history defaults false; stored notes/excerpts default true. check_files defaults true; false skips all current-file I/O and returns drift=unavailable and null current hashes/comparisons, meaning not checked. Omitting excerpts alone does not disable file checks.
+- drift=drifted means the captured lines differ now. If moved_to is present, the same text is simply at those lines; without it, read the file, because the code was edited, copied or removed. Moved code does not mean the bug is fixed.
 - Recorded whole-file SHA-256 and captured-range drift answer different questions. Missing historical hashes remain unknown; changed source does not prove the bug is fixed. Current-file checks occur after the database read snapshot and do not freeze the checkout.
 - include_data=false omits work-list data payloads, including returned parent/child list metadata. It preserves content/resolution and is not a hard response-size budget. search_tasks instead omits data by default.
 - get_list_tree has a soft serialized-entry budget (minimum 1000/default 40000) and hard 500-entry cap. Its first entry can exceed the character budget. depth is display indentation; each selected root starts at 0.
@@ -458,6 +459,7 @@ WORK LISTS AND COVERAGE
 - create_list creates a root container. add_list_item defaults to a task; kind=list creates a structural entry plus its child list. content names that child list, data belongs to the item, and child_list_data belongs to the container.
 - Additions append by default; exactly one before_item_id/after_item_id inserts relative to a sibling in the same list. Positions are server-managed.
 - list_items defaults status=all and reveals structural entries. pending/done hides nested-list entries and returns only tasks directly in that list, so an empty result does not mean the work below is finished: check counts.remaining or get_list_tree.
+- edit_task changes a pending task's content or data. list_work_history keeps the old values, as data_fields holding only the top-level data keys that changed.
 - mark_list_items_done, reopen_list_items and assign_list_items accept task leaves only. Structural entries have null status/done. assign_lists assigns containers and does not assign their task leaves.
 - Task and queue JSON numbers must retain their decimal value when re-serialized; integers must also be safe. Send other exact values, including negative zero and large IDs, as strings.
 - To guard remove_list_item, pass expected_owner with list_id and list_revision from the same get_list_item read. For completion, reopening or assignment, pass expected_items with one item_id, list_id and list_revision per distinct task. Any conflict rolls back the whole batch. Unguarded calls retain prior behavior.
@@ -471,9 +473,9 @@ WORK LISTS AND COVERAGE
 QUEUES
 - create_queue selects a fixed fifo (oldest first) or lifo (newest first, also called FILO) mode. Queues belong to one ledger and remain separate from lists and bug/task totals.
 - enqueue_queue_item stores content, optional JSON data and/or a reference={kind,ledger_id,record_id} to an existing bug or list item. References follow moves; removed items remain visible as unavailable. Referencing closed ledgers does not modify them.
-- Supply your own unique request_id for each new enqueue or take. Retry uncertain calls with the SAME request_id, actor and values. JSON object-key order is ignored for enqueue retries; array order and values matter, and original stored data is unchanged. A new ID means new work; repeated entries referencing the same bug are allowed.
+- Supply your own unique request_id for each new enqueue or take. Retry uncertain calls with the SAME request_id, actor and values. JSON object-key order is ignored for enqueue retries; array order and values matter, and original stored data is unchanged. A new ID means new work; repeated entries referencing the same bug are allowed. To add many entries, pass items, up to 200 per request_id: all are added in order, or none.
 - take_queue_item atomically reserves the next waiting entry. Only a claim with state=reserved owns work. Repeating a request_id returns that call's original outcome, so a request_id that once returned state=empty always returns empty. To check again for work, use a new request_id.
-- finish_queue_item needs the returned reservation_token and reserving actor_id. It finishes only queue work, never the linked bug/task. release_queue_item returns unfinished work to its original enqueue position; To recover work from a stopped worker, another actor reads reservation.reservation_token from list_queue_items(state=reserved), makes sure the worker has really stopped, calls release_queue_item, then take_queue_item.
+- finish_queue_item needs the returned reservation_token and reserving actor_id. It finishes only queue work, never the linked bug/task. Pass result to save the outcome; list_queue_items returns it with the finished entry. release_queue_item returns unfinished work to its original enqueue position; To recover work from a stopped worker, another actor reads reservation.reservation_token from list_queue_items(state=reserved), makes sure the worker has really stopped, calls release_queue_item, then take_queue_item.
 - remaining_work.total counts actionable bugs and pending tasks. Its pending_queue_items counts unfinished queue entries separately. Use list_queue_items(include_bug_resolution=true) to see whether a linked report needs bug work and where duplicates point.
 - park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
 - Reservations do not expire automatically. Actor labels and tokens coordinate cooperative clients, not authenticated access. Explicit release must be coordinated with the original worker; a token cannot stop external code edits already underway. FIFO/LIFO defines acquisition order, not completion order across workers.
@@ -1451,12 +1453,21 @@ server.registerTool("list_queues", {
 }, args => run(() => listQueues(db, args)));
 
 server.registerTool("enqueue_queue_item", {
-  description: "Add content and/or a bug/list-item reference, optionally with JSON data. New entries need an open ledger; a retry with an existing request_id still works after closure. References follow moves and may target closed ledgers. Same request_id/values safely retries, ignoring object-key order; a new ID means another entry.",
-  inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor, content: nonBlank.optional(), data: boundedJson.optional(), reference: queueReferenceInput.optional() })
-    .refine(args => args.content !== undefined || args.reference !== undefined, "Provide content or reference."),
-  outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput, created: z.boolean() }),
+  description: "Add content and/or a bug/list-item reference, optionally with JSON data. To add several entries, pass them in items with one request_id: all are added in that order, or none. New entries need an open ledger; a retry with an existing request_id still works after closure. References follow moves and may target closed ledgers. Same request_id/values safely retries, ignoring object-key order; a new ID means another entry.",
+  inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor, content: nonBlank.optional(), data: boundedJson.optional(), reference: queueReferenceInput.optional(),
+    items: z.array(z.strictObject({ content: nonBlank.optional(), data: boundedJson.optional(), reference: queueReferenceInput.optional() })
+      .refine(entry => entry.content !== undefined || entry.reference !== undefined, "Provide content or reference.")).min(1).max(200).optional()
+      .describe("1 to 200 entries, each with content and/or reference and optional data. Use instead of the single content, data and reference.") })
+    .superRefine((args, ctx) => {
+      const single = args.content !== undefined || args.reference !== undefined || args.data !== undefined;
+      if (args.items !== undefined && single) ctx.addIssue({ code: "custom", path: ["items"], message: "Pass either items, or one entry with content or reference, not both." });
+      if (args.items === undefined && args.content === undefined && args.reference === undefined) ctx.addIssue({ code: "custom", path: ["content"], message: "Provide content or reference, or several entries in items." });
+    }),
+  outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput.optional().describe("The entry, unless items was used."),
+    items: z.array(z.strictObject({ item_id: z.string(), sequence: z.number().int().min(1) })).optional().describe("Only with items: the new entries in request order."), created: z.boolean() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-}, args => run(() => enqueueQueueItem(db, args)));
+}, ({ items, ...args }) => run(() => items === undefined ? enqueueQueueItem(db, args)
+  : enqueueQueueItems(db, { queue_id: args.queue_id, request_id: args.request_id, actor_id: args.actor_id, items })));
 
 server.registerTool("take_queue_item", {
   description: "Atomically reserve the next waiting entry in FIFO/LIFO order. Only claim.state=reserved grants work; item=null/state=empty means none available. Same request_id recovers its historical outcome even after release/completion or ledger closure. To check again for work, use a new request_id; the ledger must be open.",
@@ -1466,8 +1477,8 @@ server.registerTool("take_queue_item", {
 }, args => run(() => takeQueueItem(db, args)));
 
 server.registerTool("finish_queue_item", {
-  description: "Finish queue work using its current reservation token and reserving actor. The ledger must be open to finish an entry; repeating completed work with that token is a no-op even after closure. Never closes a linked bug or completes a linked task. Finished entries remain readable.",
-  inputSchema: queueReservationInput,
+  description: "Finish queue work using its current reservation token and reserving actor. The ledger must be open to finish an entry; repeating completed work with that token is a no-op even after closure. Never closes a linked bug or completes a linked task. Pass result to save what came out of the work; list_queue_items then returns it with the entry.",
+  inputSchema: queueReservationInput.extend({ result: boundedJson.optional().describe("The outcome, for example {\"summary\":\"No issues in this file\",\"bug_ids\":[]}. JSON up to 40000 serialized characters. It cannot be changed after finishing.") }),
   outputSchema: queueSettlementOutput,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, args => run(() => finishQueueItem(db, args)));
@@ -1795,8 +1806,12 @@ server.registerTool("summarize_ledgers", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => summarizeLedgers(db, args)));
 
+const bugChangeOutput = {
+  changes: z.array(z.enum(BUG_CHANGES)).optional().describe("Only with changed_since: what happened to the bug since then. work_updated means assignee, work state or blocker."),
+  last_changed_at: z.string().optional(),
+};
 server.registerTool("search_bugs", {
-  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. To look for several words or phrases, pass them all in queries instead of calling once per term. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
+  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. To look for several words or phrases, pass them all in queries instead of calling once per term. To catch up on what happened since a time, use changed_since. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection,
     project_key: storedLookupText.optional().describe("Only bugs in ledgers with this project_key. Combines with ledger_ids."),
@@ -1807,6 +1822,7 @@ server.registerTool("search_bugs", {
     reporter_actor: nonBlank.optional().describe("Exact literal reporter actor label, including case and surrounding spaces. Omit for all reporters; this filters both summary and compact views."),
     status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
     file: nonBlank.optional().describe("Absolute file path or file URL; matches primary or additional recorded locations. Within each ledger, a recorded path takes precedence over its current symlink target."), dir: nonBlank.optional().describe("Absolute directory path or file URL; includes recorded files in descendant directories."),
+    changed_since: zonedTimestamp.optional().describe("Only bugs that were filed, judged, noted, reassigned, resolved, reopened or edited at or after this time. Each bug then has changes, naming what happened since, and last_changed_at. ISO 8601 with seconds and timezone."),
     created_since: zonedTimestamp.optional().describe("Inclusive bug-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."), resolved_since: zonedTimestamp.optional().describe("Inclusive latest actual closure bound for bugs closed now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened bugs and conflicts with status=open."),
     assigned_to: nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."), work_state: nonBlank.optional().describe("Exact advisory work-state label after trimming the supplied filter."), has_blocker: z.boolean().optional().describe("True selects non-null blocking_reason; false selects null. This is advisory metadata."),
     severity: severity.optional(), confidence: confidence.optional(), category: category.optional().describe("Only bugs filed under this category."), verdict: verdict.optional(), actionable_only: z.boolean().optional().describe("True requires unresolved, non-refuted bugs without a duplicate classification. Combines with the other filters."),
@@ -1826,7 +1842,7 @@ server.registerTool("search_bugs", {
     query_totals: z.array(z.strictObject({ query: z.string(), total: z.number().int().min(0) })).optional().describe("Only with queries: matching bugs per term, in request order. One bug can count under several terms."),
     view: z.literal("compact").optional(), budget_scope: z.literal("result_data").optional(), max_bytes: z.number().int().min(1).max(1048576).optional(),
     bugs: z.array(z.union([z.strictObject({
-      ledger_id: z.string(), bug_id: z.string(), title: z.string(), created_at: z.string(), matched_queries: z.array(z.string()).optional(),
+      ledger_id: z.string(), bug_id: z.string(), title: z.string(), created_at: z.string(), matched_queries: z.array(z.string()).optional(), ...bugChangeOutput,
       resolution: outputResolution, verdict: outputVerdict, severity: outputSeverity,
       actionable: actionableOutput, self_verified: selfVerifiedOutput, canonical_bug_ref: qualifiedBugOutput.optional(),
       tags: z.array(z.string()), reporter_model: z.string().nullable(),
@@ -1835,7 +1851,7 @@ server.registerTool("search_bugs", {
         path: z.string(), absolute_path: z.string(), start_line: storedLineNumber,
         end_line: storedLineNumber, primary: z.boolean(),
       })),
-    }), compactRecordOutput.extend({ matched_queries: z.array(z.string()).optional() }), compactSearchStub])),
+    }), compactRecordOutput.extend({ matched_queries: z.array(z.string()).optional(), ...bugChangeOutput }), compactSearchStub])),
   }).superRefine((result, ctx) => {
     const compact = result.view === "compact";
     if (compact !== (result.budget_scope !== undefined && result.max_bytes !== undefined)) ctx.addIssue({ code: "custom", message: "Compact search requires its byte-budget metadata." });
@@ -2027,6 +2043,17 @@ server.registerTool("set_item_tags", {
   outputSchema: z.strictObject({ item_id:z.string(),ledger_id:z.string(),tags:z.array(z.string()),changed:z.boolean(),list_revision:z.number().int().min(1) }),
   annotations: { readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false },
 }, (args) => run(() => setItemTags(db, args)));
+
+server.registerTool("edit_task", {
+  description: "Change a pending task's content, its data, or both. The task keeps its ID, place, tags, assignee and links, and the previous values stay in list_work_history. A finished task must be reopened first. Use set_item_tags for tags and assign_list_items for the assignee.",
+  inputSchema: z.strictObject({ item_id: storedWorkId, list_id: storedWorkId.describe("The item's owning list from the same read as expected_list_revision."),
+    expected_list_revision: expectedRevision.describe("Owning list_revision from the same get_list_item read as list_id."), actor_id: actor,
+    content: nonBlank.optional().describe("The complete new text. Omit to keep the current text."),
+    data: z.union([z.null(), boundedJson]).optional().describe("The complete new JSON data, replacing all of the current data. null removes it; omit to keep it.") })
+    .refine(args => args.content !== undefined || args.data !== undefined, "Pass content, data or both."),
+  outputSchema: z.strictObject({ item_id: z.string(), ledger_id: z.string(), changed: z.array(z.enum(["content", "data"])).describe("Empty when the task already had these values."), list_revision: z.number().int().min(1) }),
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+}, (args) => run(() => editTask(db, args)));
 
 const taskSearchOutput = z.strictObject({
   item_id:z.string(),list_id:z.string(),ledger_id:z.string(),content:z.string(),status:z.enum(["pending","done"]),tags:z.array(z.string()),

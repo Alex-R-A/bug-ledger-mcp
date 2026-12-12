@@ -1,0 +1,61 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDb, type Db } from "../src/db.js";
+import { appendBugLocations } from "../src/bug-locations.js";
+import { searchCompactBugs } from "../src/compact-search.js";
+import { moveBug } from "../src/extended-ops.js";
+import { addBug, appendBugNote, closeBug, createLedger, searchBugs, type AddBugArgs } from "../src/ops.js";
+import { reopenBug, setBugWork, verifyBug } from "../src/workflow.js";
+
+let db: Db, work: string, id: string;
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+const clock = (minute: number) => vi.setSystemTime(at(minute));
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] }); clock(0);
+  work = mkdtempSync(join(tmpdir(), "ledger-since-")); mkdirSync(join(work, "repo")); writeFileSync(join(work, "repo", "a.ts"), "1\n2\n3\n");
+  db = openDb(join(work, "l.db")); id = ledger("one");
+});
+afterEach(() => { vi.useRealTimers(); db.close(); rmSync(work, { recursive: true, force: true }); });
+const ledger = (name: string) => createLedger(db, { project_key: "p", repo_path: join(work, "repo"), name }).ledger_id as string;
+const bug = (title: string, changes: Partial<AddBugArgs> = {}) => addBug(db, {
+  ledger_id: id, title, location: { path: "a.ts", start_line: 1 }, code_path: "p", invariant: "i", failure: "f", evidence: "e",
+  reproduction: { steps: ["s"], observed: "o", expected: "x" }, smallest_safe_fix: "s", severity: "low", confidence: "high", categories: ["logic_bug"], actor_id: "a", ...changes,
+}).bug_id as string;
+const ref = (bug_id: string) => ({ ledger_id: id, bug_id, actor_id: "b" });
+const since = (minute: number, extra = {}) => Object.fromEntries(searchBugs(db, { changed_since: at(minute).toISOString(), ...extra }).bugs.map(found => [found.title, (found as { changes?: string[] }).changes]));
+
+describe("search_bugs changed_since", () => {
+  it("names each kind of change and leaves untouched bugs out", () => {
+    const judged = bug("judged"), noted = bug("noted"), worked = bug("worked"), closed = bug("closed", { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" });
+    const cycled = bug("cycled", { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" }), placed = bug("placed"), moved = bug("moved"); bug("untouched");
+    clock(10);
+    verifyBug(db, { ...ref(judged), expected_revision: 1, verdict: "confirmed", rationale: "r", counter_evidence: "c" }); appendBugNote(db, { ...ref(noted), text: "n" });
+    setBugWork(db, { ...ref(worked), expected_revision: 1, assigned_to: "x" }); closeBug(db, { ...ref(closed), resolution: "fixed", commit_hash: "abc" });
+    closeBug(db, { ...ref(cycled), resolution: "fixed" });
+    const closedRevision = db.prepare("SELECT revision FROM bugs WHERE title='cycled'").pluck().get() as number;
+    reopenBug(db, { ...ref(cycled), expected_revision: closedRevision, reason: "r" });
+    appendBugLocations(db, { ...ref(placed), locations: [{ path: "a.ts", start_line: 2 }], expected_revision: 1 });
+    moveBug(db, { ...ref(moved), target_ledger_id: ledger("two"), expected_revision: 1 }); bug("new");
+    expect(since(5)).toEqual({ judged: ["verdict_set"], noted: ["note_added"], worked: ["work_updated"], closed: ["resolved"], cycled: ["resolved", "reopened"],
+      placed: ["location_updated"], moved: ["moved"], new: ["filed"] });
+    expect(since(0)).toMatchObject({ untouched: ["filed"], judged: ["filed", "verdict_set"], moved: ["filed", "moved"] });
+    expect(since(11)).toEqual({});
+  });
+
+  it("is inclusive, reports the latest time, and combines with other filters, terms and paging", () => {
+    const first = bug("alpha"), second = bug("beta"); clock(10); appendBugNote(db, { ...ref(first), text: "gamma" }); clock(20); appendBugNote(db, { ...ref(first), text: "late" });
+    appendBugNote(db, { ...ref(second), text: "gamma" });
+    expect(since(20)).toEqual({ alpha: ["note_added"], beta: ["note_added"] });
+    for (const search of [searchBugs, searchCompactBugs]) {
+      const found = search(db, { changed_since: at(5).toISOString(), queries: ["gamma", "alpha"] });
+      expect(found.bugs[0]).toMatchObject({ last_changed_at: at(20).toISOString(), changes: ["note_added"], matched_queries: ["gamma", "alpha"] });
+      const page = search(db, { changed_since: at(5).toISOString(), limit: 1 }); expect(page).toMatchObject({ total: 2, returned: 1 });
+      expect(search(db, { changed_since: at(5).toISOString(), limit: 1, cursor: page.next_cursor! })).toMatchObject({ total: 2, returned: 1, next_cursor: null });
+      expect(() => search(db, { changed_since: at(6).toISOString(), limit: 1, cursor: page.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    }
+    expect(since(5, { file: join(work, "repo", "none.ts") })).toEqual({});
+    expect(searchBugs(db, { query: "alpha" }).bugs[0]).not.toHaveProperty("changes");
+  });
+});

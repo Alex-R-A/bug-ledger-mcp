@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
-import { bugSearchMatches, makeCanonicalResolver, normalizeBugSearch, type BugSearchArgs } from "./ops.js";
+import { bugSearchMatches, makeCanonicalResolver, normalizeBugSearch, type BugChange, type BugSearchArgs } from "./ops.js";
 import {
   compactJsonBytes, compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer,
   readCompactBug, validateCompactFields, type CompactBugField, type CompactBugRecord,
 } from "./compact-reads.js";
 import { LedgerError } from "./util.js";
 
-export type CompactSearchBug = ({ kind: "record"; matched_queries?: string[] } & CompactBugRecord)
+export type CompactSearchBug = ({ kind: "record"; matched_queries?: string[] } & Partial<BugChange> & CompactBugRecord)
   | { kind: "truncated"; ledger_id: string; bug_id: string; revision: number };
 export interface CompactSearchArgs extends BugSearchArgs { fields?: CompactBugField[]; max_bytes?: number }
 
@@ -27,10 +27,10 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
     let total = 0;
     // Decode position syntax before scanning, then check membership afterward.
     const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
-    const keys: { ledger_id: string; seq: number; matched_queries?: string[] }[] = [];
+    const keys: { ledger_id: string; seq: number; matched_queries?: string[]; change?: BugChange }[] = [];
     for (const row of search.rows()) {
       hash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
-      if (total >= start && keys.length < normalized.limit) keys.push({ ledger_id: row.ledger_id, seq: row.seq, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
+      if (total >= start && keys.length < normalized.limit) keys.push({ ledger_id: row.ledger_id, seq: row.seq, change: row.change, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
       total++;
     }
     const fingerprint = hash.digest("hex");
@@ -40,10 +40,10 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
       next_cursor: next < total ? encodeCompactCursor(tool, scope, next, fingerprint) : null,
       budget_scope: "result_data" as const, max_bytes: maxBytes,
     });
-    const hydrate = ({ matched_queries, ...key }: typeof keys[number]) => {
+    const hydrate = ({ matched_queries, change, ...key }: typeof keys[number]) => {
       const record = readCompactBug(db, key.ledger_id, key.seq, outputFields, resolveCanonical);
       if (!record) throw new LedgerError("A matching bug is missing from its read snapshot.", { code: "INVALID_STORED_DATA" });
-      return matched_queries === undefined ? record : { ...record, matched_queries };
+      return { ...record, ...change, ...(matched_queries === undefined ? {} : { matched_queries }) };
     };
     const pageBytes = makeCompactPageSizer("bugs");
     const fits = (bugs: CompactSearchBug[], next: number) => pageBytes(page(bugs, next)) <= maxBytes;

@@ -132,7 +132,7 @@ try {
     "add_attachment", "list_attachments", "read_attachment", "set_bug_work", "list_bug_changes",
     "summarize_ledgers", "search_bugs", "find_cross_ledger_duplicates", "find_similar_to_bug", "find_similar_to_draft", "search_attachments",
     "move_bug", "move_item_across_ledgers", "add_bug_reference", "list_bug_references", "remove_bug_reference", "add_related_link", "list_related_links", "remove_related_link",
-    "append_ledger_note", "list_ledger_notes", "set_item_tags", "search_tasks", "tag_cloud",
+    "append_ledger_note", "list_ledger_notes", "set_item_tags", "edit_task", "search_tasks", "tag_cloud",
     "create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item", "list_queue_items",
   ];
   if (attachmentDirectory !== undefined) expectedTools.push("add_attachment_from_file");

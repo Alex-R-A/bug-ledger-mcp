@@ -36,6 +36,7 @@ export const queueItemOutput = z.strictObject({
   enqueued_by: z.string(), created_at: z.string(),
   reservation: z.strictObject({ reservation_token: z.string(), actor_id: z.string(), reserved_at: z.string() }).nullable(),
   completed_by: z.string().nullable(), completed_at: z.string().nullable(), data: z.unknown().optional(),
+  result: z.unknown().optional().describe("What the worker saved when finishing. Absent when nothing was saved."),
   parked_reason: z.string().nullable(), parked_by: z.string().nullable(), parked_at: z.string().nullable(),
 });
 
@@ -131,11 +132,13 @@ function claimView(row: ClaimRow) {
 function itemView(db: Db, row: ItemRow, includeData = true, includeBugResolution = false, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>) {
   const active = row.state === "reserved" && row.active_claim_id
     ? db.prepare("SELECT id,actor_id,reserved_at FROM queue_claims WHERE id=?").get(row.active_claim_id) as Pick<ClaimRow, "id" | "actor_id" | "reserved_at"> | undefined : undefined;
+  const outcome = row.state === "done" ? storedResult(db, row.id) : undefined;
   const result = { item_id: row.id, queue_id: row.queue_id, sequence: row.seq, content: row.content, state: row.state,
     reference: referenceView(db, row, includeBugResolution, resolveCanonical), enqueued_by: row.enqueued_by, created_at: row.created_at,
     reservation: active ? { reservation_token: active.id, actor_id: active.actor_id, reserved_at: active.reserved_at } : null,
     completed_by: row.completed_by, completed_at: row.completed_at,
     parked_reason: row.parked_reason, parked_by: row.parked_by, parked_at: row.parked_at,
+    ...(outcome === undefined ? {} : { result: parseStoredJson(outcome, "result", { queue_id: row.queue_id, item_id: row.id }) }),
     ...(includeData ? { data: row.data_json == null ? null : parseStoredJson(row.data_json, "data", { queue_id: row.queue_id, item_id: row.id }) } : {}) };
   const validated = queueItemOutput.safeParse(result);
   if (!validated.success) {
@@ -178,54 +181,107 @@ export function createQueue(db: Db, args: { ledger_id: string; name: string; mod
   }).immediate();
 }
 
-export function enqueueQueueItem(db: Db, args: { queue_id: string; request_id: string; actor_id: string; content?: string; data?: unknown; reference?: QueueReference }) {
-  text(args.queue_id, "queue_id"); text(args.request_id, "request_id", 128); text(args.actor_id, "actor_id");
-  if (args.content !== undefined) text(args.content, "content");
-  if (args.content === undefined && args.reference === undefined) fail("Provide content or a reference to existing Ledger work.", "QUEUE_ITEM_EMPTY", "content");
-  if (args.reference !== undefined && (!args.reference || typeof args.reference !== "object" || Array.isArray(args.reference)
-    || (args.reference.kind !== "bug" && args.reference.kind !== "item"))) {
-    fail("reference must identify a bug or list item with kind, ledger_id and record_id.", "INVALID_REFERENCE", "reference");
+interface QueueEntryInput { content?: string; data?: unknown; reference?: QueueReference }
+const MAX_BATCH_ENTRIES = 200;
+
+/** Validates one new entry and the fingerprints that recognize its retry. */
+function prepareEntry(entry: QueueEntryInput, actorId: string, at: string, batch?: number) {
+  const field = (name: string) => `${at}${name}`;
+  if (entry.content !== undefined) text(entry.content, field("content"));
+  if (entry.content === undefined && entry.reference === undefined) fail("Provide content or a reference to existing Ledger work.", "QUEUE_ITEM_EMPTY", field("content"));
+  if (entry.reference !== undefined && (!entry.reference || typeof entry.reference !== "object" || Array.isArray(entry.reference)
+    || (entry.reference.kind !== "bug" && entry.reference.kind !== "item"))) {
+    fail("reference must identify a bug or list item with kind, ledger_id and record_id.", "INVALID_REFERENCE", field("reference"));
   }
-  if (args.reference !== undefined) {
-    text(args.reference.ledger_id, "reference.ledger_id"); text(args.reference.record_id, "reference.record_id", MAX_FIELD_CHARS, args.reference.kind === "item");
+  if (entry.reference !== undefined) {
+    text(entry.reference.ledger_id, field("reference.ledger_id")); text(entry.reference.record_id, field("reference.record_id"), MAX_FIELD_CHARS, entry.reference.kind === "item");
   }
-  let data: string | null = null;
-  if (args.data !== undefined) {
-    try {
-      data = stringifyJsonValue(args.data, "data", true) ?? null;
-      if (data === null || data.length > MAX_FIELD_CHARS) fail(`data must be JSON of at most ${MAX_FIELD_CHARS} characters.`, "INVALID_JSON", "data");
-    } catch (error) {
-      if (error instanceof LedgerError) throw error;
-      fail("data must be JSON-serializable.", "INVALID_JSON", "data");
-    }
-  }
+  const data = entry.data === undefined ? null : encodedJson(entry.data, field("data"));
   // Compare original addresses before resolving them: retries still work after
   // moves/removal, without storing a second copy of large content/data values.
-  const fingerprint = (encodedData: string | null) => digest(JSON.stringify({ actor_id: args.actor_id, content: args.content ?? null, data: encodedData,
-    reference: args.reference === undefined ? null : { kind: args.reference.kind, ledger_id: args.reference.ledger_id, record_id: args.reference.record_id } }));
-  const normalizedData = canonicalData(data), payload = fingerprint(normalizedData);
+  const fingerprint = (encodedData: string | null) => digest(JSON.stringify({ actor_id: actorId, content: entry.content ?? null, data: encodedData,
+    reference: entry.reference === undefined ? null : { kind: entry.reference.kind, ledger_id: entry.reference.ledger_id, record_id: entry.reference.record_id },
+    ...(batch === undefined ? {} : { batch }) }));
+  const normalizedData = canonicalData(data);
+  return { entry, data, fingerprint, normalizedData, payload: fingerprint(normalizedData) };
+}
+function encodedJson(value: unknown, field: string): string {
+  try {
+    const encoded = stringifyJsonValue(value, field, true);
+    if (encoded === undefined || encoded.length > MAX_FIELD_CHARS) fail(`${field} must be JSON of at most ${MAX_FIELD_CHARS} characters.`, "INVALID_JSON", field);
+    return encoded;
+  } catch (error) {
+    if (error instanceof LedgerError) throw error;
+    return fail(`${field} must be JSON-serializable.`, "INVALID_JSON", field);
+  }
+}
+type PreparedEntry = ReturnType<typeof prepareEntry>;
+
+function previousEntry(db: Db, owner: QueueRow, requestKey: string, prepared: PreparedEntry): string | undefined {
+  const existing = db.prepare("SELECT id,enqueue_payload,data_json FROM queue_items WHERE queue_id=? AND enqueue_request_id=?")
+    .get(owner.id, requestKey) as { id: string; enqueue_payload: string; data_json: string | null } | undefined;
+  if (!existing) return undefined;
+  // Schema-17 receipts used the original JSON key order. Check that frozen
+  // fingerprint with the original stored bytes, without rewriting it.
+  const matches = existing.enqueue_payload === prepared.payload || (existing.enqueue_payload === prepared.fingerprint(existing.data_json)
+    && canonicalData(existing.data_json, { queue_id: owner.id, item_id: existing.id }) === prepared.normalizedData);
+  if (!matches) requestConflict();
+  return existing.id;
+}
+function requestConflict(): never {
+  return fail("request_id was already used with different enqueue arguments. Reuse original values for retries; use a new ID for new work.", "REQUEST_ID_CONFLICT", "request_id");
+}
+function insertEntries(db: Db, owner: QueueRow, actorId: string, entries: { prepared: PreparedEntry; requestKey: string }[]): { id: string; seq: number }[] {
+  requireOpenLedger(db, owner.ledger_id, {});
+  const targets = entries.map(({ prepared }) => prepared.entry.reference === undefined ? null : reference(db, prepared.entry.reference));
+  const maximum = (db.prepare("SELECT COALESCE(MAX(seq),0) AS maximum FROM queue_items WHERE queue_id=?").get(owner.id) as { maximum: number }).maximum;
+  if (!Number.isSafeInteger(maximum) || maximum > Number.MAX_SAFE_INTEGER - entries.length) fail("Queue sequence is exhausted.", "QUEUE_SEQUENCE_EXHAUSTED");
+  bump(db, owner);
+  const insert = db.prepare(`INSERT INTO queue_items (id,queue_id,seq,content,data_json,reference_kind,reference_id,reference_ledger_id,enqueued_by,created_at,enqueue_request_id,enqueue_payload)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const at = nowIso();
+  return entries.map(({ prepared, requestKey }, index) => {
+    const itemId = id("QI"), seq = maximum + index + 1, target = targets[index];
+    insert.run(itemId, owner.id, seq, prepared.entry.content ?? "", prepared.data, target?.kind ?? null, target?.id ?? null, target?.ledger_id ?? null,
+      actorId, at, requestKey, prepared.payload);
+    return { id: itemId, seq };
+  });
+}
+// Each batch entry needs its own stored key, derived so that a retry finds it.
+const batchKey = (requestId: string, index: number) => `${requestId}\tbatch\t${index}`;
+
+export function enqueueQueueItem(db: Db, args: { queue_id: string; request_id: string; actor_id: string } & QueueEntryInput) {
+  text(args.queue_id, "queue_id"); text(args.request_id, "request_id", 128); text(args.actor_id, "actor_id");
+  const prepared = prepareEntry(args, args.actor_id, "");
   return db.transaction(() => {
     const owner = queue(db, args.queue_id);
-    const existing = db.prepare("SELECT id,enqueue_payload,data_json FROM queue_items WHERE queue_id=? AND enqueue_request_id=?")
-      .get(owner.id, args.request_id) as { id: string; enqueue_payload: string; data_json: string | null } | undefined;
-    if (existing) {
-      // Schema-17 receipts used the original JSON key order. Check that frozen
-      // fingerprint with the original stored bytes, without rewriting it.
-      const matches = existing.enqueue_payload === payload || (existing.enqueue_payload === fingerprint(existing.data_json)
-        && canonicalData(existing.data_json, { queue_id: owner.id, item_id: existing.id }) === normalizedData);
-      if (!matches) fail("request_id was already used with different enqueue arguments. Reuse original values for retries; use a new ID for new work.", "REQUEST_ID_CONFLICT", "request_id");
-      return { queue_id: owner.id, item: itemView(db, item(db, existing.id)), created: false };
-    }
-    requireOpenLedger(db, owner.ledger_id, {});
-    const target = args.reference === undefined ? null : reference(db, args.reference);
-    const maximum = (db.prepare("SELECT COALESCE(MAX(seq),0) AS maximum FROM queue_items WHERE queue_id=?").get(owner.id) as { maximum: number }).maximum;
-    if (!Number.isSafeInteger(maximum) || maximum >= Number.MAX_SAFE_INTEGER) fail("Queue sequence is exhausted.", "QUEUE_SEQUENCE_EXHAUSTED");
-    bump(db, owner);
-    const itemId = id("QI");
-    db.prepare(`INSERT INTO queue_items (id,queue_id,seq,content,data_json,reference_kind,reference_id,reference_ledger_id,enqueued_by,created_at,enqueue_request_id,enqueue_payload)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(itemId, owner.id, maximum + 1, args.content ?? "", data,
-      target?.kind ?? null, target?.id ?? null, target?.ledger_id ?? null, args.actor_id, nowIso(), args.request_id, payload);
-    return { queue_id: owner.id, item: itemView(db, item(db, itemId)), created: true };
+    const existing = previousEntry(db, owner, args.request_id, prepared);
+    if (existing !== undefined) return { queue_id: owner.id, item: itemView(db, item(db, existing)), created: false };
+    if (requestKeyUsed(db, owner, batchKey(args.request_id, 0))) requestConflict();
+    const [inserted] = insertEntries(db, owner, args.actor_id, [{ prepared, requestKey: args.request_id }]);
+    return { queue_id: owner.id, item: itemView(db, item(db, inserted.id)), created: true };
+  }).immediate();
+}
+function requestKeyUsed(db: Db, owner: QueueRow, requestKey: string): boolean {
+  return db.prepare("SELECT 1 FROM queue_items WHERE queue_id=? AND enqueue_request_id=?").get(owner.id, requestKey) !== undefined;
+}
+
+/** Adds every entry in order or none, under one retry key. */
+export function enqueueQueueItems(db: Db, args: { queue_id: string; request_id: string; actor_id: string; items: QueueEntryInput[] }) {
+  text(args.queue_id, "queue_id"); text(args.request_id, "request_id", 128); text(args.actor_id, "actor_id");
+  if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > MAX_BATCH_ENTRIES) {
+    fail(`items must contain 1 to ${MAX_BATCH_ENTRIES} entries.`, "INVALID_ITEMS", "items");
+  }
+  const entries = args.items.map((entry, index) => ({ prepared: prepareEntry(entry, args.actor_id, `items.${index}.`, args.items.length), requestKey: batchKey(args.request_id, index) }));
+  return db.transaction(() => {
+    const owner = queue(db, args.queue_id);
+    if (requestKeyUsed(db, owner, args.request_id)) requestConflict();
+    const created = !requestKeyUsed(db, owner, entries[0].requestKey);
+    const rows = created ? insertEntries(db, owner, args.actor_id, entries) : entries.map(({ prepared, requestKey }) => {
+      const existing = previousEntry(db, owner, requestKey, prepared);
+      return existing === undefined ? requestConflict() : { id: existing, seq: item(db, existing, false).seq };
+    });
+    return { queue_id: owner.id, items: rows.map(row => ({ item_id: row.id, sequence: row.seq })), created };
   }).immediate();
 }
 
@@ -256,10 +312,28 @@ export function takeQueueItem(db: Db, args: { queue_id: string; request_id: stri
   }).immediate();
 }
 
-type ReservationArgs = { queue_id: string; item_id: string; reservation_token: string; actor_id: string };
+type ReservationArgs = { queue_id: string; item_id: string; reservation_token: string; actor_id: string; result?: unknown };
+
+// Results live beside the schema rather than in it: older builds ignore the
+// table, and it exists only once a result has been saved. It has no foreign key,
+// so an older build's reset can still delete queue entries.
+const RESULT_TABLE = "ledger_queue_results";
+function hasResults(db: Db): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(RESULT_TABLE) !== undefined;
+}
+function storedResult(db: Db, itemId: string): string | undefined {
+  if (!hasResults(db)) return undefined;
+  return db.prepare(`SELECT result_json FROM ${RESULT_TABLE} WHERE item_id=?`).pluck().get(itemId) as string | undefined;
+}
+function saveResult(db: Db, itemId: string, actorId: string, encoded: string, at: string): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS ${RESULT_TABLE} (
+    item_id TEXT PRIMARY KEY, result_json TEXT NOT NULL, recorded_by TEXT NOT NULL, recorded_at TEXT NOT NULL)`);
+  db.prepare(`INSERT INTO ${RESULT_TABLE} (item_id,result_json,recorded_by,recorded_at) VALUES (?,?,?,?)`).run(itemId, encoded, actorId, at);
+}
 function settle(db: Db, args: ReservationArgs, release: boolean) {
   for (const field of ["queue_id", "reservation_token", "actor_id"] as const) text(args[field], field);
   text(args.item_id, "item_id", MAX_FIELD_CHARS, true);
+  const encoded = args.result === undefined ? undefined : encodedJson(args.result, "result");
   return db.transaction(() => {
     const owner = queue(db, args.queue_id);
     const claim = db.prepare("SELECT * FROM queue_claims WHERE id=? AND queue_id=? AND item_id=?").get(args.reservation_token, owner.id, args.item_id) as ClaimRow | undefined;
@@ -274,7 +348,13 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
       code: "INVALID_STORED_DATA", field: "state", retry: "manual_decision",
       extra: { queue_id: owner.id, item_id: current.id, reservation_token: claim.id, state: claim.state },
     });
-    if (claim.state === desired) return { queue_id: owner.id, item: itemView(db, current), claim: claimView(claim), changed: false };
+    if (claim.state === desired) {
+      const saved = encoded === undefined ? undefined : storedResult(db, current.id);
+      if (encoded !== undefined && (saved === undefined || canonicalData(saved) !== canonicalData(encoded))) {
+        fail("This entry is already finished, so its result cannot be added or changed. Read it with list_queue_items; record a correction with append_ledger_note.", "RESULT_ALREADY_FINAL", "result");
+      }
+      return { queue_id: owner.id, item: itemView(db, current), claim: claimView(claim), changed: false };
+    }
     requireOpenLedger(db, owner.ledger_id, {});
     if (claim.state === "released") fail("This reservation was released. Take the item with a new request ID before finishing it.", "CLAIM_RELEASED", "reservation_token");
     if (claim.state === "done") fail("This reservation is finished and cannot be released.", "CLAIM_FINISHED", "reservation_token");
@@ -284,12 +364,13 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
     db.prepare("UPDATE queue_claims SET state=?,finished_at=?,finished_by=? WHERE id=?").run(desired, at, args.actor_id, claim.id);
     if (release) db.prepare("UPDATE queue_items SET state='waiting',active_claim_id=NULL WHERE id=?").run(current.id);
     else db.prepare("UPDATE queue_items SET state='done',completed_at=?,completed_by=? WHERE id=?").run(at, args.actor_id, current.id);
+    if (encoded !== undefined) saveResult(db, current.id, args.actor_id, encoded, at);
     claim.state = desired; claim.finished_at = at; claim.finished_by = args.actor_id;
     return { queue_id: owner.id, item: itemView(db, item(db, current.id)), claim: claimView(claim), changed: true };
   }).immediate();
 }
 export function finishQueueItem(db: Db, args: ReservationArgs) { return settle(db, args, false); }
-export function releaseQueueItem(db: Db, args: ReservationArgs) { return settle(db, args, true); }
+export function releaseQueueItem(db: Db, args: Omit<ReservationArgs, "result">) { return settle(db, args, true); }
 
 export interface ResumeQueueItemArgs {
   queue_id: string;

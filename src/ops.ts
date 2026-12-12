@@ -2652,7 +2652,7 @@ export function listScanTargets(db: Db, args: {
 
 // ---------- ordered work lists ----------
 
-function jsonText(value: unknown, field: string): string | null {
+export function jsonText(value: unknown, field: string): string | null {
   if (value === undefined) return null;
   try {
     const encoded = stringifyJsonValue(value, field, true);
@@ -4379,6 +4379,7 @@ export interface BugSearchArgs {
   dir?: string;
   created_since?: string;
   resolved_since?: string;
+  changed_since?: string;
   assigned_to?: string | null;
   work_state?: string;
   has_blocker?: boolean;
@@ -4394,6 +4395,48 @@ export interface BugSearchArgs {
 }
 
 export const MAX_SEARCH_QUERIES = 50;
+
+export const BUG_CHANGES = ["filed", "verdict_set", "note_added", "work_updated", "resolved", "reopened", "resolution_edited",
+  "duplicate_updated", "location_updated", "reference_updated", "moved", "report_edited"] as const;
+export type BugChange = { changes: typeof BUG_CHANGES[number][]; last_changed_at: string };
+const CHANGE_OF_FIELD: Record<string, typeof BUG_CHANGES[number]> = {
+  verdict: "verdict_set", verdict_rationale: "verdict_set", counter_evidence: "verdict_set", verifier_actor: "verdict_set", verified_at: "verdict_set",
+  assigned_to: "work_updated", work_state: "work_updated", blocking_reason: "work_updated",
+  resolution: "resolution_edited", commit_hash: "resolution_edited", resolution_reason: "resolution_edited", resolver_actor: "resolution_edited", resolved_at: "resolution_edited",
+  duplicate_of: "duplicate_updated", duplicate_of_uid: "duplicate_updated", locations_appended: "location_updated", primary_location: "location_updated",
+  bug_reference: "reference_updated", ledger_id: "moved",
+};
+
+/** What happened to each bug at or after a time, keyed by its current ledger and number. */
+function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
+  const found = new Map<string, { kinds: Set<typeof BUG_CHANGES[number]>; latest: number; at: string }>();
+  const millis = (column: string, alias: string) => `ledger_timestamp_millis(${alias}.${column},'${column}',${alias}.ledger_id,${alias}.bug_seq)`;
+  const bound = Date.parse(since);
+  const add = (row: { ledger_id: string; seq: number; at: string; millis: number }, kind: typeof BUG_CHANGES[number]) => {
+    const key = `${row.ledger_id}/${row.seq}`;
+    let entry = found.get(key);
+    if (!entry) { entry = { kinds: new Set(), latest: -Infinity, at: row.at }; found.set(key, entry); }
+    entry.kinds.add(kind);
+    if (row.millis > entry.latest) { entry.latest = row.millis; entry.at = row.at; }
+  };
+  type Row = { ledger_id: string; seq: number; at: string; millis: number; kind: string };
+  // Events keep the ledger they happened in, so a moved bug is found by its stable identity.
+  for (const row of db.prepare(`SELECT b.ledger_id,b.seq,e.at,e.event_type AS kind,${millis("at", "e")} AS millis
+    FROM bug_events e JOIN bugs b ON b.uid=e.bug_uid WHERE ${millis("at", "e")}>=?`).iterate(bound) as IterableIterator<Row>) {
+    add(row, row.kind as typeof BUG_CHANGES[number]);
+  }
+  for (const row of db.prepare(`SELECT e.ledger_id,e.bug_seq AS seq,e.at,e.field AS kind,${millis("at", "e")} AS millis
+    FROM edit_log e WHERE e.field<>'created' AND ${millis("at", "e")}>=?`).iterate(bound) as IterableIterator<Row>) {
+    add(row, CHANGE_OF_FIELD[row.kind] ?? "report_edited");
+  }
+  for (const row of db.prepare(`SELECT n.ledger_id,n.bug_seq AS seq,n.created_at AS at,'' AS kind,${millis("created_at", "n")} AS millis
+    FROM bug_notes n WHERE ${millis("created_at", "n")}>=?`).iterate(bound) as IterableIterator<Row>) add(row, "note_added");
+  return new Map([...found].map(([key, { kinds, at }]) => {
+    // Closing and reopening also write these fields; only a later correction is news.
+    if (kinds.has("resolved") || kinds.has("reopened")) kinds.delete("resolution_edited");
+    return [key, { changes: BUG_CHANGES.filter(kind => kinds.has(kind)), last_changed_at: at }];
+  }));
+}
 
 export function normalizeBugSearch(args: BugSearchArgs) {
   const limit = storageReadLimit(args.limit);
@@ -4442,6 +4485,7 @@ export function normalizeBugSearch(args: BugSearchArgs) {
   const dir = args.dir === undefined ? undefined : absoluteQueryPath(args.dir, "dir");
   const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
   const resolvedSince = args.resolved_since === undefined ? undefined : queryTimestamp(args.resolved_since, "resolved_since");
+  const changedSince = args.changed_since === undefined ? undefined : queryTimestamp(args.changed_since, "changed_since");
   const assignedTo = args.assigned_to;
   const workState = args.work_state?.trim();
   if (resolvedSince !== undefined && status === "open") {
@@ -4457,11 +4501,11 @@ export function normalizeBugSearch(args: BugSearchArgs) {
   if (args.actionable_only !== undefined && typeof args.actionable_only !== "boolean") {
     throw new LedgerError("actionable_only must be a boolean.", { code: "INVALID_FILTER", field: "actionable_only" });
   }
-  return { args, confidence, category, queries, limit, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
+  return { args, changedSince, confidence, category, queries, limit, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
 }
 
 export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalizeBugSearch>, compactKeys = false) {
-  const { args, confidence, category, queries, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
+  const { args, changedSince, confidence, category, queries, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
   if (file !== undefined || dir !== undefined) registerLocationPath(db);
   const selected = changeFeedSelection(db, args.ledger_ids);
   const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
@@ -4475,6 +4519,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     created_since: createdSince ?? null, resolved_since: resolvedSince ?? null,
     ...(assignedTo === undefined ? {} : { assigned_to: assignedTo }), work_state: workState ?? null, has_blocker: args.has_blocker ?? null,
     ...(severity === undefined ? {} : { severity }), ...(verdict === undefined ? {} : { verdict }),
+    ...(changedSince === undefined ? {} : { changed_since: changedSince }),
     ...(project === undefined ? {} : { project_key: project }), ...(queries === undefined ? {} : { queries }),
     ...(confidence === undefined ? {} : { confidence }), ...(category === undefined ? {} : { category }),
     ...(args.actionable_only === undefined ? {} : { actionable_only: args.actionable_only }),
@@ -4483,6 +4528,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
   // A single query and a list share one path: a bug matches when any term occurs.
   const terms = queries ?? (query === undefined ? undefined : [query]);
+  const changes = changedSince === undefined ? undefined : bugChangesSince(db, changedSince);
   const matchTerms = terms === undefined ? undefined : multiTextMatcher(terms, args.whole_word === true);
   const queryTotals = queries?.map(term => ({ query: term, total: 0 }));
   function* rows(after?: readonly [string, number]) {
@@ -4560,7 +4606,10 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
       FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}
       ORDER BY b.ledger_id, b.seq`);
     const notes = terms === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
-    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; matched_queries?: string[] } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; matched_queries?: string[]; change?: BugChange } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+      const change = changes?.get(`${row.ledger_id}/${row.seq}`);
+      if (changes !== undefined && change === undefined) continue;
+      if (change !== undefined) row.change = change;
       if (matchTerms !== undefined) {
         const match = matchTerms();
         // One query needs any match; several need every text until all are found.
@@ -4627,7 +4676,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         throw new LedgerError("Invalid search_bugs cursor.", { code: "INVALID_CURSOR", field: "cursor" });
       }
     }
-    const page: (Pick<CrossLedgerBugRow, "ledger_id" | "seq"> & { matched_queries?: string[] })[] = [];
+    const page: (Pick<CrossLedgerBugRow, "ledger_id" | "seq"> & { matched_queries?: string[]; change?: BugChange })[] = [];
     const membershipHash = createHash("sha256");
     let total = 0;
     for (const row of rows(after)) {
@@ -4635,7 +4684,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
       membershipHash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
       if (after && !row.is_after_cursor) continue;
       if (page.length <= limit) {
-        page.push({ ledger_id: row.ledger_id, seq: row.seq, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
+        page.push({ ledger_id: row.ledger_id, seq: row.seq, change: row.change, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
       }
     }
     const fingerprint = membershipHash.digest("hex");
@@ -4675,7 +4724,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         const bugId = row.public_id ?? formatBugId(row.seq);
         return {
           ledger_id: row.ledger_id, bug_id: bugId, title: row.title, created_at: row.created_at,
-          ...(key.matched_queries ? { matched_queries: key.matched_queries } : {}),
+          ...(key.matched_queries ? { matched_queries: key.matched_queries } : {}), ...key.change,
           resolution: row.resolution, verdict: row.verdict, severity: row.severity,
           actionable: isActionableBug(row), self_verified: row.verifier_actor !== null && row.verifier_actor === row.reporter_actor,
           ...(row.duplicate_of_uid == null ? {} : { canonical_bug_ref: (resolveCanonical ??= makeCanonicalResolver(db))(row.duplicate_of_uid).ref }),

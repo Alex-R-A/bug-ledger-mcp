@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger } from "./ops.js";
+import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText } from "./ops.js";
 import { assertWellFormedText, canonicalTags, formatBugId, LedgerError, MAX_FIELD_CHARS, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { textMatcher } from "./text-search.js";
@@ -198,6 +198,55 @@ export function setItemTags(db: Db, args: { item_id: string; list_id: string; ta
       bumpAncestors(db, [row.list_id]);
     }
     return { item_id: row.id, ledger_id: row.ledger_id, tags: normalized, changed, list_revision: list(db, row.list_id).revision };
+  }).immediate();
+}
+
+/** Records only what changed, so history does not copy large unchanged task data. */
+function changedData(before: unknown, after: unknown): { before: object; after: object } | undefined {
+  if (JSON.stringify(before) === JSON.stringify(after)) return undefined;
+  const plain = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!plain(before) || !plain(after)) return { before: { data: before }, after: { data: after } };
+  const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
+    .filter(key => Object.hasOwn(before, key) !== Object.hasOwn(after, key) || JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+  if (keys.length === 0) return undefined; // The same values in another key order.
+  const pick = (value: Record<string, unknown>) => Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+  return { before: { data_fields: pick(before) }, after: { data_fields: pick(after) } };
+}
+
+export function editTask(db: Db, args: { item_id: string; list_id: string; expected_list_revision: number; actor_id: string; content?: string; data?: unknown }) {
+  actor(args.actor_id); workIdText(args.list_id, "list_id");
+  if (args.content === undefined && args.data === undefined) fail("Pass content, data or both.", "NO_CHANGES", "content");
+  if (args.content !== undefined) text(args.content, "content");
+  // null clears the data; every other value replaces it.
+  const encoded = args.data === undefined || args.data === null ? null : jsonText(args.data, "data");
+  return db.transaction(() => {
+    const row = item(db, args.item_id);
+    if (row.list_id !== args.list_id) throw new LedgerError("The item moved to another list. Read get_list_item before deciding on a change in its current owner.", {
+      code: "ITEM_MOVED", field: "list_id", retry: "after_refresh", extra: { current_list_id: row.list_id, current_ledger_id: row.ledger_id, suggested_tools: ["get_list_item"] },
+    });
+    const owner = list(db, row.list_id);
+    requireOpenLedger(db, row.ledger_id, {});
+    revision(owner.revision, args.expected_list_revision, "expected_list_revision");
+    if (row.kind !== "task") fail("Only tasks can be edited, and this item is a nested list.", "ITEM_NOT_TASK", "item_id");
+    const stored = db.prepare("SELECT content,data_json,status FROM list_items WHERE id=?").get(row.id) as { content: string; data_json: string | null; status: string | null };
+    if (stored.status === "done") throw new LedgerError("This task is done. Reopen it with reopen_list_items before editing, so its completion stays tied to the text that was completed.", {
+      code: "TASK_DONE", field: "item_id", retry: "manual_decision", extra: { suggested_tools: ["reopen_list_items"] },
+    });
+    const identity = { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.id };
+    const previous = stored.data_json === null ? null : parseStoredJson(stored.data_json, "data", identity);
+    const next = encoded === null ? null : parseStoredJson(encoded, "data", identity);
+    const contentChanged = args.content !== undefined && args.content !== stored.content;
+    const data = args.data === undefined ? undefined : changedData(previous, next), dataChanged = data !== undefined;
+    if (contentChanged || dataChanged) {
+      if (contentChanged) db.prepare("UPDATE list_items SET content=? WHERE id=?").run(args.content, row.id);
+      if (dataChanged) db.prepare("UPDATE list_items SET data_json=? WHERE id=?").run(encoded, row.id);
+      workEvent(db, { ledger_id: row.ledger_id, list_id: row.list_id, subject_id: row.id, actor_id: args.actor_id, event_type: "edited",
+        old_value: { ...(contentChanged ? { content: stored.content } : {}), ...data?.before },
+        new_value: { ...(contentChanged ? { content: args.content } : {}), ...data?.after }, at: nowIso() });
+      bumpAncestors(db, [row.list_id]);
+    }
+    return { item_id: row.id, ledger_id: row.ledger_id, changed: [...(contentChanged ? ["content"] : []), ...(dataChanged ? ["data"] : [])] as ("content" | "data")[],
+      list_revision: list(db, row.list_id).revision };
   }).immediate();
 }
 

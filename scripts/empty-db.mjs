@@ -21,6 +21,8 @@ const tables = [
   "bug_references", "record_links", "ledger_notes", "bug_move_aliases", "attachments", "bug_events", "work_events",
   "list_items", "lists", "edit_log", "bug_notes", "bug_locations", "bugs", "scan_targets", "ledgers",
 ];
+// Created only once a queue result has been saved.
+if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_queue_results'").get()) tables.unshift("ledger_queue_results");
 
 try {
   const counts = db.transaction(() => {

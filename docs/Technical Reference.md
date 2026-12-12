@@ -33,6 +33,17 @@ while agents are investigating it.
   Directory searches include descendants. Reporter filters identify one agent's work.
 - **See remaining work and recent activity.** Get combined summaries, actionable
   bug counts, pending tasks, or filings, closures and reopenings since a time.
+  Search for the bugs that were filed, judged, noted, reassigned, resolved or
+  edited since a time, with what happened to each.
+- **See where bugs cluster.** Rank files or directories in one ledger or across a
+  project's ledgers. Each place shows open, fixed and won't-fix bugs, false
+  alarms, duplicates and severity separately. Compare sibling directories, or
+  drill down into one. Counts are reports: a bug filed in two audits counts twice
+  unless one report is marked as a duplicate.
+- **Follow code that moves.** When lines shift, Ledger shows where the same text is
+  now, and an agent can point the bug there. The original text stays in the bug's
+  history. If the text appears in several places, Ledger lists them all and does
+  not choose.
 - **Investigate duplicates.** Find overlapping code locations or similar titles
   within or across ledgers, start from one known report, or check a draft title
   and locations before filing. Draft checks include closed ledgers with the same
@@ -50,11 +61,13 @@ while agents are investigating it.
   lists, and attach text evidence of up to 16 MiB without creating fake tasks
   for each chunk. Find attachment metadata by name, content hash or declared role
   across selected ledgers, including evidence retained after a task was removed.
-  Optional language and owner filters narrow the results. Tasks can also carry structured data.
+  Optional language and owner filters narrow the results. Tasks can also carry
+  structured data, and a pending task can be edited; its earlier values stay in the history.
 - **Queue work for later.** Choose FIFO (oldest first) or LIFO (newest first,
   also called FILO). Entries can hold instructions or links to existing bugs
   and list items, plus optional structured data. Links can cross ledgers.
-  Taking an entry reserves it; finishing it does not close or complete its linked record.
+  Add up to 200 entries in one call. Taking an entry reserves it; finishing it can
+  save a result, and does not close or complete its linked record.
 - **Track an audit's file coverage.** Maintain a file inventory, assign files and
   mark them examined. Ledger can add every file Git tracks, or those in one directory. This is separate from fixing the bugs found in them.
 - **Maintain projects.** Give projects names, descriptions and appended notes.
