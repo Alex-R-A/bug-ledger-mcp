@@ -430,7 +430,7 @@ function applyResolutionCorrection(
     : (patch.resolution_reason !== undefined ? patch.resolution_reason : inheritedReason);
 
   if (targetResolution === "open" && (patch.commit_hash != null || patch.resolution_reason != null)) {
-    throw new LedgerError("Open bugs cannot carry resolution_reason or commit_hash.", {
+    throw new LedgerError("commit_hash names the commit that fixed a bug and resolution_reason says why it was closed, so an open bug cannot have them. To record which commit you examined, use append_bug_note. To close the bug, use resolve_bug.", {
       code: "INVALID_RESOLUTION_METADATA",
       field: "changes",
       retry: "never",

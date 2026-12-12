@@ -7,7 +7,7 @@ import {
 } from "./compact-reads.js";
 import { LedgerError } from "./util.js";
 
-export type CompactSearchBug = ({ kind: "record" } & CompactBugRecord)
+export type CompactSearchBug = ({ kind: "record"; matched_queries?: string[] } & CompactBugRecord)
   | { kind: "truncated"; ledger_id: string; bug_id: string; revision: number };
 export interface CompactSearchArgs extends BugSearchArgs { fields?: CompactBugField[]; max_bytes?: number }
 
@@ -27,19 +27,24 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
     let total = 0;
     // Decode position syntax before scanning, then check membership afterward.
     const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
-    const keys: { ledger_id: string; seq: number }[] = [];
+    const keys: { ledger_id: string; seq: number; matched_queries?: string[] }[] = [];
     for (const row of search.rows()) {
       hash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
-      if (total >= start && keys.length < normalized.limit) keys.push({ ledger_id: row.ledger_id, seq: row.seq });
+      if (total >= start && keys.length < normalized.limit) keys.push({ ledger_id: row.ledger_id, seq: row.seq, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
       total++;
     }
     const fingerprint = hash.digest("hex");
     decodeCompactCursor(args.cursor, tool, scope, total, fingerprint);
     const page = (bugs: CompactSearchBug[], next: number) => ({
-      view: "compact" as const, total, returned: bugs.length, bugs,
+      view: "compact" as const, total, ...(search.queryTotals === undefined ? {} : { query_totals: search.queryTotals }), returned: bugs.length, bugs,
       next_cursor: next < total ? encodeCompactCursor(tool, scope, next, fingerprint) : null,
       budget_scope: "result_data" as const, max_bytes: maxBytes,
     });
+    const hydrate = ({ matched_queries, ...key }: typeof keys[number]) => {
+      const record = readCompactBug(db, key.ledger_id, key.seq, outputFields, resolveCanonical);
+      if (!record) throw new LedgerError("A matching bug is missing from its read snapshot.", { code: "INVALID_STORED_DATA" });
+      return matched_queries === undefined ? record : { ...record, matched_queries };
+    };
     const pageBytes = makeCompactPageSizer("bugs");
     const fits = (bugs: CompactSearchBug[], next: number) => pageBytes(page(bugs, next)) <= maxBytes;
     const tooSmall = (): never => { throw new LedgerError("max_bytes cannot fit a complete search identity and continuation.", {
@@ -55,9 +60,7 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
     const terminalPage = () => {
       if (start + keys.length !== total) tooSmall();
       const records = keys.map(key => {
-        const record = readCompactBug(db, key.ledger_id, key.seq, outputFields, resolveCanonical);
-        if (!record) throw new LedgerError("A matching bug is missing from its read snapshot.", { code: "INVALID_STORED_DATA" });
-        return record;
+        return hydrate(key);
       });
       const tail: CompactSearchBug[] = records.map(record => {
         const full: CompactSearchBug = { kind: "record", ...record };
@@ -75,8 +78,7 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
     const bugs: CompactSearchBug[] = [];
     let next = start;
     for (const key of keys) {
-      const record = readCompactBug(db, key.ledger_id, key.seq, outputFields, resolveCanonical);
-      if (!record) throw new LedgerError("A matching bug is missing from its read snapshot.", { code: "INVALID_STORED_DATA" });
+      const record = hydrate(key);
       let result: CompactSearchBug = { kind: "record", ...record };
       if (!fits([...bugs, result], next + 1)) {
         if (fits([result], next + 1)) break;

@@ -25,8 +25,10 @@ while agents are investigating it.
   notes and history in one place. Add evidence to an existing bug when another
   agent encounters it again. Append affected file locations without replacing
   the original anchors, excerpts or hashes.
-- **Search across audits.** Search bugs in all ledgers or selected ones by text, tags,
-  file, directory, status, severity, verdict, filing time, assignment or blocker.
+- **Search across audits.** Search bugs in all ledgers, one project or selected ledgers
+  by text, tags, category, file, directory, status, severity, confidence, verdict,
+  filing time, assignment or blocker. One call can look for up to 50 words or
+  phrases and reports which bugs contain each one.
   Bug text search includes appended notes and offers optional whole-word matching.
   Directory searches include descendants. Reporter filters identify one agent's work.
 - **See remaining work and recent activity.** Get combined summaries, actionable
@@ -54,7 +56,7 @@ while agents are investigating it.
   and list items, plus optional structured data. Links can cross ledgers.
   Taking an entry reserves it; finishing it does not close or complete its linked record.
 - **Track an audit's file coverage.** Maintain a file inventory, assign files and
-  mark them examined. This is separate from fixing the bugs found in them.
+  mark them examined. Ledger can add every file Git tracks, or those in one directory. This is separate from fixing the bugs found in them.
 - **Maintain projects.** Give projects names, descriptions and appended notes.
   Link a ledger to several projects, and share child projects between parents.
   Cycles are rejected; descendant ledger reads return each ledger once.
@@ -298,7 +300,8 @@ can select different settings.
 Without an explicit path, Ledger uses a versioned file under `~/.ledger`. An
 older versioned default makes startup refuse implicit selection rather than
 quietly create a new empty database. Startup does not upgrade or replace an
-existing database.
+existing database. It may add a missing search index, which changes no data and
+which earlier builds of the same schema version ignore.
 
 ## Connect an LLM app
 

@@ -1518,6 +1518,21 @@ function initializeOrVerify(db: Db, path: string, allowInitialization: boolean):
   }).immediate();
 }
 
+// Task columns follow large data and resolution values in each row, so scanning
+// the table reads hundreds of megabytes from a cold disk cache. This index holds
+// everything search_tasks needs to match and order tasks.
+const TASK_SEARCH_INDEX = "idx_list_items_search";
+function ensureTaskSearchIndex(db: Db): void {
+  // It only affects speed, so it needs no schema version: older builds ignore it,
+  // and a locked or read-only database stays usable and is retried on next start.
+  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(TASK_SEARCH_INDEX)) return;
+  try {
+    db.exec(`CREATE INDEX IF NOT EXISTS ${TASK_SEARCH_INDEX} ON list_items(created_at, id, list_id, kind, status, content)`);
+  } catch (error) {
+    if (!(error instanceof Database.SqliteError)) throw error;
+  }
+}
+
 function configureConnection(db: Db, path: string): void {
   // Journal-mode transitions need an exclusive lock that SQLite acquires
   // without consulting the busy handler, so use a bounded retry.
@@ -1596,6 +1611,7 @@ export function openDb(
     db.pragma("foreign_keys = ON");
     initializeOrVerify(db, dbPath, allowInitialization);
     configureConnection(db, dbPath);
+    ensureTaskSearchIndex(db);
     return db;
   } catch (e) {
     db?.close();

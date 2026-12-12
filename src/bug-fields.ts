@@ -96,7 +96,7 @@ function validateSelection(args: BugFieldSelection, bounded = false): void {
   }
   const root = args.field_path[0];
   if (!roots.has(root)) {
-    throw new LedgerError("The requested root field is not available through read_bug_field.", {
+    throw new LedgerError(`${JSON.stringify(root.slice(0, 64))} is not a readable report field. Use the names in allowed. For metadata such as resolution or severity, use get_compact_bugs.`, {
       code: "FIELD_NOT_FOUND", field: "field_path", allowed: [...BUG_FIELD_ROOTS],
     });
   }

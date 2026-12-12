@@ -10,7 +10,7 @@ import {
   removeListItem, setListItemsDone, reopenListItems, listItems,
   assignListItems, listLists, getListTree, getListItem, readListItemField, removeList, assignLists, listWorkHistory,
   addAttachment, listAttachments, readAttachment, listBugChanges, ATTACHMENT_LIMIT_BYTES,
-  summarizeLedgers, searchBugs, findCrossLedgerDuplicates, getBugsByReference,
+  summarizeLedgers, searchBugs, MAX_SEARCH_QUERIES, findCrossLedgerDuplicates, getBugsByReference,
 } from "./ops.js";
 import {
   appendNoteIntent, closeLedgerIntent, correctBug, createLedgerIntent, getBugs,
@@ -36,6 +36,7 @@ import { reportMcpFeedback, listMcpFeedback, getMcpFeedback, triageMcpFeedback, 
 import { addAttachmentFromFile, resolveAttachmentDirectory } from "./attachment-files.js";
 import { readFileSync } from "node:fs";
 import { createDiagnostics, type DiagnosticsContext } from "./diagnostics.js";
+import { installParameterHints } from "./parameter-hints.js";
 import { observeTransport, rememberToolError } from "./diagnostic-transport.js";
 
 // Build identity, stamped into dist/build-info.json by scripts/build.mjs at
@@ -79,6 +80,7 @@ const closeDatabase = (): void => { if (db.open) db.close(); };
 // remove its clean-shutdown marker. Signals and hard crashes intentionally keep
 // the marker for recovery under the original path.
 process.once("exit", closeDatabase);
+installParameterHints();
 const server = new McpServer({ name: "ledger", version: BUILD.version });
 server.server.onclose = closeDatabase;
 server.server.oninitialized = () => {
@@ -357,7 +359,7 @@ CHOOSE THE SMALLEST READ
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
 - ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
 - remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key.
-- list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, file/directory, status, date and work-field queries.
+- list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
 - Use get_bugs for full records in one ledger. Pass ledger_id and a bug_ids array, even for one bug. Use get_bugs_across_ledgers across ledgers with a references array of {ledger_id, bug_id} and per-address lookup errors. Set check_files=false on either tool to skip current-file access.
 - read_bug_field: one stored field, such as field_path=["smallest_safe_fix"], or one note, in chunks. read_bug_fields: up to 32 selections of one bug in one snapshot with per-field errors and a total UTF-8 budget. Neither accesses current files.
 - list_bug_notes: newest bug notes and stable note IDs, with optional text chunks. read_bug_note: continue a chunk or open one known note by ID.
@@ -417,7 +419,7 @@ COUNTS, DATES AND MONITORING
 - resolved_since selects bugs closed NOW whose latest actual closure meets the bound; later reopened bugs are excluded. completed_since similarly selects tasks done NOW. These conflict with status=open or status=pending respectively.
 - Time filters are inclusive ISO 8601 timestamps with seconds, an explicit timezone and at most millisecond precision.
 - Start monitoring from summarize_ledgers.change_cursor with the same ledger selection, then retain list_bug_changes.next_cursor even when a page is empty. Omit the cursor to start from recorded history. Discard feed cursors after restoring or replacing database history.
-- Case-insensitive text searches use Unicode lowercase and treat both Greek sigma forms alike; they do not apply full Unicode case folding. Bug prose search includes appended bug notes and trims leading/trailing query whitespace. whole_word=true requires query and matches the literal term or phrase with Unicode word boundaries, excluding matches inside concurrency, currency_code or currencyCode when querying currency. Default substring search remains available; no stemming or semantic matching is performed.
+- Case-insensitive text searches use Unicode lowercase and treat both Greek sigma forms alike; they do not apply full Unicode case folding. Bug prose search includes appended bug notes and trims leading/trailing query whitespace. whole_word=true requires query or queries and matches the literal term or phrase with Unicode word boundaries, excluding matches inside concurrency, currency_code or currencyCode when querying currency. Default substring search remains available; no stemming or semantic matching is performed.
 - search_bugs(reporter_actor=...) matches that exact literal reporter label. Use compact fields reporter_actor and created_at with severity/verdict/resolution for personal filing reports; ledger_summary totals cover the entire ledger, not one reporter.
 - Task queries search leaf content; task data JSON and attachment contents are not text-indexed. All requested normalized tags must match.
 
@@ -458,7 +460,7 @@ WORK LISTS AND COVERAGE
 - To guard remove_list, read get_list_tree and pass expected_owner with its ledger_id, parent_list_id and list.revision from the same read.
 - mark_list_items_done stores your findings in its optional resolution argument (JSON). It completes only the tasks you name, never the list that holds them. Repeated completion is a no-op; reopening clears current completion/resolution while prior values remain in history.
 - To remove a list that still has entries, remove each entry first with remove_list_item, including completed tasks, then call remove_list. Nothing is removed recursively; list_work_history keeps a snapshot.
-- add_files tracks existing source paths, absolute or repository-relative. Invalid paths are rejected individually; repeated known paths are ignored.
+- add_files tracks existing source paths, absolute or repository-relative. Pass all_tracked=true, optionally with dir, to add every file Git tracks without listing them. Invalid paths are rejected individually; repeated known paths are ignored.
 - mark_files_done changes tracked pending files only. Already-done rows retain original completion and assignee; reset_files clears those values before another scan. Untracked paths must first be added. To have a file scanned again, call reset_files, then mark_files_done after the new scan with a new request_id.
 - list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Coverage is advisory, not an exclusive reservation and not bug/task completion.
 
@@ -1008,7 +1010,7 @@ server.registerTool("read_bug_note", {
 }, args => run(() => readBugNote(db, args)));
 const compactRecordOutput = z.strictObject({
   kind: z.literal("record"), ledger_id:z.string(), bug_id:z.string(), revision:z.number().int().min(1),
-  title:z.string().optional(), severity:outputSeverity.optional(), verdict:outputVerdict.optional(), resolution:outputResolution.optional(),
+  title:z.string().optional(), severity:outputSeverity.optional(), confidence:z.string().optional(), categories:z.array(z.string()).optional(), verdict:outputVerdict.optional(), resolution:outputResolution.optional(),
   actionable:actionableOutput.optional(), self_verified:selfVerifiedOutput.optional(),
   duplicate_of:qualifiedBugOutput.nullable().optional(), assigned_to:z.string().nullable().optional(), work_state:z.string().nullable().optional(),
   blocking_reason:z.string().nullable().optional(), commit_hash:z.string().nullable().optional(), locations:z.array(z.string()).optional(), tags:z.array(z.string()).optional(),
@@ -1289,17 +1291,23 @@ server.registerTool("find_similar_titles", {
 }, (args) => run(() => findSimilarBugs(db, args)));
 
 server.registerTool("add_files", {
-  description: "Add existing source files to one ledger's scan inventory. Re-adding a tracked path is harmless. Valid paths are added even if others in the call are invalid; the invalid ones are returned in rejected; this tracks coverage, not bugs or task completion.",
+  description: "Add existing source files to one ledger's scan inventory. Pass all_tracked=true to add every file Git tracks, or paths to choose files yourself. Re-adding a tracked path is harmless. Valid paths are added even if others in the call are invalid; the invalid ones are returned in rejected; this tracks coverage, not bugs or task completion.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
-    paths: z.array(nonBlank).min(1).max(1000),
+    paths: z.array(nonBlank).min(1).max(1000).optional().describe("Source files, absolute or relative to this ledger's repo_path. Omit when all_tracked=true."),
+    all_tracked: z.literal(true).optional().describe("Add every file Git tracks in this ledger's repo_path, so you need not list them. Use instead of paths."),
+    dir: nonBlank.optional().describe("With all_tracked=true, add only tracked files in this directory and below, absolute or relative to repo_path."),
     actor_id: actor,
+  }).superRefine((args, ctx) => {
+    if ((args.paths === undefined) === (args.all_tracked === undefined)) ctx.addIssue({ code: "custom", path: ["paths"], message: "Pass either paths or all_tracked=true." });
+    if (args.dir !== undefined && args.all_tracked === undefined) ctx.addIssue({ code: "custom", path: ["dir"], message: "dir requires all_tracked=true." });
   }),
   outputSchema: z.strictObject({
     added: z.number().int().min(0),
     duplicates: z.number().int().min(0),
     remaining: z.number().int().min(0),
-    rejected: z.array(z.strictObject({ path: z.string(), reason: z.string() })),
+    rejected: z.array(z.strictObject({ path: z.string(), reason: z.string() })).describe("With all_tracked=true, at most the first 100."),
+    rejected_total: z.number().int().min(0).optional().describe("Only with all_tracked=true: the full number of rejected files."),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, (args) => run(() => addScanTargets(db, args)));
@@ -1770,33 +1778,37 @@ server.registerTool("summarize_ledgers", {
 }, (args) => run(() => summarizeLedgers(db, args)));
 
 server.registerTool("search_bugs", {
-  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
+  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. To look for several words or phrases, pass them all in queries instead of calling once per term. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection,
+    project_key: storedLookupText.optional().describe("Only bugs in ledgers with this project_key. Combines with ledger_ids."),
     bug_id: bugId.optional().describe("Exact current bug ID. Returns every matching legacy short ID in the selected ledgers, or the matching full prefixed ID. Does not search prose or historical aliases."),
     query: nonBlank.optional().describe("Case-insensitive literal text in bug prose or appended notes, with leading/trailing query whitespace trimmed. Unicode lowercase treats both Greek sigma forms alike; full Unicode case folding is not applied. Default substring matching; whole_word=true adds word boundaries. Attachment contents are not searched."),
-    whole_word: z.boolean().optional().describe("Default false. True requires query and excludes matches adjacent to Unicode letters, numbers, combining marks or connector punctuation, including underscore. No stemming or semantic matching."),
+    queries: z.array(nonBlank).min(1).max(MAX_SEARCH_QUERIES).optional().describe(`1 to ${MAX_SEARCH_QUERIES} search terms, each matched like query. Returns bugs containing any of them: matched_queries on each bug names the terms it contains, and query_totals gives the number of bugs per term. Use instead of query.`),
+    whole_word: z.boolean().optional().describe("Default false. True requires query or queries and excludes matches adjacent to Unicode letters, numbers, combining marks or connector punctuation, including underscore. No stemming or semantic matching."),
     reporter_actor: nonBlank.optional().describe("Exact literal reporter actor label, including case and surrounding spaces. Omit for all reporters; this filters both summary and compact views."),
     status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
     file: nonBlank.optional().describe("Absolute file path or file URL; matches primary or additional recorded locations. Within each ledger, a recorded path takes precedence over its current symlink target."), dir: nonBlank.optional().describe("Absolute directory path or file URL; includes recorded files in descendant directories."),
     created_since: zonedTimestamp.optional().describe("Inclusive bug-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."), resolved_since: zonedTimestamp.optional().describe("Inclusive latest actual closure bound for bugs closed now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened bugs and conflicts with status=open."),
     assigned_to: nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."), work_state: nonBlank.optional().describe("Exact advisory work-state label after trimming the supplied filter."), has_blocker: z.boolean().optional().describe("True selects non-null blocking_reason; false selects null. This is advisory metadata."),
-    severity: severity.optional(), verdict: verdict.optional(), actionable_only: z.boolean().optional().describe("True requires unresolved, non-refuted bugs without a duplicate classification. Combines with the other filters."),
+    severity: severity.optional(), confidence: confidence.optional(), category: category.optional().describe("Only bugs filed under this category."), verdict: verdict.optional(), actionable_only: z.boolean().optional().describe("True requires unresolved, non-refuted bugs without a duplicate classification. Combines with the other filters."),
     view: lenientEnum(["summary", "compact"]).optional().describe("Default summary includes actionable, self_verified and any canonical duplicate reference. Set compact for selected metadata with identity and revision within a byte budget."),
     fields: compactFieldsInput.describe("Requires view=compact. Omit for standard metadata plus actionable and self_verified; an explicit list replaces that selection. Each record already includes ledger_id, bug_id and revision. Pass [] for identity and revision alone. Use read_bug_fields for report text and list_bug_notes for notes."),
     max_bytes: compactBytesInput.describe("Requires view=compact. Default 16384, maximum 1048576 UTF-8 bytes over the complete serialized successful result_data, including cursor. Excludes MCP text duplication, transport and whole-call errors. BUDGET_TOO_SMALL requires a larger budget."),
     limit: z.number().int().min(1).max(500).optional().describe("Default 100, maximum 500 records. Bounds returned rows, not response characters or scan work."), cursor: cursorInput.optional(),
   }).superRefine((args, ctx) => {
-    if (args.whole_word === true && args.query === undefined) ctx.addIssue({ code: "custom", path: ["query"], message: "whole_word=true requires query." });
+    if (args.query !== undefined && args.queries !== undefined) ctx.addIssue({ code: "custom", path: ["queries"], message: "Pass either query or queries, not both." });
+    if (args.whole_word === true && args.query === undefined && args.queries === undefined) ctx.addIssue({ code: "custom", path: ["query"], message: "whole_word=true requires query or queries." });
     if (args.view !== "compact") for (const field of ["fields", "max_bytes"] as const) {
       if (args[field] !== undefined) ctx.addIssue({ code: "custom", path: [field], message: `${field} requires view=compact.` });
     }
   }),
   outputSchema: z.strictObject({
     total: z.number().int().min(0), returned: z.number().int().min(0), next_cursor: z.string().nullable(),
+    query_totals: z.array(z.strictObject({ query: z.string(), total: z.number().int().min(0) })).optional().describe("Only with queries: matching bugs per term, in request order. One bug can count under several terms."),
     view: z.literal("compact").optional(), budget_scope: z.literal("result_data").optional(), max_bytes: z.number().int().min(1).max(1048576).optional(),
     bugs: z.array(z.union([z.strictObject({
-      ledger_id: z.string(), bug_id: z.string(), title: z.string(), created_at: z.string(),
+      ledger_id: z.string(), bug_id: z.string(), title: z.string(), created_at: z.string(), matched_queries: z.array(z.string()).optional(),
       resolution: outputResolution, verdict: outputVerdict, severity: outputSeverity,
       actionable: actionableOutput, self_verified: selfVerifiedOutput, canonical_bug_ref: qualifiedBugOutput.optional(),
       tags: z.array(z.string()), reporter_model: z.string().nullable(),
@@ -1805,7 +1817,7 @@ server.registerTool("search_bugs", {
         path: z.string(), absolute_path: z.string(), start_line: storedLineNumber,
         end_line: storedLineNumber, primary: z.boolean(),
       })),
-    }), compactRecordOutput, compactSearchStub])),
+    }), compactRecordOutput.extend({ matched_queries: z.array(z.string()).optional() }), compactSearchStub])),
   }).superRefine((result, ctx) => {
     const compact = result.view === "compact";
     if (compact !== (result.budget_scope !== undefined && result.max_bytes !== undefined)) ctx.addIssue({ code: "custom", message: "Compact search requires its byte-budget metadata." });
@@ -1882,7 +1894,7 @@ server.registerTool("search_attachments", {
     owner: z.strictObject({ ledger_id: nonBlank, kind: lenientEnum(["ledger", "bug", "item"]), record_id: storedWorkId.describe(attachmentRecordIdHelp).optional() })
       .refine(value => value.kind === "item" || value.record_id === undefined || value.record_id.trim().length > 0, { path: ["record_id"], message: "Non-item owner IDs must not be blank." }).optional(),
     limit: z.number().int().min(1).max(500).optional().describe("Default 100, maximum 500."), cursor: z.string().min(1).max(512).optional(), max_bytes: compactBytesInput })
-    .refine(args => args.query !== undefined || args.hash !== undefined || args.role !== undefined, "Provide query, hash or role."),
+    .refine(args => args.query !== undefined || args.hash !== undefined || args.role !== undefined, "Provide query, hash or role. To list everything attached to one ledger, bug or item, use list_attachments."),
   outputSchema: z.strictObject({ total: z.number().int().min(0), returned: z.number().int().min(0), next_cursor: z.string().nullable(), truncated: z.boolean(),
     budget_scope: z.literal("result_data"), max_bytes: z.number().int().min(1).max(1048576), attachments: z.array(attachmentSearchRecord) }),
   annotations: { readOnlyHint: true, openWorldHint: false },

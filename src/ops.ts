@@ -1,7 +1,7 @@
 import { unshadowedRowid, type Db } from "./db.js";
 import type { Statement } from "better-sqlite3";
 import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, nextBugSeq, publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
-import { captureTreeState } from "./git.js";
+import { captureTreeState, trackedFiles } from "./git.js";
 import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
 import {
   CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
@@ -13,7 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, UNKNOWN_TIMESTAMP_SORT_KEY, registerTimestampSortKey, timestampMillis, timestampSortKey } from "./timestamps.js";
 import { encodeBoundedCursor } from "./cursors.js";
-import { textMatcher } from "./text-search.js";
+import { multiTextMatcher, textMatcher } from "./text-search.js";
 import { normalizeAttachmentContext, normalizeAttachmentMetadata, readAttachmentMetadata, requireAttachmentReferences, type AttachmentContext, type AttachmentMetadataInput } from "./attachment-metadata.js";
 import { ensureLedgerProject } from "./projects.js";
 import { executeWriteWithReceipt, lookupWriteReceipt, prepareWriteRequest, type WriteRequest } from "./write-receipts.js";
@@ -2393,17 +2393,32 @@ function selectScanPaths(db: Db, ledgerId: string, paths: ReturnType<typeof reso
   return [...selected];
 }
 
-export function addScanTargets(db: Db, args: { ledger_id: string; paths: string[]; actor_id: string }) {
-  requireNonEmptyPaths(args.paths);
+const MAX_TRACKED_FILES = 50_000;
+const MAX_REPORTED_REJECTIONS = 100;
+
+export function addScanTargets(db: Db, args: { ledger_id: string; paths?: string[]; all_tracked?: boolean; dir?: string; actor_id: string }) {
+  if ((args.paths === undefined) === (args.all_tracked !== true)) {
+    throw new LedgerError("Pass either paths or all_tracked=true.", { code: "INVALID_FILE_SELECTION", field: "paths" });
+  }
+  if (args.dir !== undefined && args.all_tracked !== true) {
+    throw new LedgerError("dir requires all_tracked=true.", { code: "INVALID_FILE_SELECTION", field: "dir" });
+  }
+  if (args.paths !== undefined) requireNonEmptyPaths(args.paths);
   requireWorkActor(args.actor_id);
   const ledger = requireOpenLedger(db, args.ledger_id, {});
+  const paths = args.paths ?? trackedFiles(ledger.repo_path, args.dir);
+  if (args.all_tracked && paths.length > MAX_TRACKED_FILES) {
+    throw new LedgerError(`Git tracks ${paths.length} files here; the limit is ${MAX_TRACKED_FILES} per call. Pass dir to add one directory at a time.`, {
+      code: "TOO_MANY_FILES", field: "dir", extra: { tracked_files: paths.length },
+    });
+  }
   // Partial accept: validate each path independently so one bad path (missing, a
   // directory, or escaping the project) does not reject the whole batch. Valid paths
   // are inserted; the rest come back in rejected for the caller to fix. Ledger-level
   // errors (unknown or closed ledger) still throw via requireOpenLedger above.
   const accepted: string[] = [];
   const rejected: { path: string; reason: string }[] = [];
-  for (const p of args.paths) {
+  for (const p of paths) {
     try {
       accepted.push(toProjectRelative(ledger.repo_path, p, { mustExistAsFile: true }));
     } catch (e) {
@@ -2425,7 +2440,9 @@ export function addScanTargets(db: Db, args: { ledger_id: string; paths: string[
   // duplicates counts every accepted path that did not become a new entry (intra-
   // batch repeats and already-tracked files); added + duplicates + rejected.length
   // equals paths submitted.
-  return { added, duplicates: accepted.length - added, remaining, rejected };
+  return { added, duplicates: accepted.length - added, remaining,
+    // A listed repository can hold many submodules or deleted files; explicit paths are always echoed.
+    ...(args.all_tracked ? { rejected: rejected.slice(0, MAX_REPORTED_REJECTIONS), rejected_total: rejected.length } : { rejected }) };
 }
 
 export function markFilesScanned(db: Db, args: { ledger_id: string; paths: string[]; actor_id: string; assigned_to?: string; request_id?: string }) {
@@ -4302,8 +4319,10 @@ interface CrossLedgerBugRow {
 
 export interface BugSearchArgs {
   ledger_ids?: string[];
+  project_key?: string;
   bug_id?: string;
   query?: string;
+  queries?: string[];
   status?: "open" | "closed" | "all";
   tags?: string[];
   file?: string;
@@ -4316,11 +4335,15 @@ export interface BugSearchArgs {
   limit?: number;
   cursor?: string;
   severity?: string;
+  confidence?: string;
+  category?: string;
   verdict?: string;
   actionable_only?: boolean;
   whole_word?: boolean;
   reporter_actor?: string;
 }
+
+export const MAX_SEARCH_QUERIES = 50;
 
 export function normalizeBugSearch(args: BugSearchArgs) {
   const limit = storageReadLimit(args.limit);
@@ -4334,8 +4357,17 @@ export function normalizeBugSearch(args: BugSearchArgs) {
   if (args.whole_word !== undefined && typeof args.whole_word !== "boolean") {
     throw new LedgerError("whole_word must be a boolean.", { code: "INVALID_FILTER", field: "whole_word" });
   }
-  if (args.whole_word === true && args.query === undefined) {
-    throw new LedgerError("whole_word requires a query.", { code: "INVALID_FILTER", field: "whole_word" });
+  if (args.queries !== undefined) {
+    if (args.query !== undefined) {
+      throw new LedgerError("Pass either query or queries, not both.", { code: "INVALID_FILTER", field: "queries" });
+    }
+    if (!Array.isArray(args.queries) || args.queries.length < 1 || args.queries.length > MAX_SEARCH_QUERIES
+      || Array.from(args.queries).some(query => typeof query !== "string" || !query.trim())) {
+      throw new LedgerError(`queries must contain 1 to ${MAX_SEARCH_QUERIES} non-empty search terms.`, { code: "INVALID_FILTER", field: "queries" });
+    }
+  }
+  if (args.whole_word === true && args.query === undefined && args.queries === undefined) {
+    throw new LedgerError("whole_word requires query or queries.", { code: "INVALID_FILTER", field: "whole_word" });
   }
   if (args.reporter_actor !== undefined && (typeof args.reporter_actor !== "string" || !args.reporter_actor.trim())) {
     throw new LedgerError("reporter_actor must be a non-empty actor label.", { code: "INVALID_FILTER", field: "reporter_actor" });
@@ -4351,6 +4383,7 @@ export function normalizeBugSearch(args: BugSearchArgs) {
     throw new LedgerError("has_blocker must be a boolean.", { code: "INVALID_FILTER", field: "has_blocker" });
   }
   const query = args.query?.trim().toLowerCase();
+  const queries = args.queries?.map(term => term.trim());
   const exactId = args.bug_id === undefined ? undefined : canonicalReference(args.bug_id);
   const tags = canonicalTags(args.tags ?? []);
   const file = args.file === undefined ? undefined : absoluteQueryPath(args.file, "file");
@@ -4369,26 +4402,39 @@ export function normalizeBugSearch(args: BugSearchArgs) {
 
   const severity = args.severity === undefined ? undefined : parseEnum(args.severity, SEVERITIES, "severity");
   const verdict = args.verdict === undefined ? undefined : parseEnum(args.verdict, VERDICTS, "verdict");
+  const confidence = args.confidence === undefined ? undefined : parseEnum(args.confidence, CONFIDENCES, "confidence");
+  const category = args.category === undefined ? undefined : parseEnum(args.category, CATEGORIES, "category");
   if (args.actionable_only !== undefined && typeof args.actionable_only !== "boolean") {
     throw new LedgerError("actionable_only must be a boolean.", { code: "INVALID_FILTER", field: "actionable_only" });
   }
-  return { args, limit, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
+  return { args, confidence, category, queries, limit, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
 }
 
 export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalizeBugSearch>, compactKeys = false) {
-  const { args, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
+  const { args, confidence, category, queries, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
   if (file !== undefined || dir !== undefined) registerLocationPath(db);
   const selected = changeFeedSelection(db, args.ledger_ids);
+  const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
+  if (project !== undefined && !db.prepare("SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=? LIMIT 1").get(project)) {
+    throw new LedgerError(`No ledgers exist for project "${project}".`, {
+      code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh", extra: { suggested_tools: ["find_ledgers"] },
+    });
+  }
   const scope = JSON.stringify({ ledger_ids: selected, query: query ?? null, status, tags, file: file ?? null, dir: dir ?? null,
     ...(fileExact !== undefined && fileExact !== file ? { file_exact: fileExact } : {}),
     created_since: createdSince ?? null, resolved_since: resolvedSince ?? null,
     ...(assignedTo === undefined ? {} : { assigned_to: assignedTo }), work_state: workState ?? null, has_blocker: args.has_blocker ?? null,
     ...(severity === undefined ? {} : { severity }), ...(verdict === undefined ? {} : { verdict }),
+    ...(project === undefined ? {} : { project_key: project }), ...(queries === undefined ? {} : { queries }),
+    ...(confidence === undefined ? {} : { confidence }), ...(category === undefined ? {} : { category }),
     ...(args.actionable_only === undefined ? {} : { actionable_only: args.actionable_only }),
     ...(args.whole_word === true ? { whole_word: true } : {}),
     ...(args.reporter_actor === undefined ? {} : { reporter_actor: args.reporter_actor }),
     ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
-  const matchesText = query === undefined ? undefined : textMatcher(query, args.whole_word === true);
+  // A single query and a list share one path: a bug matches when any term occurs.
+  const terms = queries ?? (query === undefined ? undefined : [query]);
+  const matchTerms = terms === undefined ? undefined : multiTextMatcher(terms, args.whole_word === true);
+  const queryTotals = queries?.map(term => ({ query: term, total: 0 }));
   function* rows(after?: readonly [string, number]) {
     const where: string[] = [];
     const params: (string | number)[] = [];
@@ -4397,7 +4443,9 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
       where.push(exactId.seq === undefined ? "b.public_id=?" : "b.seq=? AND b.public_id IS NULL");
       params.push(exactId.seq ?? exactId.id);
     }
+    if (project !== undefined) { where.push("l.project_key COLLATE BINARY=?"); params.push(project); }
     if (severity !== undefined) { where.push("b.severity=?"); params.push(severity); }
+    if (confidence !== undefined) { where.push("b.confidence=?"); params.push(confidence); }
     if (verdict !== undefined) { where.push("b.verdict=?"); params.push(verdict); }
     if (args.reporter_actor !== undefined) { where.push("b.reporter_actor COLLATE BINARY=?"); params.push(args.reporter_actor); }
     if (args.actionable_only === true) where.push("b.resolution='open' AND b.verdict!='refuted' AND b.duplicate_of_uid IS NULL");
@@ -4448,49 +4496,67 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
           WHERE stored_tag.type='text' AND ledger_normalize_tag(stored_tag.value)=requested_tag.value))`);
       params.push(JSON.stringify(tags));
     }
-    const columns = compactKeys ? "b.ledger_id, b.seq" + (query === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
+    if (category !== undefined) {
+      for (const row of db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.categories FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`)
+        .iterate(...params) as IterableIterator<{ ledger_id: string; seq: number; public_id: string | null; categories: string }>) {
+        validateFilterArray(row.categories, "categories", { ledger_id: row.ledger_id, bug_id: row.public_id ?? formatBugId(row.seq) });
+      }
+      where.push("EXISTS (SELECT 1 FROM json_each(b.categories) WHERE type='text' AND ledger_normalize_tag(value)=?)");
+      params.push(category);
+    }
+    const columns = compactKeys ? "b.ledger_id, b.seq" + (terms === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
     const continuation = after ? ", (b.ledger_id>? OR (b.ledger_id=? AND b.seq>?)) AS is_after_cursor" : "";
-    const candidates = db.prepare(`SELECT ${columns}${continuation}${query === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")}`}
+    const candidates = db.prepare(`SELECT ${columns}${continuation}${terms === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")}`}
       FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}
       ORDER BY b.ledger_id, b.seq`);
-    const notes = query === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
-    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
-      if (query !== undefined && ![row.title, row.blocking_reason,
-        ...SEARCH_PROSE_FIELDS.filter(field => field !== "reproduction").map(field => row[field])]
-        .some(value => typeof value === "string" && matchesText!(value))) {
-        let matched = false;
-        if (typeof row.reproduction === "string") {
-          try {
-            JSON.parse(row.reproduction, (_key, value: unknown) => {
-              if (typeof value === "string" && matchesText!(value)) matched = true;
-              return value;
-            });
-          } catch {
-            matched = matchesText!(row.reproduction);
+    const notes = terms === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
+    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; matched_queries?: string[] } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+      if (matchTerms !== undefined) {
+        const match = matchTerms();
+        // One query needs any match; several need every text until all are found.
+        const search = (): void => {
+          for (const value of [row.title, row.blocking_reason, ...SEARCH_PROSE_FIELDS.filter(field => field !== "reproduction").map(field => row[field])]) {
+            if (typeof value === "string" && match.add(value)) return;
           }
-        }
-        if (!matched) {
+          if (typeof row.reproduction === "string") {
+            let done = false;
+            try {
+              JSON.parse(row.reproduction, (_key, value: unknown) => {
+                if (typeof value === "string" && match.add(value)) done = true;
+                return value;
+              });
+            } catch {
+              done = match.add(row.reproduction);
+            }
+            if (done) return;
+          }
           for (const note of notes!.iterate(row.ledger_id, row.seq) as IterableIterator<{ note_id: string; text: unknown }>) {
             if (typeof note.text !== "string") throw new LedgerError("Stored note text is not a string.", {
               code: "INVALID_STORED_FIELD", field: "text", retry: "manual_decision",
               extra: { ledger_id: row.ledger_id, bug_id: publicBugId(db, row.ledger_id, row.seq), note_id: note.note_id },
             });
-            if (matchesText!(note.text)) { matched = true; break; }
+            if (match.add(note.text)) return;
           }
+        };
+        search();
+        if (!match.found.includes(true)) continue;
+        if (queries !== undefined && queryTotals !== undefined) {
+          row.matched_queries = queries.filter((_term, index) => match.found[index]);
+          match.found.forEach((found, index) => { if (found) queryTotals[index].total++; });
         }
-        if (!matched) continue;
       }
       yield row;
     }
   }
-  return { scope, rows };
+  // queryTotals is complete once rows() has been read to its end.
+  return { scope, rows, queryTotals };
 }
 
 export function searchBugs(db: Db, args: BugSearchArgs) {
   const normalized = normalizeBugSearch(args);
   const { limit } = normalized;
   return readSnapshot(db, () => {
-    const { scope, rows } = bugSearchMatches(db, normalized, true);
+    const { scope, rows, queryTotals } = bugSearchMatches(db, normalized, true);
     let after: [string, number] | undefined;
     let previousFingerprint: string | undefined;
     if (args.cursor !== undefined) {
@@ -4511,7 +4577,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         throw new LedgerError("Invalid search_bugs cursor.", { code: "INVALID_CURSOR", field: "cursor" });
       }
     }
-    const page: Pick<CrossLedgerBugRow, "ledger_id" | "seq">[] = [];
+    const page: (Pick<CrossLedgerBugRow, "ledger_id" | "seq"> & { matched_queries?: string[] })[] = [];
     const membershipHash = createHash("sha256");
     let total = 0;
     for (const row of rows(after)) {
@@ -4519,7 +4585,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
       membershipHash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
       if (after && !row.is_after_cursor) continue;
       if (page.length <= limit) {
-        page.push({ ledger_id: row.ledger_id, seq: row.seq });
+        page.push({ ledger_id: row.ledger_id, seq: row.seq, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
       }
     }
     const fingerprint = membershipHash.digest("hex");
@@ -4551,6 +4617,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
     let resolveCanonical: CanonicalResolver | undefined;
     return {
       total,
+      ...(queryTotals === undefined ? {} : { query_totals: queryTotals }),
       returned: returned.length,
       next_cursor: hasNext && last ? encodeWorkCursor({ version: 1, scope, after: JSON.stringify([last.ledger_id, last.seq]), fingerprint }) : null,
       bugs: returned.map(key => {
@@ -4558,6 +4625,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         const bugId = row.public_id ?? formatBugId(row.seq);
         return {
           ledger_id: row.ledger_id, bug_id: bugId, title: row.title, created_at: row.created_at,
+          ...(key.matched_queries ? { matched_queries: key.matched_queries } : {}),
           resolution: row.resolution, verdict: row.verdict, severity: row.severity,
           actionable: isActionableBug(row), self_verified: row.verifier_actor !== null && row.verifier_actor === row.reporter_actor,
           ...(row.duplicate_of_uid == null ? {} : { canonical_bug_ref: (resolveCanonical ??= makeCanonicalResolver(db))(row.duplicate_of_uid).ref }),

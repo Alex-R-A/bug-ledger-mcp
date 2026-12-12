@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { isAbsolute, relative, resolve, sep } from "node:path";
+import { LedgerError } from "./util.js";
 
 interface TreeState {
   commit: string | null;
@@ -64,4 +66,30 @@ export function captureTreeState(projectPath: string): TreeState {
   } catch {
     return { commit, dirty: null };
   }
+}
+
+/** Repository-relative paths Git tracks under a ledger's repo_path, optionally in one directory. */
+export function trackedFiles(repoPath: string, dir?: string): string[] {
+  const scope = dir === undefined ? "." : relative(repoPath, resolve(repoPath, dir)) || ".";
+  if (isAbsolute(scope) || scope === ".." || scope.startsWith(`..${sep}`)) {
+    throw new LedgerError("dir must be inside the ledger's repo_path.", { code: "LOCATION_OUTSIDE_PROJECT", field: "dir" });
+  }
+  let listing: string;
+  try {
+    listing = execFileSync("git", ["--literal-pathspecs", "ls-files", "-z", "--", scope], {
+      cwd: repoPath, env: gitReadEnvironment(), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: TRACKED_LISTING_MAX_BYTES,
+    });
+  } catch {
+    throw new LedgerError("Git could not list files for this ledger's repo_path, which may not be a Git repository. Pass paths instead.", {
+      code: "TRACKED_FILES_UNAVAILABLE", field: "all_tracked",
+    });
+  }
+  // Unmerged files are listed once per conflict stage.
+  const files = [...new Set(listing.split("\0").filter(Boolean))];
+  if (files.length === 0) {
+    throw new LedgerError(dir === undefined ? "Git tracks no files in this ledger's repo_path. Pass paths instead." : `Git tracks no files under "${dir}". Check dir, or pass paths.`, {
+      code: "NO_TRACKED_FILES", field: dir === undefined ? "all_tracked" : "dir",
+    });
+  }
+  return files;
 }

@@ -22,12 +22,10 @@ function wordAfter(value: string, offset: number): boolean {
   return offset < value.length && wordCharacter.test(String.fromCodePoint(value.codePointAt(offset)!));
 }
 
-/** Literal Unicode-lowercase matching; this is not full Unicode case folding. */
-export function textMatcher(query: string, wholeWord = false): (value: string) => boolean {
+function foldedMatcher(query: string, wholeWord: boolean): (text: string) => boolean {
   const needle = folded(query);
-  if (!wholeWord) return value => folded(value).includes(needle);
-  return value => {
-    const text = folded(value);
+  if (!wholeWord) return text => text.includes(needle);
+  return text => {
     let from = 0;
     while (from <= text.length) {
       const at = text.indexOf(needle, from);
@@ -36,6 +34,32 @@ export function textMatcher(query: string, wholeWord = false): (value: string) =
       from = at + 1;
     }
     return false;
+  };
+}
+
+/** Literal Unicode-lowercase matching; this is not full Unicode case folding. */
+export function textMatcher(query: string, wholeWord = false): (value: string) => boolean {
+  const matches = foldedMatcher(query, wholeWord);
+  return value => matches(folded(value));
+}
+
+/** Tracks which of several queries occur in one record's texts, folding each text once. */
+export function multiTextMatcher(queries: readonly string[], wholeWord = false) {
+  const matchers = queries.map(query => foldedMatcher(query, wholeWord));
+  return () => {
+    const found = matchers.map(() => false);
+    let missing = found.length;
+    return {
+      /** Returns true once every query has matched, so callers can stop reading. */
+      add(value: string): boolean {
+        const text = folded(value);
+        for (let index = 0; index < matchers.length; index++) {
+          if (!found[index] && matchers[index](text)) { found[index] = true; missing--; }
+        }
+        return missing === 0;
+      },
+      found,
+    };
   };
 }
 

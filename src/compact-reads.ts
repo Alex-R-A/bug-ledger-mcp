@@ -8,11 +8,11 @@ import { formatBugId, LedgerError, MAX_FIELD_CHARS, parseBugId, parseJsonArray, 
 const DEFAULT_COMPACT_MAX_BYTES = 16_384;
 export const COMPACT_MAX_BYTES = 1_048_576;
 const DEFAULT_COMPACT_BUG_FIELDS = ["title", "severity", "verdict", "resolution", "duplicate_of", "assigned_to", "work_state", "blocking_reason", "commit_hash", "locations"] as const;
-export const COMPACT_BUG_FIELDS = [...DEFAULT_COMPACT_BUG_FIELDS, "tags", "reporter_actor", "created_at", "actionable", "self_verified"] as const;
+export const COMPACT_BUG_FIELDS = [...DEFAULT_COMPACT_BUG_FIELDS, "tags", "reporter_actor", "created_at", "actionable", "self_verified", "confidence", "categories"] as const;
 export type CompactBugField = typeof COMPACT_BUG_FIELDS[number];
 export type QualifiedBugId = { ledger_id: string; bug_id: string };
 export type CompactBugRecord = QualifiedBugId & { revision: number } & Partial<{
-  title: string; severity: string; verdict: string; resolution: string; duplicate_of: QualifiedBugId | null;
+  title: string; severity: string; confidence: string; categories: string[]; verdict: string; resolution: string; duplicate_of: QualifiedBugId | null;
   actionable: boolean; self_verified: boolean;
   assigned_to: string | null; work_state: string | null; blocking_reason: string | null; commit_hash: string | null;
   locations: string[]; tags: string[]; reporter_actor: string; created_at: string;
@@ -122,6 +122,9 @@ export function readCompactBug(db: Db, ledgerId: string, seq: number, fields: re
     } else if (field === "tags") {
       if (typeof row.tags !== "string") storedFault("tags");
       result.tags = parseJsonArray(row.tags, "tags");
+    } else if (field === "categories") {
+      if (typeof row.categories !== "string") storedFault("categories");
+      result.categories = parseJsonArray(row.categories, "categories");
     } else if (field === "duplicate_of") {
       if (row.duplicate_of_uid === null) result.duplicate_of = null;
       else {
