@@ -91,8 +91,8 @@ describe("what appending records", () => {
 
 describe("files Git tracks", () => {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const commit = () => { git("add", "-A"); git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "x"); };
-  beforeEach(() => { git("init", "-q"); });
+  const commit = () => { git("add", "-A"); git("commit", "-qm", "x"); };
+  beforeEach(() => { git("init", "-q"); git("config", "user.name", "t"); git("config", "user.email", "t@example.invalid"); });
 
   it("stays inside repo_path but accepts a folder whose name starts with two dots", () => {
     mkdirSync(join(repo, "..kept")); writeFileSync(join(repo, "..kept", "x.ts"), "1\n"); commit();
