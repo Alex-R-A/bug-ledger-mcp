@@ -1,6 +1,6 @@
 {
   "name": "bug-ledger-mcp",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "A shared, evidence-checked bug ledger for AI coding agents, served over MCP",
   "keywords": [
     "mcp",

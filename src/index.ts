@@ -1567,14 +1567,14 @@ const expectedBatchItems = z.array(expectedItemOwner.extend({ item_id: storedWor
   .describe("Supply one entry for each distinct item_id, using item.list_id and list_revision from the same get_list_item read. Any conflict rejects the whole batch.");
 
 server.registerTool("remove_list_item", {
-  description: "Remove an item and record the removal. A nested-list item can be removed only after its child list is empty; removal never cascades to child items. Pass expected_owner to reject a stale owner or revision.",
+  description: "Remove an item, pending or completed, and record the removal. A nested-list item can be removed only after its child list is empty; removal never cascades to child items. Pass expected_owner to reject a stale owner or revision.",
   inputSchema: z.strictObject({ item_id: storedWorkId, actor_id: actor, expected_owner: expectedItemOwner.optional() }),
   outputSchema: z.strictObject({ removed: z.boolean() }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => removeListItem(db, args)));
 
 server.registerTool("remove_list", {
-  description:"Remove an empty root or nested list and preserve its audit snapshot. Non-empty lists are rejected. Pass expected_owner from get_list_tree to reject a stale ledger, parent or list revision.",
+  description:"Remove an empty root or nested list and preserve its audit snapshot. A list with entries is rejected: first remove each one, completed tasks included, with remove_list_item. Pass expected_owner from get_list_tree to reject a stale ledger, parent or list revision.",
   inputSchema:z.strictObject({list_id:storedWorkId,actor_id:actor,expected_owner:z.strictObject({
     ledger_id:nonBlank,parent_list_id:storedWorkId.nullable(),list_revision:expectedRevision,
   }).optional().describe("Use the ledger_id, parent_list_id and list.revision from the same get_list_tree read.")}),outputSchema:z.strictObject({removed:z.boolean()}),
