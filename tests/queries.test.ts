@@ -225,7 +225,7 @@ describe("hotspots", () => {
 
   // Counts alone would pass with the prior global Set-per-directory reduction.
   // Assert files aggregate in SQL and directory inputs flow through an iterator.
-  it("aggregates files in SQL and streams directory inputs", () => {
+  it("streams locations instead of loading them all", () => {
     const l = makeLedger();
     add(l, {}, "src/a/one.ts");
     add(l, {}, "src/a/one.ts");
@@ -242,9 +242,8 @@ describe("hotspots", () => {
     })();
     expect(results.files.top[0].bug_count).toBe(2);
     expect(results.dirs.top.find(({ dir }) => dir === "src/a")?.bug_count).toBe(2);
-    expect(trace.all.some((source) => source.includes("COUNT(DISTINCT l.bug_seq) AS bug_count"))).toBe(true);
-    expect(trace.iterated.some((source) => source.includes("SELECT DISTINCT l.bug_seq, l.path"))).toBe(true);
-    expect(trace.all.some((source) => source.includes("SELECT DISTINCT l.bug_seq, l.path"))).toBe(false);
+    expect(trace.iterated.filter((source) => source.includes("FROM bug_locations l JOIN bugs b"))).toHaveLength(2);
+    expect(trace.all.some((source) => source.includes("FROM bug_locations"))).toBe(false);
   });
 });
 
@@ -559,9 +558,9 @@ describe("compound read snapshots", () => {
       }
     })();
     expect(hook.didFire()).toBe(true);
-    expect(during.top).toEqual([{ file: "src/app.ts", bug_count: 1 }]);
+    expect(during.top).toMatchObject([{ file: "src/app.ts", bug_count: 1 }]);
     const after = hotspots(db, { ledger_id: l, group_by: "file" }) as { top: { file: string; bug_count: number }[] };
-    expect(after.top).toEqual([{ file: "src/app.ts", bug_count: 2 }]);
+    expect(after.top).toMatchObject([{ file: "src/app.ts", bug_count: 2 }]);
   });
 });
 

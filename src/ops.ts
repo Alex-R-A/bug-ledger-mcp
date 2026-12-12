@@ -2,7 +2,7 @@ import { unshadowedRowid, type Db } from "./db.js";
 import type { Statement } from "better-sqlite3";
 import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, nextBugSeq, publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
 import { captureTreeState, trackedFiles } from "./git.js";
-import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
+import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
 import {
   CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
   assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
@@ -1264,7 +1264,7 @@ export function listBugs(db: Db, args: ListBugsArgs) {
 // ---------- get_bug / get_bugs_batch ----------
 
 interface BugRelated {
-  locs: { idx: number; path: string; start_line: number; end_line: number; excerpt?: string; truncated: number; content_hash: string; file_hash: string | null; metadata_only: number }[];
+  locs: { idx: number; path: string; start_line: number; end_line: number; excerpt?: string; anchor?: string; truncated: number; content_hash: string; file_hash: string | null; metadata_only: number }[];
   // Absent (not empty) when the caller opted out with include_notes=false; the
   // record then omits the key entirely rather than claiming there are no notes.
   notes?: { created_at: string; actor: string; text: string }[];
@@ -1281,6 +1281,7 @@ interface BugRecordDraft {
 }
 
 type DriftReader = (location: BugRelated["locs"][number]) => ReturnType<typeof detectDrift>;
+type MovedReader = (location: BugRelated["locs"][number]) => number[];
 
 function storedLineCoordinate(value: unknown, field: "start_line" | "end_line", identity: Record<string, unknown>): number {
   if (typeof value !== "number" || !Number.isFinite(value)
@@ -1292,7 +1293,8 @@ function storedLineCoordinate(value: unknown, field: "start_line" | "end_line", 
   return value;
 }
 
-function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (location: BugRelated["locs"][number]) => string | null = () => null): Record<string, unknown> {
+function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (location: BugRelated["locs"][number]) => string | null = () => null,
+  movedFor: MovedReader = () => []): Record<string, unknown> {
   const { ledger, bug: b, related, includeExcerpts } = draft;
   const record: Record<string, unknown> = {
     bug_id: draft.bugId,
@@ -1310,6 +1312,7 @@ function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (
       const metadataOnly = l.metadata_only === 1;
       const drift = metadataOnly ? "unavailable" : driftFor(l);
       const currentHash = metadataOnly ? null : hashFor(l);
+      const movedStarts = drift === "drifted" ? movedFor(l) : [];
       return {
       primary: l.idx === 0,
       path: l.path,
@@ -1322,6 +1325,8 @@ function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (
       ...(metadataOnly ? { metadata_only: true } : includeExcerpts ? { excerpt: l.excerpt } : {}),
       truncated: l.truncated === 1,
       drift,
+      ...(movedStarts.length === 1 ? { moved_to: { start_line: movedStarts[0], end_line: movedStarts[0] + endLine - startLine } } : {}),
+      ...(movedStarts.length > 1 ? { possible_start_lines: movedStarts } : {}),
       reported_file_sha256: l.file_hash,
       current_file_sha256: currentHash,
       file_changed: l.file_hash !== null && currentHash !== null ? l.file_hash !== currentHash : null,
@@ -1377,9 +1382,10 @@ function prepareBugDraftReader(
   resolveCanonical: CanonicalResolver,
 ): (bug: BugRow) => BugRecordDraft {
   const includeExcerpts = view.include_excerpts !== false;
-  const locationColumns = includeExcerpts
+  // The start of the captured text locates moved code, even when excerpts are omitted.
+  const locationColumns = (view.check_files === false ? "" : `substr(excerpt,1,${ANCHOR_CHARS}) AS anchor, `) + (includeExcerpts
     ? "idx, path, start_line, end_line, excerpt, truncated, content_hash, file_hash, metadata_only"
-    : "idx, path, start_line, end_line, truncated, content_hash, file_hash, metadata_only";
+    : "idx, path, start_line, end_line, truncated, content_hash, file_hash, metadata_only");
   const locations = db.prepare(
     `SELECT ${locationColumns} FROM bug_locations WHERE ledger_id = ? AND bug_seq = ? ORDER BY idx`,
   );
@@ -1413,7 +1419,8 @@ function prepareBugDraftReader(
 function renderBugRecord(draft: BugRecordDraft, cache: DriftCache, checkFiles: boolean): Record<string, unknown> {
   if (!checkFiles) return buildBugRecord(draft, () => "unavailable");
   return buildBugRecord(draft, (location) => detectDrift(draft.ledger.repo_path, location, cache),
-    (location) => getCurrentFileHash(draft.ledger.repo_path, location.path, cache));
+    (location) => getCurrentFileHash(draft.ledger.repo_path, location.path, cache),
+    (location) => findMovedRange(draft.ledger.repo_path, { ...location, anchor: location.anchor ?? "" }, cache));
 }
 
 function minimumBugRecordSize(draft: BugRecordDraft): number {
@@ -2062,72 +2069,115 @@ export function appendBugNote(db: Db, args: { ledger_id: string; bug_id: string;
 // ---------- hotspots ----------
 
 interface HotspotArgs {
-  ledger_id: string;
+  ledger_id?: string;
+  project_key?: string;
+  dir?: string;
+  depth?: number;
   group_by: string; // file | dir
   include_additional?: boolean;
   actionable_only?: boolean;
   top?: number;
 }
 
+interface HotspotEntry {
+  bug_count: number; open: number; fixed: number; wont_fix: number; refuted: number; duplicates: number;
+  severity: Record<typeof SEVERITIES[number], number>;
+  ledgers: Set<string>;
+}
+
 export function hotspots(db: Db, args: HotspotArgs) {
+  if ((args.ledger_id === undefined) === (args.project_key === undefined)) {
+    throw new LedgerError("Pass exactly one of ledger_id or project_key.", { code: "HOTSPOT_SCOPE_REQUIRED", field: "ledger_id" });
+  }
   registerLocationPath(db);
   return readSnapshot(db, () => {
-    const ledger = getLedger(db, args.ledger_id);
     const groupBy = parseEnum(args.group_by, ["file", "dir"], "group_by");
     const top = boundedReadLimit(args.top, HOTSPOT_TOP_DEFAULT, "top");
     const actionableOnly = args.actionable_only !== false;
-
-    const where = ["l.ledger_id = ?"];
-    if (!args.include_additional) where.push("l.idx = 0");
-    if (actionableOnly) where.push("b.resolution = 'open' AND b.verdict != 'refuted' AND b.duplicate_of_uid IS NULL");
-
-    if (groupBy === "file") {
-      const ranked = db.prepare(
-        `SELECT ledger_absolute_location(?,l.path) AS file, COUNT(DISTINCT l.bug_seq) AS bug_count
-         FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
-         WHERE ${where.join(" AND ")}
-         GROUP BY file
-         ORDER BY bug_count DESC, MIN(l.bug_seq), MIN(l.idx), file
-         LIMIT ?`,
-      ).all(ledger.repo_path, ledger.id, top) as { file: string; bug_count: number }[];
-      return { group_by: groupBy, actionable_only: actionableOnly,
-        top: ranked.map(row => ({ ...row, file: recordedRelativePath(ledger.repo_path, row.file) })) };
+    if (args.depth !== undefined && (groupBy !== "dir" || !Number.isSafeInteger(args.depth) || args.depth < 1)) {
+      throw new LedgerError("depth must be a positive integer and requires group_by=dir.", { code: "INVALID_FILTER", field: "depth" });
     }
+    const ledger = args.ledger_id === undefined ? undefined : getLedger(db, args.ledger_id);
+    const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
+    const ledgers = ledger ? [ledger] : db.prepare("SELECT id, repo_path FROM ledgers WHERE project_key COLLATE BINARY=? ORDER BY id").all(project) as Pick<LedgerRow, "id" | "repo_path">[];
+    if (ledgers.length === 0) {
+      throw new LedgerError(`No ledgers exist for project "${project}".`, {
+        code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh", extra: { suggested_tools: ["find_ledgers"] },
+      });
+    }
+    if (!ledger && args.dir !== undefined && !isAbsolute(args.dir)) {
+      throw new LedgerError("dir must be an absolute path when project_key is used, because a project can span several repositories.", { code: "INVALID_PATH", field: "dir" });
+    }
+    const scopeDir = args.dir === undefined ? undefined : resolve(ledger?.repo_path ?? "/", args.dir);
+    const inside = (root: string, path: string) => root === "/" || path === root || path.startsWith(`${root}/`);
+    // One repository can contain another ledger's root. Roll directories up to
+    // the outermost root so a shared parent shows the reports of both.
+    const roots = scopeDir !== undefined ? [scopeDir] : [...new Set(ledgers.map(row => row.repo_path))].sort((a, b) => a.length - b.length);
+    const label = (path: string) => ledger ? recordedRelativePath(ledger.repo_path, path) || "." : path;
 
-    // Directory rollup keeps one ancestor set for the current bug. Once that
-    // bug's ordered rows end, flush numeric counts and discard its membership.
-    const counts = new Map<string, number>();
-    const ancestors = new Set<string>();
-    let currentSeq: number | undefined;
-    const flush = () => {
-      for (const dir of ancestors) counts.set(dir, (counts.get(dir) ?? 0) + 1);
-      ancestors.clear();
-    };
-    const locations = db.prepare(
-      `SELECT DISTINCT l.bug_seq, l.path
-       FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
-       WHERE ${where.join(" AND ")}
-       ORDER BY l.bug_seq, l.path`,
-    );
-    for (const location of locations.iterate(ledger.id) as IterableIterator<{ bug_seq: number; path: string }>) {
-      if (currentSeq !== undefined && location.bug_seq !== currentSeq) flush();
-      currentSeq = location.bug_seq;
-      const parts = recordedRelativePath(ledger.repo_path, location.path).split("/");
-      parts.pop();
-      let dir = "";
-      ancestors.add(".");
-      for (const part of parts) {
-        dir = dir ? `${dir}/${part}` : part;
-        ancestors.add(dir);
+    const entries = new Map<string, HotspotEntry>();
+    const entry = (key: string): HotspotEntry => {
+      let found = entries.get(key);
+      if (!found) {
+        found = { bug_count: 0, open: 0, fixed: 0, wont_fix: 0, refuted: 0, duplicates: 0,
+          severity: Object.fromEntries(SEVERITIES.map(value => [value, 0])) as HotspotEntry["severity"], ledgers: new Set() };
+        entries.set(key, found);
       }
+      return found;
+    };
+    type Row = { seq: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number };
+    const rows = db.prepare(`SELECT l.bug_seq AS seq, ledger_absolute_location(?,l.path) AS path, b.resolution, b.verdict, b.severity,
+        b.duplicate_of_uid IS NOT NULL AS duplicate
+      FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
+      WHERE l.ledger_id = ?${args.include_additional ? "" : " AND l.idx = 0"} ORDER BY l.bug_seq, ${groupBy === "file" ? "l.idx" : "l.path"}`);
+    for (const { id, repo_path } of ledgers) {
+      // Rows of one bug are adjacent, so one set keeps it from counting twice in a place.
+      let current: Row | undefined;
+      const places = new Set<string>();
+      const flush = () => {
+        if (!current) return;
+        for (const place of places) {
+          const target = entry(place);
+          target.ledgers.add(id);
+          const refuted = current.verdict === "refuted", duplicate = current.duplicate === 1, open = current.resolution === "open";
+          if (!actionableOnly || (open && !refuted && !duplicate)) target.bug_count++;
+          // Each report counts once below: false alarms and repeats never inflate real reports.
+          if (refuted) target.refuted++;
+          else if (duplicate) target.duplicates++;
+          else {
+            if (open) target.open++; else if (current.resolution === "wont_fix") target.wont_fix++; else target.fixed++;
+            if (Object.hasOwn(target.severity, current.severity)) target.severity[current.severity as keyof HotspotEntry["severity"]]++;
+          }
+        }
+        places.clear();
+      };
+      for (const row of rows.iterate(repo_path, id) as IterableIterator<Row>) {
+        if (current && row.seq !== current.seq) flush();
+        current = row;
+        if (scopeDir !== undefined && !inside(scopeDir, row.path)) continue;
+        if (groupBy === "file") { places.add(row.path); continue; }
+        const root = roots.find(value => inside(value, row.path)) ?? repo_path;
+        const ancestors: string[] = [];
+        for (let parent = dirname(row.path); ; parent = dirname(parent)) {
+          ancestors.push(parent);
+          if (parent === root || parent === dirname(parent)) break;
+        }
+        ancestors.reverse();
+        // At one depth every location belongs to one directory, so counts do not overlap.
+        if (args.depth !== undefined) places.add(ancestors[Math.min(args.depth, ancestors.length - 1)]);
+        else for (const ancestor of ancestors) places.add(ancestor);
+      }
+      flush();
     }
-    if (currentSeq !== undefined) flush();
-
-    const ranked = [...counts.entries()]
-      .map(([dir, bugCount]) => ({ dir, bug_count: bugCount }))
-      .sort((a, b) => b.bug_count - a.bug_count)
-      .slice(0, top);
-    return { group_by: groupBy, actionable_only: actionableOnly, top: ranked };
+    // Rank real reports first: with every bug included, bug_count also holds
+    // false alarms and duplicates.
+    const real = (value: HotspotEntry) => actionableOnly ? value.open : value.open + value.fixed + value.wont_fix;
+    const ranked = [...entries.entries()].filter(([, value]) => value.bug_count > 0)
+      .sort(([, a], [, b]) => real(b) - real(a) || b.bug_count - a.bug_count);
+    return { group_by: groupBy, actionable_only: actionableOnly, ledgers: ledgers.length, total_entries: ranked.length,
+      top: ranked.slice(0, top).map(([path, { ledgers: sources, ...counts }]) => ({
+        ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size,
+      })) };
   });
 }
 

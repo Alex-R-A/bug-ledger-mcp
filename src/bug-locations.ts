@@ -17,6 +17,7 @@ interface AppendBugLocationsArgs {
   locations: LocationAnchorInput[];
   expected_revision: number;
   actor_id: string;
+  replace_primary?: boolean;
 }
 
 function fail(message: string, code: string, field?: string, extra?: Record<string, unknown>): never {
@@ -42,6 +43,12 @@ function validateArgs(args: AppendBugLocationsArgs): void {
   }
   if (!Array.isArray(args.locations) || args.locations.length < 1 || args.locations.length > APPEND_LOCATION_LIMIT) {
     fail(`locations must contain between 1 and ${APPEND_LOCATION_LIMIT} anchors.`, "INVALID_LOCATIONS", "locations");
+  }
+  if (args.replace_primary !== undefined && typeof args.replace_primary !== "boolean") {
+    fail("replace_primary must be a boolean.", "INVALID_LOCATION", "replace_primary");
+  }
+  if (args.replace_primary && args.locations.length !== 1) {
+    fail("replace_primary needs exactly one location, the bug's new primary one.", "INVALID_LOCATIONS", "locations");
   }
   for (const [index, location] of args.locations.entries()) {
     if (!location || typeof location !== "object" || Array.isArray(location)) {
@@ -74,6 +81,56 @@ function storedAnchors(db: Db, ledgerId: string, seq: number): StoredAnchor[] {
   return rows;
 }
 
+function requireSameBug(db: Db, args: AppendBugLocationsArgs, preflight: { uid: string; repo_path: string }) {
+  const ledger = getLedger(db, args.ledger_id);
+  const bug = resolveBugRef(db, { ledger_id: args.ledger_id, bug_id: args.bug_id }, "bug_id");
+  requireOpenLedger(db, ledger.id, {});
+  requireBugRevision(db, ledger.id, bug.seq, args.expected_revision);
+  if (bug.uid !== preflight.uid || ledger.repo_path !== preflight.repo_path) {
+    throw new LedgerError("The bug or repository identity changed during capture. Read the current record before retrying.", {
+      code: "BUG_IDENTITY_CHANGED", field: "bug_id", retry: "after_refresh",
+    });
+  }
+  return { ledger, bug };
+}
+
+/**
+ * Points a bug at where its code is now. The previous primary row, including its
+ * excerpt and hashes, moves into the edit history, so filed evidence stays readable
+ * while file searches and drift checks follow the current code.
+ */
+function replacePrimaryLocation(db: Db, args: AppendBugLocationsArgs, preflight: { uid: string; repo_path: string }) {
+  let captured: CapturedLocation;
+  try { captured = resolveAndCapture(preflight.repo_path, args.locations[0], new Map()); }
+  catch (error) { rethrowLocationError(error, 0); }
+  return db.transaction(() => {
+    const { ledger, bug } = requireSameBug(db, args, preflight);
+    const existing = storedAnchors(db, ledger.id, bug.seq);
+    const key = (location: StoredAnchor) => locationRangeKey({ ...location, path: recordedRelativePath(ledger.repo_path, location.path) });
+    const previous = db.prepare("SELECT path,start_line,end_line,excerpt,truncated,content_hash,file_hash,metadata_only FROM bug_locations WHERE ledger_id=? AND bug_seq=? AND idx=0")
+      .get(ledger.id, bug.seq) as { path: string; start_line: number; end_line: number; excerpt: string; truncated: number; content_hash: string; file_hash: string | null; metadata_only: number };
+    const view = { idx: 0, path: captured.path, start_line: captured.start_line, end_line: captured.end_line,
+      content_hash: captured.metadata_only ? null : captured.content_hash, reported_file_sha256: captured.file_hash ?? null,
+      ...(captured.metadata_only ? { metadata_only: true as const } : {}) };
+    const result = (revision: number, changed: boolean, total: number) => ({ ledger_id: ledger.id, bug_id: bug.ref.bug_id, revision,
+      added_count: 0, duplicate_count: changed ? 0 : 1, total_locations: total, locations: changed ? [view] : [],
+      previous_primary: { path: previous.path, start_line: previous.start_line, end_line: previous.end_line } });
+    if (key(existing[0]) === locationRangeKey(captured) && previous.content_hash === captured.content_hash
+      && (previous.metadata_only === 1) === (captured.metadata_only === true)) return result(args.expected_revision, false, existing.length);
+    const revision = incrementBugRevision(db, ledger.id, bug.seq);
+    // The new primary may already be recorded as an additional location.
+    const promoted = existing.slice(1).filter(location => key(location) === locationRangeKey(captured));
+    for (const location of promoted) db.prepare("DELETE FROM bug_locations WHERE ledger_id=? AND bug_seq=? AND idx=?").run(ledger.id, bug.seq, location.idx);
+    db.prepare(`UPDATE bug_locations SET path=?,start_line=?,end_line=?,excerpt=?,truncated=?,content_hash=?,file_hash=?,metadata_only=?
+      WHERE ledger_id=? AND bug_seq=? AND idx=0`).run(captured.path, captured.start_line, captured.end_line, captured.excerpt, captured.truncated ? 1 : 0,
+      captured.content_hash, captured.file_hash ?? null, captured.metadata_only ? 1 : 0, ledger.id, bug.seq);
+    requireEditLogCapacity(db);
+    db.prepare(`INSERT INTO edit_log (ledger_id,bug_seq,at,actor,field,old_value,new_value,forced,reason) VALUES (?,?,?,?,?,?,?,0,NULL)`)
+      .run(ledger.id, bug.seq, nowIso(), args.actor_id, "primary_location", JSON.stringify(previous), JSON.stringify(view));
+    return result(revision, true, existing.length - promoted.length);
+  }).immediate();
+}
+
 export function appendBugLocations(db: Db, args: AppendBugLocationsArgs) {
   validateArgs(args);
   // A nested transaction would retain the caller's lock/snapshot during file
@@ -90,6 +147,7 @@ export function appendBugLocations(db: Db, args: AppendBugLocationsArgs) {
     return { repo_path: ledger.repo_path, uid: bug.uid, known: new Set(locations.map(location =>
       locationRangeKey({ ...location, path: recordedRelativePath(ledger.repo_path, location.path) }))) };
   }).deferred();
+  if (args.replace_primary) return replacePrimaryLocation(db, args, preflight);
 
   try {
     assertCompatibleCaptureModes(preflight.repo_path,
@@ -127,15 +185,7 @@ export function appendBugLocations(db: Db, args: AppendBugLocationsArgs) {
   }
 
   return db.transaction(() => {
-    const ledger = getLedger(db, args.ledger_id);
-    const bug = resolveBugRef(db, { ledger_id: args.ledger_id, bug_id: args.bug_id }, "bug_id");
-    requireOpenLedger(db, ledger.id, {});
-    requireBugRevision(db, ledger.id, bug.seq, args.expected_revision);
-    if (bug.uid !== preflight.uid || ledger.repo_path !== preflight.repo_path) {
-      throw new LedgerError("The bug or repository identity changed during capture. Read the current record before retrying.", {
-        code: "BUG_IDENTITY_CHANGED", field: "bug_id", retry: "after_refresh",
-      });
-    }
+    const { ledger, bug } = requireSameBug(db, args, preflight);
     const existing = storedAnchors(db, ledger.id, bug.seq), known = new Set(existing.map(location =>
       locationRangeKey({ ...location, path: recordedRelativePath(ledger.repo_path, location.path) })));
     const additions = uniqueCaptures.filter(location => !known.has(locationRangeKey(location)));

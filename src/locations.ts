@@ -808,3 +808,35 @@ export function detectDrift(
   }
   return "unchanged";
 }
+
+const MAX_MOVED_CANDIDATES = 10;
+/** How much captured text findMovedRange needs to find candidate lines. */
+export const ANCHOR_CHARS = 2000;
+
+/**
+ * Finds where a changed range's exact captured text now stands in the same file.
+ * Call only for a "drifted" location, with the cache detectDrift used.
+ */
+export function findMovedRange(
+  projectPath: string,
+  loc: { path: string; start_line: number; end_line: number; content_hash: string | null; anchor: string },
+  cache: DriftCache,
+): number[] {
+  const lines = resolveFileLines(projectPath, loc.path, cache);
+  if (typeof lines === "string" || !loc.content_hash) return [];
+  // Text such as "}" or "return;" recurs by chance, so its position proves nothing.
+  if ((loc.anchor.match(/[\p{L}\p{N}_]/gu) ?? []).length < 12) return [];
+  const length = loc.end_line - loc.start_line + 1;
+  const breakAt = loc.anchor.indexOf("\n");
+  // Without a line break the first line may continue past the anchor; the hash decides.
+  const first = (breakAt < 0 ? loc.anchor : loc.anchor.slice(0, breakAt)).replace(/\r$/, "");
+  const starts: number[] = [];
+  for (let index = 0; index + length <= lines.length; index++) {
+    if (breakAt < 0 ? !lines[index].startsWith(first) : lines[index].replace(/\r$/, "") !== first) continue;
+    const start = index + 1, end = start + length - 1;
+    if (rangeHash(lines, start, end) !== loc.content_hash && rangeHash(lines, start, end, true) !== loc.content_hash) continue;
+    starts.push(start);
+    if (starts.length === MAX_MOVED_CANDIDATES) break;
+  }
+  return starts;
+}

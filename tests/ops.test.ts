@@ -242,7 +242,8 @@ describe("get_bugs batched fetch", () => {
     }
     const locationRead = trace.reads.find(({ source }) => source.includes("FROM bug_locations"));
     expect(locationRead).toBeDefined();
-    expect(locationRead?.source).not.toContain("excerpt");
+    // Only a bounded prefix is read, to find moved code; never the stored excerpt itself.
+    expect(locationRead?.source.replace("substr(excerpt,1,2000) AS anchor", "")).not.toContain("excerpt");
     expect(trace.reads.some(({ source }) => source.includes("FROM bug_notes"))).toBe(false);
     expect(trace.reads.some(({ source }) => source.includes("FROM edit_log"))).toBe(false);
   });

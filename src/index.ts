@@ -257,6 +257,10 @@ const locationRecord = z.strictObject({
   metadata_only: z.literal(true).optional().describe("An unverified range recorded without source capture. This location is excluded from current-file checks."),
   truncated: z.boolean(),
   drift: z.enum(["unchanged", "drifted", "file_missing", "unavailable"]).describe("unavailable when check_files=false, a captured hash is absent, stored coordinates are invalid, the file cannot be read as valid UTF-8, or a historical range cannot be compared reliably."),
+  moved_to: z.strictObject({ start_line: z.number().int().min(1), end_line: z.number().int().min(1) }).optional()
+    .describe("Only with drift=drifted: the exact captured text is now at these lines of the same file, and nowhere else in it. The code moved; it was not edited. Without moved_to, read the file to see what changed."),
+  possible_start_lines: z.array(z.number().int().min(1)).optional()
+    .describe("Only with drift=drifted: the captured text appears at several places, at most 10 listed. Ledger cannot tell which one is meant."),
   reported_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("SHA-256 of the complete raw file captured with this location; null for historical locations without a recorded whole-file hash."),
   current_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("SHA-256 of the current complete file; null when unavailable or check_files=false (not checked)."),
   file_changed: z.boolean().nullable().describe("Whole-file comparison, independent of captured-range drift. Null when either hash is unknown or check_files=false (not checked)."),
@@ -880,13 +884,15 @@ server.registerTool("report_bug", {
 }, (args) => run(() => reportBug(db, args)));
 
 server.registerTool("append_bug_locations", {
-  description: "Append affected file ranges or snippets to a bug in an open ledger. Preserves the primary anchor and all original evidence. Requires expected_revision; additions advance it once, duplicate-only calls do not. Returns only newly captured location metadata.",
+  description: "Append affected file ranges or snippets to a bug in an open ledger. Preserves the primary anchor and all original evidence. When the bug's code has moved, for example when get_bugs shows moved_to, set replace_primary=true with one location to point the bug at the current lines. Requires expected_revision; additions advance it once, duplicate-only calls do not. Returns only newly captured location metadata.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId,
     locations: z.array(location).min(1).max(APPEND_LOCATION_LIMIT).describe(`Up to ${APPEND_LOCATION_LIMIT} anchors per call. Actual additions cannot grow a bug beyond ${BUG_LOCATION_LIMIT} locations. Existing explicit path/range duplicates preserve their original captures.`),
+    replace_primary: z.boolean().optional().describe("Default false. True makes the single given location the bug's primary one. The old primary, with its captured text, moves to the edit history; additional locations stay."),
     expected_revision: expectedRevision, actor_id: actor }),
   outputSchema: z.strictObject({ ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1),
+    previous_primary: z.strictObject({ path: z.string(), start_line: storedLineNumber, end_line: storedLineNumber }).optional().describe("Only with replace_primary=true: the primary location before this call."),
     added_count: z.number().int().min(0), duplicate_count: z.number().int().min(0), total_locations: z.number().int().min(1),
-    locations: z.array(z.strictObject({ idx: z.number().int().min(1), path: z.string(), start_line: z.number().int().min(1), end_line: z.number().int().min(1),
+    locations: z.array(z.strictObject({ idx: z.number().int().min(0).describe("0 is the primary location."), path: z.string(), start_line: z.number().int().min(1), end_line: z.number().int().min(1),
       content_hash: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("Captured range hash or null for metadata-only locations."),
       metadata_only: z.literal(true).optional(), reported_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("Whole-file SHA-256 captured when this anchor was appended, or null when not captured. Source bytes may change before commit.") })) }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -1209,22 +1215,34 @@ server.registerTool("append_bug_note", {
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => appendNoteIntent(db, args)));
 
+const placeCount = z.number().int().min(0);
+const hotspotEntry = z.strictObject({
+  bug_count: placeCount.describe("Open, unrefuted, non-duplicate bugs; every recorded bug when actionable_only=false."),
+  open: placeCount, fixed: placeCount.describe("Resolved as fixed or already_fixed."), wont_fix: placeCount,
+  refuted: placeCount.describe("False alarms. Not included in open, fixed, wont_fix or severity."),
+  duplicates: placeCount.describe("Reports marked as repeats. Not included in open, fixed, wont_fix or severity."),
+  severity: z.strictObject(Object.fromEntries(SEVERITIES.map(value => [value, placeCount])) as Record<typeof SEVERITIES[number], typeof placeCount>)
+    .describe("Severity of the open, fixed and wont_fix bugs together."),
+  ledgers: placeCount.describe("Ledgers with a report here."),
+});
 server.registerTool("hotspots", {
-  description: "Find bug-heavy files or directory subtrees in one ledger. Counts distinct bugs, using actionable findings and primary locations by default; directory counts include descendants.",
+  description: "Show where bugs cluster, by file or directory, in one ledger or across every ledger of a project. Each place is counted by outcome and severity; directory counts include everything below. Ranked by open bugs, or with actionable_only=false by all real ones. Counts are reports: the same bug filed in two ledgers counts twice unless one is marked duplicate.",
   inputSchema: z.strictObject({
-    ledger_id: nonBlank,
+    ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
+    project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
+    dir: nonBlank.optional().describe("Only this directory and below. Absolute, or relative to repo_path when ledger_id is used."),
+    depth: z.number().int().min(1).max(100).optional().describe("With group_by=dir: compare directories this many levels below dir, or below the repository root. Each location then counts in one directory only. Without it, parent directories are listed along with their children."),
     group_by: lenientEnum(["file", "dir"]),
     include_additional: z.boolean().optional().describe("Default false; include secondary locations as well as primary locations."),
     actionable_only: z.boolean().optional().describe("Default true; count only open, unrefuted, non-duplicate bugs. False includes all recorded bugs."),
     top: z.number().int().min(1).max(500).optional().describe("Default 25; maximum ranked files or directories returned."),
-  }),
+  }).refine(args => (args.ledger_id === undefined) !== (args.project_key === undefined), "Pass exactly one of ledger_id or project_key."),
   outputSchema: z.strictObject({
     group_by: z.enum(["file", "dir"]),
     actionable_only: z.boolean(),
-    top: z.array(z.union([
-      z.strictObject({ file: z.string(), bug_count: z.number().int().min(0) }),
-      z.strictObject({ dir: z.string(), bug_count: z.number().int().min(0) }),
-    ])),
+    ledgers: z.number().int().min(1).describe("How many ledgers were searched."),
+    total_entries: z.number().int().min(0).describe("Places with at least one counted bug, including those beyond top."),
+    top: z.array(z.union([hotspotEntry.extend({ file: z.string() }), hotspotEntry.extend({ dir: z.string() })])),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => hotspots(db, args)));

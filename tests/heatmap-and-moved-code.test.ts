@@ -1,0 +1,159 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDb, type Db } from "../src/db.js";
+import { appendBugLocations } from "../src/bug-locations.js";
+import { addBug, closeBug, closeLedger, createLedger, editBug, getBug, hotspots, type AddBugArgs } from "../src/ops.js";
+import { duplicateEditArgs } from "./duplicate-test-helpers.js";
+
+let db: Db, work: string, outer: string, inner: string;
+beforeEach(() => {
+  work = realpathSync(mkdtempSync(join(tmpdir(), "ledger-heat-"))); outer = join(work, "shop"); inner = join(outer, "gui");
+  for (const dir of ["src/queues/deep", "src/queues-old", "gui/src"]) mkdirSync(join(outer, dir), { recursive: true });
+  for (const file of ["src/a.ts", "src/queues/q.ts", "src/queues/deep/d.ts", "src/queues-old/o.ts", "gui/src/g.ts"]) {
+    writeFileSync(join(outer, file), Array.from({ length: 9 }, (_, i) => `const value${i} = compute(${i});`).join("\n") + "\n");
+  }
+  db = openDb(join(work, "l.db"));
+});
+afterEach(() => { db.close(); rmSync(work, { recursive: true, force: true }); });
+
+const ledger = (name: string, repo_path = outer, project_key = "shop") => createLedger(db, { project_key, repo_path, name }).ledger_id as string;
+let count = 0;
+const bug = (ledger_id: string, path: string, changes: Partial<AddBugArgs> = {}) => addBug(db, {
+  ledger_id, title: `bug ${count++}`, location: { path, start_line: 2, end_line: 3 }, code_path: "p", invariant: "i", failure: "f", evidence: "e",
+  reproduction: { steps: ["s"], observed: "o", expected: "x" }, smallest_safe_fix: "s", severity: "low", confidence: "high", categories: ["logic_bug"],
+  actor_id: "a", verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c", ...changes,
+}).bug_id as string;
+type Top = ({ file?: string; dir?: string } & Record<string, unknown>)[];
+
+describe("hotspots as a heatmap", () => {
+  it("separates real bugs from false alarms and duplicates, and ranks by real bugs", () => {
+    const id = ledger("one"), first = bug(id, "src/a.ts", { severity: "critical" });
+    bug(id, "src/a.ts", { verdict: "refuted" }); bug(id, "src/a.ts", { verdict: "refuted" });
+    const repeat = bug(id, "src/a.ts"); editBug(db, { ledger_id: id, bug_id: repeat, actor_id: "a", ...duplicateEditArgs(db, id, repeat, first) });
+    bug(id, "src/queues/q.ts"); const fixed = bug(id, "src/queues/q.ts", { severity: "high" });
+    closeBug(db, { ledger_id: id, bug_id: fixed, actor_id: "a", resolution: "already_fixed" });
+    const all = hotspots(db, { ledger_id: id, group_by: "file", actionable_only: false }).top as Top;
+    expect(all.map(entry => entry.file)).toEqual(["src/queues/q.ts", "src/a.ts"]);
+    expect(all[1]).toEqual({ file: "src/a.ts", bug_count: 4, open: 1, fixed: 0, wont_fix: 0, refuted: 2, duplicates: 1, ledgers: 1,
+      severity: { critical: 1, high: 0, medium: 0, low: 0, informational: 0 } });
+    expect(all[0]).toMatchObject({ bug_count: 2, open: 1, fixed: 1, severity: { high: 1, low: 1 } });
+    expect(hotspots(db, { ledger_id: id, group_by: "file" }).top).toMatchObject([{ file: "src/a.ts", bug_count: 1 }, { file: "src/queues/q.ts", bug_count: 1, fixed: 1 }]);
+  });
+
+  it("combines a project's ledgers, rolls nested repositories into their parent, and limits to a directory", () => {
+    const whole = ledger("whole"), gui = ledger("gui", inner), elsewhere = ledger("other", outer, "different");
+    bug(whole, "src/queues/q.ts"); bug(whole, "src/queues/deep/d.ts"); bug(whole, "src/queues-old/o.ts"); bug(whole, "gui/src/g.ts"); bug(gui, "src/g.ts"); bug(elsewhere, "src/a.ts");
+    const dirs = hotspots(db, { project_key: "Shop", group_by: "dir" });
+    const at = (path: string) => (dirs.top as Top).find(entry => entry.dir === join(outer, path));
+    expect(dirs.ledgers).toBe(2);
+    expect((dirs.top as Top)[0]).toMatchObject({ dir: outer, bug_count: 5, ledgers: 2 });
+    expect(at("gui")).toMatchObject({ bug_count: 2, ledgers: 2 });
+    expect(at("src/queues")).toMatchObject({ bug_count: 2, ledgers: 1 });
+    expect((dirs.top as Top).some(entry => !entry.dir!.startsWith(outer))).toBe(false);
+    expect((hotspots(db, { project_key: "shop", group_by: "file" }).top as Top)[0]).toMatchObject({ file: join(inner, "src/g.ts"), bug_count: 2, ledgers: 2 });
+    const scoped = hotspots(db, { ledger_id: whole, group_by: "file", dir: "src/queues", top: 1 });
+    expect(scoped).toMatchObject({ total_entries: 2 }); expect(scoped.top).toHaveLength(1);
+    expect((hotspots(db, { ledger_id: whole, group_by: "dir", dir: "src/queues" }).top as Top).map(entry => entry.dir)).toEqual(["src/queues", "src/queues/deep"]);
+  });
+
+  it("splits a tree into directories that do not overlap at one depth", () => {
+    const id = ledger("depth"); for (const path of ["src/a.ts", "src/queues/q.ts", "src/queues/deep/d.ts", "src/queues-old/o.ts", "gui/src/g.ts"]) bug(id, path);
+    const at = (args: object) => Object.fromEntries((hotspots(db, { ledger_id: id, group_by: "dir", ...args }).top as Top).map(entry => [entry.dir, entry.bug_count]));
+    expect(at({ depth: 1 })).toEqual({ src: 4, gui: 1 });
+    expect(at({ depth: 2 })).toEqual({ src: 1, "src/queues": 2, "src/queues-old": 1, "gui/src": 1 });
+    expect(at({ depth: 1, dir: "src" })).toEqual({ src: 1, "src/queues": 2, "src/queues-old": 1 });
+    expect(() => hotspots(db, { ledger_id: id, group_by: "file", depth: 1 })).toThrowError(expect.objectContaining({ field: "depth" }));
+  });
+
+  it("counts a bug once per place with additional locations, and rejects an unclear scope", () => {
+    const id = ledger("many");
+    bug(id, "src/queues/q.ts", { additional_locations: [{ path: "src/queues/q.ts", start_line: 5 }, { path: "src/queues/deep/d.ts", start_line: 1 }] });
+    expect((hotspots(db, { ledger_id: id, group_by: "dir", include_additional: true }).top as Top).find(entry => entry.dir === "src/queues")).toMatchObject({ bug_count: 1 });
+    expect(hotspots(db, { ledger_id: id, group_by: "file", include_additional: true }).top).toHaveLength(2);
+    for (const args of [{}, { ledger_id: id, project_key: "shop" }]) expect(() => hotspots(db, { group_by: "file", ...args })).toThrowError(expect.objectContaining({ code: "HOTSPOT_SCOPE_REQUIRED" }));
+    expect(() => hotspots(db, { project_key: "shop", group_by: "file", dir: "src" })).toThrowError(expect.objectContaining({ code: "INVALID_PATH" }));
+    expect(() => hotspots(db, { project_key: "none", group_by: "file" })).toThrowError(expect.objectContaining({ code: "PROJECT_NOT_FOUND" }));
+  });
+});
+
+describe("moved code", () => {
+  const file = () => join(outer, "src/a.ts");
+  const body = ["function total(items) {", "  let sum = 0;", "  for (const item of items) sum += item.price;", "  return sum;", "}", "", "export { total };"];
+  const read = (id: string, bug_id: string, options = {}) => (getBug(db, { ledger_id: id, bug_id, ...options }).locations as Record<string, unknown>[])[0];
+  const write = (lines: string[], eol = "\n") => writeFileSync(file(), lines.join(eol) + eol);
+
+  it("reports the new lines when the same text stands in exactly one other place", () => {
+    write(body); const id = ledger("moved"), filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 2, end_line: 4 } });
+    expect(read(id, filed)).toMatchObject({ drift: "unchanged" }); expect(read(id, filed)).not.toHaveProperty("moved_to");
+    write(["// new", "// header", ...body]);
+    for (const options of [{}, { include_excerpts: false }]) expect(read(id, filed, options)).toMatchObject({ drift: "drifted", start_line: 2, moved_to: { start_line: 4, end_line: 6 } });
+    expect(read(id, filed, { check_files: false })).not.toHaveProperty("moved_to");
+  });
+
+  it("does not call edited, deleted or trivial code moved", () => {
+    write(body); const id = ledger("edited"), filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 2, end_line: 4 } }), brace = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 5 } });
+    write(["// new", ...body.map(line => line.replace("item.price", "item.cost"))]);
+    for (const reported of [filed, brace]) { const found = read(id, reported); expect(found.drift).toBe("drifted"); expect(found).not.toHaveProperty("moved_to"); expect(found).not.toHaveProperty("possible_start_lines"); }
+  });
+
+  it("lists every place instead of choosing when the text appears several times", () => {
+    write(body); const id = ledger("copies"), filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 3 } });
+    write(["// new", ...body, ...body]);
+    const found = read(id, filed); expect(found.possible_start_lines).toEqual([4, 11]); expect(found).not.toHaveProperty("moved_to");
+  });
+
+  it("finds long ranges past the excerpt limit, very long lines and CRLF files", () => {
+    const long = Array.from({ length: 80 }, (_, i) => `const step${i} = run(${i});`), wide = `const blob = "${"x".repeat(5000)}";`;
+    for (const [lines, start, end, eol] of [[long, 5, 75, "\n"], [["first line here", wide, "last line here"], 2, 2, "\n"], [body, 2, 4, "\r\n"]] as const) {
+      write([...lines], eol); const id = ledger(`l${count++}`), filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: start, end_line: end } });
+      write(["// inserted", ...lines], eol);
+      expect(read(id, filed)).toMatchObject({ drift: "drifted", moved_to: { start_line: start + 1, end_line: end + 1 } });
+    }
+    const id = ledger("tail"); write(long); const filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 5, end_line: 75 } });
+    write(["// inserted", ...long.map((line, i) => i === 72 ? "const changed = true;" : line)]);
+    expect(read(id, filed)).not.toHaveProperty("moved_to");
+  });
+});
+
+describe("pointing a bug at its current location", () => {
+  const lines = ["function total(items) {", "  let sum = 0;", "  for (const item of items) sum += item.price;", "  return sum;", "}"];
+  const locations = (id: string, bug_id: string) => getBug(db, { ledger_id: id, bug_id }).locations as Record<string, unknown>[];
+
+  it("follows moved code while the filed text stays in the history", () => {
+    const file = join(outer, "src/a.ts"); writeFileSync(file, lines.join("\n")); const id = ledger("follow");
+    const filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 3 }, additional_locations: [{ path: "src/queues/q.ts", start_line: 1 }] });
+    writeFileSync(file, ["// one", "// two", ...lines].join("\n"));
+    const target = locations(id, filed)[0].moved_to as { start_line: number; end_line: number };
+    const change = { ledger_id: id, bug_id: filed, locations: [{ path: "src/a.ts", ...target }], expected_revision: 1, actor_id: "mover", replace_primary: true };
+    expect(appendBugLocations(db, change)).toMatchObject({ revision: 2, added_count: 0, total_locations: 2, previous_primary: { start_line: 3 }, locations: [{ idx: 0, start_line: 5 }] });
+    expect(locations(id, filed)).toMatchObject([{ primary: true, start_line: 5, drift: "unchanged" }, { path: "src/queues/q.ts" }]);
+    const history = getBug(db, { ledger_id: id, bug_id: filed, include_history: true }).history as { field: string; actor: string; old_value: string }[];
+    const entry = history.find(value => value.field === "primary_location")!;
+    expect(entry.actor).toBe("mover"); expect(JSON.parse(entry.old_value)).toMatchObject({ start_line: 3, excerpt: lines[2] });
+    expect(appendBugLocations(db, { ...change, expected_revision: 2 })).toMatchObject({ revision: 2, locations: [], duplicate_count: 1 });
+    expect(() => appendBugLocations(db, change)).toThrowError(expect.objectContaining({ code: "REVISION_CONFLICT" }));
+  });
+
+  it("recaptures edited code at the same lines, and promotes a recorded location without listing it twice", () => {
+    const file = join(outer, "src/a.ts"); writeFileSync(file, lines.join("\n")); const id = ledger("promote");
+    const filed = bug(id, "src/a.ts", { location: { path: "src/a.ts", start_line: 3 }, additional_locations: [{ path: "src/queues/q.ts", start_line: 1 }, { path: "src/queues/q.ts", start_line: 4 }] });
+    writeFileSync(file, lines.join("\n").replace("item.price", "item.cost"));
+    const call = (revision: number, location: object) => appendBugLocations(db, { ledger_id: id, bug_id: filed, locations: [location as { path: string; start_line: number }], expected_revision: revision, actor_id: "a", replace_primary: true });
+    expect(call(1, { path: "src/a.ts", start_line: 3 }).revision).toBe(2); expect(locations(id, filed)[0].drift).toBe("unchanged");
+    expect(call(2, { path: "src/queues/q.ts", start_line: 4 }).total_locations).toBe(2);
+    expect(locations(id, filed).map(location => [location.path, location.start_line])).toEqual([["src/queues/q.ts", 4], ["src/queues/q.ts", 1]]);
+    expect(appendBugLocations(db, { ledger_id: id, bug_id: filed, locations: [{ path: "src/a.ts", start_line: 1 }], expected_revision: 3, actor_id: "a" })).toMatchObject({ added_count: 1, total_locations: 3 });
+  });
+
+  it("changes nothing for an invalid target, several targets or a closed ledger", () => {
+    const id = ledger("refuse"), filed = bug(id, "src/a.ts", { verdict: "refuted" }), before = locations(id, filed);
+    const call = (list: object[]) => appendBugLocations(db, { ledger_id: id, bug_id: filed, locations: list as never, expected_revision: 1, actor_id: "a", replace_primary: true });
+    expect(() => call([{ path: "src/none.ts", start_line: 1 }])).toThrowError(expect.objectContaining({ code: "LOCATION_FILE_MISSING" }));
+    expect(() => call([{ path: "src/a.ts", start_line: 1 }, { path: "src/a.ts", start_line: 2 }])).toThrowError(expect.objectContaining({ code: "INVALID_LOCATIONS" }));
+    closeLedger(db, { ledger_id: id });
+    expect(() => call([{ path: "src/a.ts", start_line: 1 }])).toThrowError(expect.objectContaining({ code: "LEDGER_CLOSED" }));
+    expect(locations(id, filed)).toEqual(before);
+  });
+});
