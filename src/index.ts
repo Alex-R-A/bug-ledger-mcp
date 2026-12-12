@@ -408,7 +408,7 @@ REPORT, REVIEW AND RESOLVE
 
 COUNTS, DATES AND MONITORING
 - Actionable bugs are open, unrefuted and not marked duplicate, including pending review. Refuting or marking duplicate does not itself close a bug.
-- list_bugs defaults to actionable_only=true. A total of 0 can therefore hide other bugs; set actionable_only=false to list every bug. Filtering for refuted, resolved or duplicate bugs also switches the default off.
+- list_bugs defaults to actionable_only=true. If total is 0, the ledger may still hold resolved, refuted or duplicate bugs; set actionable_only=false to see them. Filtering for refuted, resolved or duplicate bugs also switches the default off.
 - search_bugs defaults to status=all. status=open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true; severity and verdict filters combine with AND in either view.
 - summarize_ledgers.counts.open includes all unresolved reports; counts.actionable_open excludes refuted findings and duplicates. since adds historical event counts and closure_events_by_resolution, plus distinct_currently_closed for current-ledger members whose latest actual closure is in the interval. One bug may close/reopen repeatedly; event and distinct counts answer different questions. Check counts_complete and missing identity/history counts before treating distinct cohorts as complete.
 - list_bug_changes returns lifecycle changes and separate triage_changes for duplicate edits, refutations and moves between ledgers. To watch from now on, call summarize_ledgers, pass its change_cursor as cursor with the same ledger_ids, and save next_cursor after every poll. Triage entries explain edits that can change actionable totals; several edits can refer to the same bug.
@@ -850,7 +850,7 @@ const reportInput = z.strictObject({
 });
 
 server.registerTool("report_bug", {
-  description: "File a distinct code defect with source evidence and reproduction. Check a title or location for duplicates with find_similar_to_draft, which searches only ledgers sharing the original project_key. Use search_bugs for other linked ledgers. Use append_bug_note for new observations on a known bug. Set metadata_only=true to skip source capture for a line range. Omit verdict, verdict_rationale and counter_evidence for pending, or supply all three together for an initial verdict. Put unreviewed concerns in evidence or false_positive_risk. Supply request_id so that you can safely retry if the response is lost.",
+  description: "File a distinct code defect with source evidence and reproduction. First check whether it is already filed: call find_similar_to_draft with mode=location and your file and lines, because a title check misses the same bug described in other words. It searches only ledgers sharing the original project_key. Use search_bugs for other linked ledgers. Use append_bug_note for new observations on a known bug. Set metadata_only=true to skip source capture for a line range. Omit verdict, verdict_rationale and counter_evidence for pending, or supply all three together for an initial verdict. Put unreviewed concerns in evidence or false_positive_risk. Supply request_id so that you can safely retry if the response is lost.",
   inputSchema: reportInput,
   outputSchema: mutationStatus.extend({
     ledger_id: z.string(),
@@ -891,7 +891,7 @@ server.registerTool("append_bug_locations", {
 }, args => run(() => appendBugLocations(db, args)));
 
 server.registerTool("list_bugs", {
-  description: "Browse compact summaries and current revisions within one ledger, by default only actionable ones: open, not refuted and not marked duplicate. A total of 0 can therefore hide other bugs; set actionable_only=false to list every bug. Use get_bugs for full evidence or search_bugs for cross-ledger and full-text searches.",
+  description: "Browse compact summaries and current revisions within one ledger, by default only actionable ones: open, not refuted and not marked duplicate. If total is 0, the ledger may still hold resolved, refuted or duplicate bugs; set actionable_only=false to see them. Use get_bugs for full evidence or search_bugs for cross-ledger and full-text searches.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     severity: severity.optional(),
@@ -1113,7 +1113,7 @@ const resolveInput = z.strictObject({
 });
 
 server.registerTool("resolve_bug", {
-  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. A pending bug needs verify_bug first. If the bug is marked duplicate, resolve its canonical bug instead. Required reasons and allowed commit metadata depend on the resolution.",
+  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. A pending bug needs verify_bug first. If the bug is marked duplicate, resolve its canonical bug instead. wont_fix requires resolution_reason and rejects commit_hash; fixed accepts commit_hash but no reason; already_fixed accepts both.",
   inputSchema: resolveInput,
   outputSchema: mutationStatus.extend({
     resolution: z.enum(["fixed", "already_fixed", "wont_fix"]),
@@ -1168,7 +1168,7 @@ const correctionChanges = z.strictObject({
 );
 
 server.registerTool("correct_bug", {
-  description: "Change what is already recorded on a bug: its text, tags, severity, verdict, resolution or duplicate target. Requires expected_revision and override_reason. The correction itself is saved even in a closed ledger. If the response contains reopen_ledger_required=true, the bug now needs work again, so reopen the ledger with reopen_ledger before working on it. Prefer dedicated lifecycle tools for ordinary review/resolution and append_bug_note for added observations.",
+  description: "Change what is already recorded on a bug: its text, tags, severity, verdict, resolution or duplicate target. Requires expected_revision, override_reason and changes. The correction itself is saved even in a closed ledger. If the response contains reopen_ledger_required=true, the bug now needs work again, so reopen the ledger with reopen_ledger before working on it. Prefer dedicated lifecycle tools for ordinary review/resolution and append_bug_note for added observations.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
@@ -1289,7 +1289,7 @@ server.registerTool("find_similar_titles", {
 }, (args) => run(() => findSimilarBugs(db, args)));
 
 server.registerTool("add_files", {
-  description: "Add existing source files to one ledger's scan inventory. Re-adding a tracked path is harmless. Invalid paths are returned individually in rejected; this tracks coverage, not bugs or task completion.",
+  description: "Add existing source files to one ledger's scan inventory. Re-adding a tracked path is harmless. Valid paths are added even if others in the call are invalid; the invalid ones are returned in rejected; this tracks coverage, not bugs or task completion.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
@@ -1305,7 +1305,7 @@ server.registerTool("add_files", {
 }, (args) => run(() => addScanTargets(db, args)));
 
 server.registerTool("mark_files_done", {
-  description: "Record completion of tracked audit files, optionally naming the responsible agent. A recorded path takes precedence over its current symlink target. Already-done files retain their original completion and assignee; reset before redispatch. Unknown paths are returned in not_tracked. Supply request_id to recover an uncertain completion without reapplying it after a later reset; use a new ID for a new scan.",
+  description: "Record completion of tracked audit files, optionally naming the responsible agent. Pass each path as it was given to add_files. Already-done files retain their original completion and assignee; reset before redispatch. Unknown paths are returned in not_tracked. Supply request_id to recover an uncertain completion without reapplying it after a later reset; use a new ID for a new scan.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
@@ -1323,7 +1323,7 @@ server.registerTool("mark_files_done", {
 }, (args) => run(() => markFilesScanned(db, args)));
 
 server.registerTool("reset_files", {
-  description: "Return completed scan files to pending and clear their assignee for another scan. A recorded path takes precedence over its current symlink target. Supply actor_id and request_id to recover an uncertain retry without clearing a later completion. Use a new request_id for a new reset. Without a key, delayed retries can reset later work.",
+  description: "Return completed scan files to pending and clear their assignee for another scan. Pass each path as it was given to add_files. Supply actor_id and request_id to recover an uncertain retry without clearing a later completion. Use a new request_id for a new reset. Without a key, delayed retries can reset later work.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
@@ -1454,7 +1454,7 @@ server.registerTool("release_queue_item", {
 }, args => run(() => releaseQueueItem(db, args)));
 
 server.registerTool("park_queue_item", {
-  description: "Remove a waiting queue item from selection without losing its enqueue position. Requires the current queue revision and a reason; reserved and done items cannot be parked. Set include_data=false to park without reading optional payload data, including malformed stored JSON. Parked work still blocks ledger closure.",
+  description: "Remove a waiting queue item from selection without losing its enqueue position. Requires a reason and the current queue revision (queue.revision from list_queue_items); reserved and done items cannot be parked. Set include_data=false to park without reading optional payload data, including malformed stored JSON. Parked work still blocks ledger closure.",
   inputSchema: z.strictObject({ queue_id: nonBlank, item_id: storedWorkId, expected_queue_revision: expectedRevision, actor_id: actor, reason: nonBlank,
     include_data: z.boolean().optional().describe("Default true. False omits optional data from the response and does not read or parse it; the stored data remains unchanged.") }),
   outputSchema: z.strictObject({ queue: queueRecordOutput, item: queueItemOutput, changed: z.literal(true) }),
@@ -1462,7 +1462,7 @@ server.registerTool("park_queue_item", {
 }, args => run(() => parkQueueItem(db, args)));
 
 server.registerTool("resume_queue_item", {
-  description: "Return a parked queue item to waiting at its original enqueue position. Requires the current queue revision. Keeps its last parking reason and attribution for inspection; creates no reservation or automatic schedule.",
+  description: "Return a parked queue item to waiting at its original enqueue position. Requires the current queue revision (queue.revision from list_queue_items). Keeps its last parking reason and attribution for inspection; creates no reservation or automatic schedule.",
   inputSchema: z.strictObject({ queue_id: nonBlank, item_id: storedWorkId, expected_queue_revision: expectedRevision, actor_id: actor }),
   outputSchema: z.strictObject({ queue: queueRecordOutput, item: queueItemOutput, changed: z.literal(true) }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -1744,7 +1744,7 @@ server.registerTool("list_bug_changes", {
 }, (args) => run(() => listBugChanges(db, args)));
 
 server.registerTool("summarize_ledgers", {
-  description: "Get combined bug counts for all or selected ledgers. Use counts.actionable_open for remaining bug work. Optional since adds filing, closure and reopening event totals; change_cursor starts subsequent monitoring with list_bug_changes.",
+  description: "Get combined bug counts for all or selected ledgers. Use counts.actionable_open for remaining bug work. Pass since to also count how many bugs were filed, closed and reopened from that time on. The response always contains change_cursor; pass it to list_bug_changes to watch for later changes.",
   inputSchema: z.strictObject({ ledger_ids: ledgerSelection, since: zonedTimestamp.optional().describe("Inclusive event-interval start. ISO 8601 with seconds, timezone and at most millisecond precision. Omission returns interval=null.") }),
   outputSchema: z.strictObject({
     as_of: z.string(), ledger_count: z.number().int().min(0),
@@ -1770,7 +1770,7 @@ server.registerTool("summarize_ledgers", {
 }, (args) => run(() => summarizeLedgers(db, args)));
 
 server.registerTool("search_bugs", {
-  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. Filter open or closed matches with status. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
+  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection,
     bug_id: bugId.optional().describe("Exact current bug ID. Returns every matching legacy short ID in the selected ledgers, or the matching full prefixed ID. Does not search prose or historical aliases."),
@@ -1847,7 +1847,7 @@ const draftSimilarMatch = similarMatch.safeExtend({ preview: z.strictObject({
   code_path: z.string().max(400), failure: z.string().max(400),
 }).optional().describe("Optional stored prose prefixes, at most 400 UTF-16 units each; omitted before identity stubs when the byte budget is tight.") });
 server.registerTool("find_similar_to_draft", {
-  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers and pass them to search_bugs. Creates no report. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. A match is only a candidate: read it before deciding that it is the same bug.",
+  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers and pass them to search_bugs. Creates no report. mode=location finds reports on the same lines, however they are worded. mode=title finds only titles that share words, so an empty result there does not mean the bug is new. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. A match is only a candidate: read it before deciding that it is the same bug.",
   inputSchema: z.strictObject({ ledger_id: nonBlank.describe("Existing context ledger determines the original project_key and repository; linked project membership does not expand the search."), title: nonBlank.optional(),
     locations: z.array(lineLocation).min(1).max(1000).optional().describe("Resolved positive line ranges for location mode; snippets are not accepted. Absolute or repository-relative paths are compared using physical path identity, without reading file contents."),
     mode: lenientEnum(["title", "location"]).optional().describe("Default title requires title. location requires locations. Only the selected signal is used."),

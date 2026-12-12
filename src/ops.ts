@@ -3111,7 +3111,7 @@ export function moveListItem(db: Db, args: {
     const anchor = anchorId !== undefined ? getWorkItem(db,anchorId) : undefined;
     const target = getList(db,args.target_list_id);
     if (target.ledger_id !== item.ledger_id) {
-      throw new LedgerError("Items cannot move across ledgers.", { code: "LIST_CROSS_LEDGER_MOVE", field: "target_list_id" });
+      throw new LedgerError("move_list_item works only within one ledger. To move this item to a list in another ledger, use move_item_across_ledgers.", { code: "LIST_CROSS_LEDGER_MOVE", field: "target_list_id" });
     }
     if (anchor && anchor.list_id !== target.id) {
       throw new LedgerError("The anchor does not belong to target_list_id.", { code: "LIST_ANCHOR_MISMATCH", field: "target_list_id" });
