@@ -217,19 +217,19 @@ describe("MCP input strictness", () => {
       arguments: {},
     });
     expect(response.result.isError).not.toBe(true);
-    expect(response.result.structuredContent.guide).toContain("LEDGER MCP 0.2");
+    expect(response.result.structuredContent.guide).toContain("LEDGER MCP");
     expect(response.result.structuredContent.guide).toContain("structuredContent");
     expect(response.result.structuredContent.guide).toContain("report_bug, append_bug_note, append_ledger_note and add_attachment accept optional request_id");
     expect(response.result.structuredContent.guide).toContain("exact historical result even after later changes or closure");
     expect(response.result.structuredContent.guide).toContain("REQUEST_ID_CONFLICT");
-    expect(response.result.structuredContent.guide).toContain("Omitted keys retain additive writes");
-    expect(response.result.structuredContent.guide).toContain("uncertain unkeyed call");
+    expect(response.result.structuredContent.guide).toContain("Without a key, sending the call again repeats the write and stores a duplicate");
+    expect(response.result.structuredContent.guide).toContain("check what is stored before you resend");
     expect(response.result.structuredContent.guide).toContain("expected_revision");
     expect(response.result.structuredContent.guide).toContain("next_cursor");
     expect(response.result.structuredContent.guide).toContain("snippet");
     expect(response.result.structuredContent.guide).toContain("BUG_NOT_FOUND");
     expect(response.result.structuredContent.guide).toContain("REVISION_CONFLICT");
-    expect(response.result.structuredContent.guide).toContain("find_duplicate_candidates");
+    expect(response.result.structuredContent.guide).toContain("find_overlapping_bugs");
     expect(response.result.structuredContent.guide).toContain("correct_bug");
     expect(response.result.structuredContent.guide).toContain("get_list_tree");
     expect(response.result.structuredContent.guide).toContain("get_list_item");
@@ -1126,7 +1126,7 @@ describe("MCP input strictness", () => {
     expect(fetched.bugs[0]).toMatchObject({ resolution: "already_fixed", commit_hash: "deadbeef" });
   });
 
-  it("find_similar_bugs clusters similar titles through the MCP boundary", async () => {
+  it("find_similar_titles clusters similar titles through the MCP boundary", async () => {
     const created = expectStructuredSuccess(await rpc("tools/call", {
       name: "create_ledger", arguments: { project_key: "test_project", repo_path: project, name: "run" },
     }));
@@ -1144,7 +1144,7 @@ describe("MCP input strictness", () => {
     const a = expectStructuredSuccess(await report("session expired returns 200 instead of 401")).bug_id;
     const b = expectStructuredSuccess(await report("session expired returns 200 not 401")).bug_id;
     const res = expectStructuredSuccess(await rpc("tools/call", {
-      name: "find_similar_bugs", arguments: { ledger_id: created.ledger_id },
+      name: "find_similar_titles", arguments: { ledger_id: created.ledger_id },
     }));
     expect(res.total_pairs).toBe(1);
     expect(res.pairs[0].bugs.map((x: { bug_id: string }) => x.bug_id).sort()).toEqual([a, b].sort());

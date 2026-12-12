@@ -222,11 +222,11 @@ matching relative names in different repositories do not establish a shared file
 `get_compact_bugs` accepts 1-100 known bug references across one or more ledgers.
 Split larger inputs into batches of at most 100; keep each batch's ordered
 references and fields unchanged when following its cursor. A larger byte budget
-does not increase that input-count limit. Use `get_bugs_by_reference` for full
+does not increase that input-count limit. Use `get_bugs_across_ledgers` for full
 report bodies from mixed ledgers.
 
 For stored-only bug reads, use `get_bugs` with both `include_excerpts:false` and
-`check_files:false`. `get_bugs_by_reference` supports the same flags. Omitting
+`check_files:false`. `get_bugs_across_ledgers` supports the same flags. Omitting
 excerpts alone still permits current-file reads and hashes. Work-list reads
 support `include_data:false` to omit their structured data payloads.
 

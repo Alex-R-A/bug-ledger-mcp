@@ -758,7 +758,7 @@ describe("verdict axis", () => {
     } catch (e) {
       const err = e as LedgerError;
       expect(err.code).toBe("VERDICT_ALREADY_SET");
-      expect(err.message).toBe('Verdict is already "confirmed", set by unknown at unknown. Record disagreement with append_bug_note.');
+      expect(err.message).toBe('Verdict is already "confirmed", set by unknown at unknown. To replace a wrong verdict, use correct_bug; to record disagreement without changing it, use append_bug_note.');
     }
   });
 

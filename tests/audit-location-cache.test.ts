@@ -200,7 +200,7 @@ describe("bounded source body retention", () => {
       const bug = await sdkCall<{ bug_id: string }>("report_bug", reportArgs(next.ledger_id));
       references.push({ ledger_id: next.ledger_id, bug_id: bug.bug_id });
     }
-    const qualified = await sdkCall<{ bugs: ReadBug[]; omitted: unknown[] }>("get_bugs_by_reference", { references, max_chars: 250_000 });
+    const qualified = await sdkCall<{ bugs: ReadBug[]; omitted: unknown[] }>("get_bugs_across_ledgers", { references, max_chars: 250_000 });
     expect(qualified.bugs, stderr).toHaveLength(fileCount);
     expect(qualified.omitted).toEqual([]);
     for (const bug of qualified.bugs) expect(bug.locations[0]).toMatchObject({ drift: "unchanged", file_changed: false });

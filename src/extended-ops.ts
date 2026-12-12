@@ -186,7 +186,7 @@ export function setItemTags(db: Db, args: { item_id: string; list_id: string; ta
     const owner = list(db, row.list_id);
     requireOpenLedger(db, row.ledger_id, {});
     revision(owner.revision, args.expected_list_revision, "expected_list_revision");
-    if (row.kind !== "task") fail("Tag task leaves rather than structural nested-list entries.", "ITEM_NOT_TASK", "item_id");
+    if (row.kind !== "task") fail("Only tasks can have tags, and this item is a nested list. Tag the tasks inside it instead.", "ITEM_NOT_TASK", "item_id");
     const before = storedTags(row.tags, { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.id }), encoded = JSON.stringify(normalized), changed = JSON.stringify(before) !== encoded;
     if (changed) {
       // Older task records could exceed this limit. Unchanged sets remain valid,

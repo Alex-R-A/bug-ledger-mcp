@@ -100,7 +100,7 @@ function reference(db: Db, input: QueueReference): { kind: "bug" | "item"; id: s
   getLedger(db, input.ledger_id);
   const row = db.prepare("SELECT l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").get(input.record_id) as { ledger_id: string } | undefined;
   if (!row) fail("The referenced list item does not exist.", "ITEM_NOT_FOUND", "reference.record_id");
-  if (row.ledger_id !== input.ledger_id) throw new LedgerError("The item belongs to another ledger. Read get_list_item before enqueueing its current address.", {
+  if (row.ledger_id !== input.ledger_id) throw new LedgerError("The item belongs to another ledger. Call get_list_item for its current ledger_id, then enqueue it with that ledger_id.", {
     code: "ITEM_WRONG_LEDGER", field: "reference.ledger_id", retry: "after_refresh", extra: { current_ledger_id: row.ledger_id },
   });
   return { kind: "item", id: input.record_id, ledger_id: input.ledger_id };
@@ -264,7 +264,7 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
     const owner = queue(db, args.queue_id);
     const claim = db.prepare("SELECT * FROM queue_claims WHERE id=? AND queue_id=? AND item_id=?").get(args.reservation_token, owner.id, args.item_id) as ClaimRow | undefined;
     if (!claim) fail("This reservation does not belong to this queue item. Read list_queue_items for its current reservation.", "CLAIM_NOT_FOUND", "reservation_token");
-    if (!release && claim.actor_id !== args.actor_id) fail("Only the reserving actor can finish this entry. Release abandoned work before another actor takes it.", "CLAIM_OWNER_MISMATCH", "actor_id");
+    if (!release && claim.actor_id !== args.actor_id) fail("Only the actor that reserved this entry can finish it. If that worker has stopped, read the reservation token from list_queue_items, call release_queue_item with it, then take_queue_item.", "CLAIM_OWNER_MISMATCH", "actor_id");
     const current = item(db, args.item_id), desired = release ? "released" : "done";
     if (current.queue_id !== owner.id) throw new LedgerError("The reservation and item belong to different queues. Inspect their stored ownership.", {
       code: "INVALID_STORED_DATA", field: "item_id", retry: "manual_decision",

@@ -155,7 +155,7 @@ describe("exact legacy work IDs through MCP", () => {
     list("L-destination", "destination", other); await connect();
     const current = await call<ItemRead>("get_list_item", { item_id: "" });
     const target = await call<ItemPage>("list_items", { list_id: "L-destination" });
-    await call("move_task", { item_id: "", source_list_id: "", target_list_id: "L-destination",
+    await call("move_item_across_ledgers", { item_id: "", source_list_id: "", target_list_id: "L-destination",
       expected_source_revision: current.list_revision, expected_target_revision: target.list.revision, actor_id: actor });
     expect(await call<ItemRead>("get_list_item", { item_id: "" })).toMatchObject({ ledger_id: other, item: { item_id: "", list_id: "L-destination", data: { programme: "legacy payload" } } });
     const history = await call<History>("list_work_history", { ledger_id: ledger, item_id: "" });
@@ -183,7 +183,7 @@ describe("exact legacy work IDs through MCP", () => {
     const leafBefore = db.prepare("SELECT id,list_id,content,data_json FROM list_items WHERE id='I-leaf'").get();
     const current = await call<ItemRead>("get_list_item", { item_id: "" });
     const destination = await call<ItemPage>("list_items", { list_id: "L-destination" });
-    await call("move_task", { item_id: "", source_list_id: "L-root", target_list_id: "L-destination",
+    await call("move_item_across_ledgers", { item_id: "", source_list_id: "L-root", target_list_id: "L-destination",
       expected_source_revision: current.list_revision, expected_target_revision: destination.list.revision, actor_id: actor });
     expect(db.prepare("SELECT ledger_id,parent_item_id FROM lists WHERE id=''").get()).toEqual({ ledger_id: other, parent_item_id: "" });
     expect(db.prepare("SELECT id,list_id,content,data_json FROM list_items WHERE id='I-leaf'").get()).toEqual(leafBefore);

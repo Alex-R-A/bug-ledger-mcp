@@ -64,7 +64,7 @@ async function connect(preload?: string) {
 }
 
 async function read(references: Reference[], options: Record<string, unknown> = {}): Promise<Batch> {
-  const result = await client!.callTool({ name: "get_bugs_by_reference", arguments: { references, ...options } });
+  const result = await client!.callTool({ name: "get_bugs_across_ledgers", arguments: { references, ...options } });
   expect(result.isError, JSON.stringify(result)).not.toBe(true);
   expect(result.structuredContent).toBeDefined();
   const batch = result.structuredContent as Batch;
@@ -84,7 +84,7 @@ function reference(record: Reference): Reference { return { ledger_id: record.le
 describe("qualified cross-ledger full bug reads through the real SDK", () => {
   it("returns two different B-001 records with full manager fields and a missing-reference error", async () => {
     expect(first.bug_id).toBe("B-001"); expect(second.bug_id).toBe("B-001");
-    const tools = await connect(), tool = tools.tools.find(entry => entry.name === "get_bugs_by_reference");
+    const tools = await connect(), tool = tools.tools.find(entry => entry.name === "get_bugs_across_ledgers");
     expect(tool).toBeDefined(); expect(tool!.outputSchema).toBeDefined();
     expect(tool!.inputSchema.properties).toHaveProperty("references");
     expect(tool!.inputSchema.properties).toHaveProperty("check_files");
@@ -157,7 +157,7 @@ describe("qualified cross-ledger full bug reads through the real SDK", () => {
       { references: [{ bug_id: "B-001" }] }, { references: [{ ledger_id: a, bug_id: "not-a-bug" }] },
       { references: [first], max_chars: 999 }, { references: [first], check_files: "false" },
     ]) {
-      const result = await client!.callTool({ name: "get_bugs_by_reference", arguments: args });
+      const result = await client!.callTool({ name: "get_bugs_across_ledgers", arguments: args });
       expect(result.isError).toBe(true); expect(result.structuredContent).toBeUndefined();
     }
   });
@@ -166,7 +166,7 @@ describe("qualified cross-ledger full bug reads through the real SDK", () => {
     await connect();
     db.prepare("UPDATE bugs SET reproduction=? WHERE ledger_id=? AND seq=1").run('{"PRIVATE_BROKEN_REPRODUCTION":', b);
     const before = db.serialize();
-    const result = await client!.callTool({ name: "get_bugs_by_reference", arguments: { references: [first, second], check_files: false } });
+    const result = await client!.callTool({ name: "get_bugs_across_ledgers", arguments: { references: [first, second], check_files: false } });
     expect(failure(result)).toMatchObject({ code: "INVALID_JSON", field: "reproduction", ...second });
     expect(JSON.stringify(result)).not.toContain("PRIVATE_BROKEN_REPRODUCTION"); expect(db.serialize()).toEqual(before);
   });
@@ -175,7 +175,7 @@ describe("qualified cross-ledger full bug reads through the real SDK", () => {
     await connect();
     db.exec("DROP TABLE bug_notes");
     const before = db.serialize();
-    const result = await client!.callTool({ name: "get_bugs_by_reference", arguments: { references: [first, second], check_files: false } });
+    const result = await client!.callTool({ name: "get_bugs_across_ledgers", arguments: { references: [first, second], check_files: false } });
     expect(failure(result)).toMatchObject({ code: "SQLITE_ERROR", retry: "never" });
     expect(db.serialize()).toEqual(before);
   });
@@ -218,7 +218,7 @@ wrap(fs.realpathSync,'native'); syncBuiltinESMExports();
     }
     expect(readFileSync(log, "utf8")).toBe(""); expect(db.serialize()).toEqual(before);
     // Positive control: the same hooks observe a default read, proving the guard is live.
-    await client!.callTool({ name: "get_bugs_by_reference", arguments: { references: [first] } });
+    await client!.callTool({ name: "get_bugs_across_ledgers", arguments: { references: [first] } });
     expect(readFileSync(log, "utf8")).not.toBe("");
     rmSync(marker); writeFileSync(join(project, "app.ts"), "changed fixture line\nsecond fixture line\n");
     const checked = await read([first]);

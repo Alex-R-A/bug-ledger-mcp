@@ -259,7 +259,7 @@ function resultBudget(value: unknown): number {
   if (value === undefined) return MCP_FEEDBACK_MAX_BYTES;
   return integer(value, "max_bytes", 1, MCP_FEEDBACK_MAX_RESULT_BYTES);
 }
-function tooSmall(): never { return fail("max_bytes cannot fit a feedback page with progress.", "BUDGET_TOO_SMALL", "max_bytes"); }
+function tooSmall(): never { return fail("max_bytes is too small to return even one record. Increase max_bytes.", "BUDGET_TOO_SMALL", "max_bytes"); }
 
 /** List summaries never select or parse report bodies, steps, context, or history. */
 export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeedbackPage {

@@ -95,7 +95,7 @@ describe("retry receipts and task owner guards", () => {
     expect(await call(first, "assign_lists", assignment)).toMatchObject({ assigned: 1 });
     const sourceItem = await item(child.item_id);
     const targetList = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
-    await call(second, "move_task", { item_id: child.item_id, source_list_id: source, target_list_id: target,
+    await call(second, "move_item_across_ledgers", { item_id: child.item_id, source_list_id: source, target_list_id: target,
       expected_source_revision: sourceItem.list_revision, expected_target_revision: targetList.list.revision, actor_id: "second" });
     const moved = await call<{ list: { revision: number } }>(second, "list_items", { list_id: child.child_list_id });
     await call(second, "assign_lists", { list_ids: [child.child_list_id], assigned_to: "target-worker", actor_id: "second",
@@ -227,7 +227,7 @@ describe("retry receipts and task owner guards", () => {
     const source = await list(a, "source"), target = await list(b, "target"), created = await task(source, "work");
     const before = await item(created.item_id);
     const destination = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
-    await call(second, "move_task", { item_id: created.item_id, source_list_id: source, target_list_id: target,
+    await call(second, "move_item_across_ledgers", { item_id: created.item_id, source_list_id: source, target_list_id: target,
       expected_source_revision: before.list_revision, expected_target_revision: destination.list.revision, actor_id: "second" });
     const expected_owner = { list_id: source, list_revision: before.list_revision };
     expect(await error(first, "remove_list_item", { item_id: created.item_id, actor_id: "first", expected_owner })).toMatchObject({ code: "ITEM_MOVED" });
@@ -276,7 +276,7 @@ describe("retry receipts and task owner guards", () => {
     const x = await task(one, "first"), y = await task(two, "second");
     const beforeX = await item(x.item_id), beforeY = await item(y.item_id);
     const destination = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
-    await call(second, "move_task", { item_id: y.item_id, source_list_id: two, target_list_id: target,
+    await call(second, "move_item_across_ledgers", { item_id: y.item_id, source_list_id: two, target_list_id: target,
       expected_source_revision: beforeY.list_revision, expected_target_revision: destination.list.revision, actor_id: "second" });
     const expected_items = [
       { item_id: x.item_id, list_id: one, list_revision: beforeX.list_revision },
@@ -298,7 +298,7 @@ describe("retry receipts and task owner guards", () => {
     const nestedTask = await task(container.child_list_id, "inside");
     const before = await item(nestedTask.item_id), sourceItem = await item(container.item_id);
     const destination = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
-    await call(second, "move_task", { item_id: container.item_id, source_list_id: source, target_list_id: target,
+    await call(second, "move_item_across_ledgers", { item_id: container.item_id, source_list_id: source, target_list_id: target,
       expected_source_revision: sourceItem.list_revision, expected_target_revision: destination.list.revision, actor_id: "second" });
     expect(await error(first, "remove_list_item", { item_id: nestedTask.item_id, actor_id: "first",
       expected_owner: { list_id: before.item.list_id, list_revision: before.list_revision } })).toMatchObject({ code: "REVISION_CONFLICT" });
@@ -314,7 +314,7 @@ describe("retry receipts and task owner guards", () => {
     const tree = await call<{ entries: Array<{ list: { revision: number; parent_list_id: string | null } }> }>(
       first, "get_list_tree", { ledger_id: a, root_list_id: child.child_list_id });
     const sourceItem = await item(child.item_id), targetList = await call<{ list: { revision: number } }>(second, "list_items", { list_id: target });
-    await call(second, "move_task", { item_id: child.item_id, source_list_id: source, target_list_id: target,
+    await call(second, "move_item_across_ledgers", { item_id: child.item_id, source_list_id: source, target_list_id: target,
       expected_source_revision: sourceItem.list_revision, expected_target_revision: targetList.list.revision, actor_id: "second" });
     const expected_owner = { ledger_id: a, parent_list_id: tree.entries[0].list.parent_list_id, list_revision: tree.entries[0].list.revision };
     expect(await error(first, "remove_list", { list_id: child.child_list_id, actor_id: "first", expected_owner })).toMatchObject({ code: "LIST_MOVED" });

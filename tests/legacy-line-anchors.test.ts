@@ -95,8 +95,8 @@ describe("legacy duplicate anchors", () => {
       env: { ...Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)), HOME: work, LEDGER_DB: database } });
     transport.stderr?.on("data", () => {}); await client.connect(transport);
     const inventory = await client.listTools();
-    expect(inventory.tools.find(tool => tool.name === "find_duplicate_candidates")?.description).toContain("Invalid legacy line ranges are excluded");
-    const result = await client.callTool({ name: "find_duplicate_candidates", arguments: { ledger_id: ledgerId, include_additional: true } });
+    expect(inventory.tools.find(tool => tool.name === "find_overlapping_bugs")?.description).toContain("Invalid legacy line ranges are excluded");
+    const result = await client.callTool({ name: "find_overlapping_bugs", arguments: { ledger_id: ledgerId, include_additional: true } });
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({ total_clusters: 1, returned: 1, clusters: [{
       line_span: { start: 1, end: 2 }, members_total: 3, bugs: [...valid, zero].map(bug_id => ({ bug_id })),

@@ -45,7 +45,7 @@ function trace() {
   return { reads, writes, restore: () => { db.prepare = original; } };
 }
 
-describe("move_task avoids redundant work", () => {
+describe("move_item_across_ledgers avoids redundant work", () => {
   it("moves a canonical tail with one position write and retains exact list order and revisions", () => {
     const source = list(), target = list(); const sourceIds = [task(source), task(source), task(source)], targetIds = [task(target), task(target)];
     const args = request(sourceIds[2], source, target), queries = trace();

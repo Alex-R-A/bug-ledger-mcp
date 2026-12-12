@@ -565,7 +565,7 @@ describe("compound read snapshots", () => {
   });
 });
 
-describe("find_duplicate_candidates", () => {
+describe("find_overlapping_bugs", () => {
   function addAt(l: string, file: string, start: number, end: number, over: Record<string, unknown> = {}): string {
     return addBug(db, {
       ledger_id: l, location: { path: file, start_line: start, end_line: end }, ...BUG_FIELDS, ...over,
@@ -861,7 +861,7 @@ describe("find_duplicate_candidates", () => {
   });
 });
 
-describe("find_similar_bugs", () => {
+describe("find_similar_titles", () => {
   it("pairs bugs with similar titles regardless of file or line", () => {
     const l = makeLedger();
     // Same defect, two finders, different files and lines: line-overlap dedup misses these.

@@ -471,7 +471,7 @@ export function dedupeLocationAnchors<T extends LocationAnchorInput>(locs: T[]):
     const metadataOnly = "start_line" in loc && loc.metadata_only === true;
     const previous = seen.get(key);
     if (previous !== undefined) {
-      if (previous !== metadataOnly) throw new LedgerError("Use one capture mode for each submitted path and range.", {
+      if (previous !== metadataOnly) throw new LedgerError("The same path and line range was submitted both with and without metadata_only=true. Submit it once.", {
         code: "LOCATION_CAPTURE_CONFLICT", field: "location",
       });
       return false;
@@ -514,7 +514,7 @@ export function dedupeLocations<T extends Pick<CapturedLocation, "path" | "start
     const key = locationRangeKey(location), metadataOnly = location.metadata_only === true;
     const previous = seen.get(key);
     if (previous !== undefined) {
-      if (previous !== metadataOnly) throw new LedgerError("Use one capture mode for each resolved file and line range.", {
+      if (previous !== metadataOnly) throw new LedgerError("Two submitted locations point to the same file and line range, one with metadata_only=true and one without. Submit only one of them.", {
         code: "LOCATION_CAPTURE_CONFLICT", field: "location",
         extra: { path: location.path, start_line: location.start_line, end_line: location.end_line,
           ...(location.location_index === undefined ? {} : { location_index: location.location_index }) },

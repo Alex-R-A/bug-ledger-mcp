@@ -85,7 +85,7 @@ describe("extended MCP tools through the real SDK", () => {
     const nested = await call<{ item_id: string; child_list_id: string }>("add_list_item", { list_id: from.list_id, kind: "list", content: "empty child", actor_id: actor });
     const current = await call<Item>("get_list_item", { item_id: nested.item_id });
     const destination = await call<{ list: { revision: number } }>("list_items", { list_id: to.list_id });
-    await call("move_task", { item_id: nested.item_id, source_list_id: from.list_id, target_list_id: to.list_id,
+    await call("move_item_across_ledgers", { item_id: nested.item_id, source_list_id: from.list_id, target_list_id: to.list_id,
       expected_source_revision: current.list_revision, expected_target_revision: destination.list.revision, actor_id: actor });
     for (const [ledger_id, event_type] of [[source.ledger_id, "moved_out"], [target.ledger_id, "moved_in"]] as const) {
       const history = await call<{ events: Record<string, unknown>[] }>("list_work_history", { ledger_id, list_id: nested.child_list_id });
@@ -98,7 +98,7 @@ describe("extended MCP tools through the real SDK", () => {
     const c = await connect();
     const inventory = await c.listTools();
     const tools = new Map(inventory.tools.map(tool => [tool.name, tool]));
-    for (const name of ["move_bug", "move_task", "add_related_link", "list_related_links", "remove_related_link", "append_ledger_note", "list_ledger_notes", "set_item_tags", "search_tasks", "tag_cloud"]) expect(tools.has(name), name).toBe(true);
+    for (const name of ["move_bug", "move_item_across_ledgers", "add_related_link", "list_related_links", "remove_related_link", "append_ledger_note", "list_ledger_notes", "set_item_tags", "search_tasks", "tag_cloud"]) expect(tools.has(name), name).toBe(true);
     expect(tools.get("how_to_use_this_mcp")!.description).toContain("structuredContent.guide");
     expect(tools.get("list_items")!.description).toMatch(/Default status=all.*hides nested-list/s);
     expect(JSON.stringify(tools.get("create_ledger")!.inputSchema)).toContain("bug-agnostic");
@@ -128,11 +128,11 @@ describe("extended MCP tools through the real SDK", () => {
     const repeated = await call<Link>("add_related_link", { left: { kind: "item", ledger_id: source.ledger_id, record_id: task.item_id }, right: { kind: "bug", ledger_id: source.ledger_id, record_id: bug.bug_id }, actor_id: actor });
     expect(repeated).toMatchObject({ link_id: link.link_id, created: false });
     const destination = await call<{ list: { revision: number } }>("list_items", { list_id: to.list_id });
-    await call("move_task", { item_id: task.item_id, source_list_id: from.list_id, target_list_id: to.list_id, expected_source_revision: tagged.list_revision, expected_target_revision: destination.list.revision, actor_id: actor });
+    await call("move_item_across_ledgers", { item_id: task.item_id, source_list_id: from.list_id, target_list_id: to.list_id, expected_source_revision: tagged.list_revision, expected_target_revision: destination.list.revision, actor_id: actor });
     const movedTask = await call<Item>("get_list_item", { item_id: task.item_id });
     expect(movedTask).toMatchObject({ ledger_id: target.ledger_id, item: { item_id: task.item_id, tags: ["api", "workflow"], data: { programme: "preserve task payload" } } });
     const third = await call<{ list_id: string }>("create_list", { ledger_id: target.ledger_id, actor_id: actor, name: "unintended third list" });
-    const staleMove = await rawError("move_task", { item_id: task.item_id, source_list_id: from.list_id, target_list_id: third.list_id, expected_source_revision: movedTask.list_revision, expected_target_revision: 1, actor_id: actor });
+    const staleMove = await rawError("move_item_across_ledgers", { item_id: task.item_id, source_list_id: from.list_id, target_list_id: third.list_id, expected_source_revision: movedTask.list_revision, expected_target_revision: 1, actor_id: actor });
     expect(staleMove).toMatchObject({ code: "ITEM_MOVED", current_list_id: to.list_id });
     const staleTags = await rawError("set_item_tags", { item_id: task.item_id, list_id: from.list_id, expected_list_revision: movedTask.list_revision, tags: ["must-not-apply"], actor_id: actor });
     expect(staleTags).toMatchObject({ code: "ITEM_MOVED", current_list_id: to.list_id });

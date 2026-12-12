@@ -108,7 +108,7 @@ describe("preserved partial bug attribution", () => {
       ledger_id: ledgerId, bug_ids: cases.map((_, index) => bugId(index)), check_files: false, include_excerpts: false });
     expect(result.bugs).toHaveLength(cases.length); expect(result.omitted).toEqual([]);
     result.bugs.forEach((record, index) => check(record, index));
-    const qualified = await call<{ bugs: BugRead[]; errors: unknown[]; omitted: unknown[] }>("get_bugs_by_reference", {
+    const qualified = await call<{ bugs: BugRead[]; errors: unknown[]; omitted: unknown[] }>("get_bugs_across_ledgers", {
       references: cases.map((_, index) => ({ ledger_id: ledgerId, bug_id: bugId(index) })), check_files: false, include_excerpts: false });
     expect(qualified.bugs).toHaveLength(cases.length); expect(qualified.errors).toEqual([]); expect(qualified.omitted).toEqual([]);
     qualified.bugs.forEach((record, index) => check(record, index));

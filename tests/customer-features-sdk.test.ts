@@ -134,7 +134,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
       .toMatchObject({ resolution: "fixed" });
   });
   it("ranks exact duplicate clusters ahead of rounded near matches", async () => {
-    const tool = (await client!.listTools()).tools.find(entry => entry.name === "find_duplicate_candidates");
+    const tool = (await client!.listTools()).tools.find(entry => entry.name === "find_overlapping_bugs");
     expect(JSON.stringify(tool?.outputSchema)).toContain("Ranking uses the unrounded score");
     writeFileSync(join(repo, "aaa.js"), "near\n"); writeFileSync(join(repo, "zzz.js"), "exact\n");
     const words = Array.from({ length: 200 }, (_, index) => `word${index}`).join(" ");
@@ -142,9 +142,9 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     await report(`${words} extra`, { location: { path: "aaa.js", start_line: 1 } });
     await report("red green blue", { location: { path: "zzz.js", start_line: 1 } });
     await report("red green blue", { location: { path: "zzz.js", start_line: 1 } });
-    const all = await call<{ clusters: { file: string; title_similarity: number }[] }>("find_duplicate_candidates", { ledger_id: ledger, top: 2 });
+    const all = await call<{ clusters: { file: string; title_similarity: number }[] }>("find_overlapping_bugs", { ledger_id: ledger, top: 2 });
     expect(all.clusters).toMatchObject([{ file: "zzz.js", title_similarity: 1 }, { file: "aaa.js", title_similarity: 1 }]);
-    expect(await call("find_duplicate_candidates", { ledger_id: ledger, top: 1 }))
+    expect(await call("find_overlapping_bugs", { ledger_id: ledger, top: 1 }))
       .toMatchObject({ clusters: [{ file: "zzz.js", title_similarity: 1 }] });
   });
 
@@ -169,7 +169,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const second = await report(decomposed);
     expect(await call("find_similar_to_bug", { ...address(second), ledger_ids: [ledger], threshold: 1 }))
       .toMatchObject({ matches: [{ bug_id: original.bug_id, title: composed, score: 1 }] });
-    const similar = await call<{ pairs: { title_similarity: number; bugs: { bug_id: string }[] }[] }>("find_similar_bugs", {
+    const similar = await call<{ pairs: { title_similarity: number; bugs: { bug_id: string }[] }[] }>("find_similar_titles", {
       ledger_id: ledger, min_title_similarity: 1,
     });
     expect(similar.pairs).toContainEqual(expect.objectContaining({ title_similarity: 1,
@@ -409,9 +409,11 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const { tools } = await client!.listTools();
     expect(tools.some(tool => tool.name === "add_attachment_from_file")).toBe(false);
     const textUpload = tools.find(tool => tool.name === "add_attachment");
-    expect(textUpload?.description).toContain("mcp-call.mjs add_attachment --content-file");
-    expect(textUpload?.description).toContain("add_attachment_from_file when listed");
+    expect(textUpload?.description).toContain("how_to_use_this_mcp(section=limits)");
+    expect(textUpload?.description).not.toContain("add_attachment_from_file");
+    expect((await call<{ guide: string }>("how_to_use_this_mcp", { section: "limits" })).guide).toContain("mcp-call.mjs add_attachment --content-file");
     await connectClient(join(work, "missing-staging"));
+    expect((await client!.listTools()).tools.find(tool => tool.name === "add_attachment")?.description).toContain("use add_attachment_from_file");
     await failure("add_attachment_from_file", {
       ledger_id: ledger, actor_id: actor, name: "evidence.txt", path: "evidence.txt",
       expected_sha256: "0".repeat(64), request_id: "invalid-directory",
@@ -873,7 +875,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const input = (name: string) => tool(name).inputSchema as Schema;
     const filing = tool("report_bug").description!;
     for (const field of ["verdict", "verdict_rationale", "counter_evidence"]) expect(filing).toContain(field);
-    expect(filing).toContain("all three together"); expect(filing).toContain("pending"); expect(filing).toContain("128");
+    expect(filing).toContain("all three together"); expect(filing).toContain("pending"); expect(filing).toContain("request_id");
     expect(input("correct_bug").properties!.changes.description).toContain("When verdict is omitted or pending, omit both");
     expect(input("search_bugs").properties!.fields.description).toContain("Requires view=compact");
     expect(input("search_bugs").properties!.max_bytes.description).toContain("Requires view=compact");
@@ -888,8 +890,8 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(tool("add_attachment").description).toContain("128");
     expect(filing).toContain("find_similar_to_draft");
     expect(filing).toContain("original project_key");
-    expect(tool("find_similar_to_draft").description).toContain("First-class project links do not expand this scope");
-    expect(tool("find_similar_to_draft").description).toContain("list_project_ledgers and search_bugs");
+    expect(tool("find_similar_to_draft").description).toContain("does not search ledgers that are linked only through a project_id");
+    expect(tool("find_similar_to_draft").description).toContain("list_project_ledgers and pass them to search_bugs");
     expect(tool("get_bugs").description).toContain("check_files=false");
     expect(tool("get_bugs").description).toContain("bug_ids as an array, even for one bug");
     expect(tool("list_items").description).toContain("include_data=false");
@@ -908,7 +910,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(input("get_compact_bugs").properties!.references).toMatchObject({ minItems: 1, maxItems: 100 });
     expect(input("get_compact_bugs").properties!.references.description).toContain("batches of at most 100");
     expect(input("get_compact_bugs").properties!.references.description).toContain("unchanged ordered references and fields");
-    expect(tool("get_bugs_by_reference").description).toContain("For metadata such as resolution or assigned_to, use get_compact_bugs");
+    expect(tool("get_bugs_across_ledgers").description).toContain("For metadata such as resolution or assigned_to, use get_compact_bugs");
     const wrongList = await client!.callTool({ name: "list_items", arguments: { list_id: ledger } });
     expect(wrongList.isError).toBe(true);
     expect(JSON.stringify(wrongList.content)).toContain("LIST_NOT_FOUND"); expect(JSON.stringify(wrongList.content)).toContain("list_lists");
@@ -1008,7 +1010,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(await call("search_tasks", { ledger_ids: [ledger], completed_since: "2000-01-01T00:00:00Z" })).toMatchObject({ total: 1, returned: 1 });
     const guide = (await call<{ guide: string }>("how_to_use_this_mcp", {})).guide;
     expect(guide).toContain("severity_counts instead of fetching full reports");
-    expect(guide).toContain("completed_since and read total");
+    expect(guide).toContain("completed_since; the response's total field is the count");
     const tools = (await client!.listTools()).tools;
     expect(tools.find(tool => tool.name === "ledger_summary")?.description).toContain("severity_counts");
     expect(tools.find(tool => tool.name === "search_tasks")?.description).toContain("completed_since");

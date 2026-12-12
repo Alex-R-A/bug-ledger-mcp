@@ -108,7 +108,7 @@ describe("create and report, no idempotency layer", () => {
     const first = report(ledgerId);
     const second = report(ledgerId);
     // Identical args, two distinct bugs: deduplication is the job of
-    // find_duplicate_candidates + mark_duplicate, not the write path.
+    // find_overlapping_bugs + mark_duplicate, not the write path.
     expect(second.bug_id).not.toBe(first.bug_id);
     expect(bugCount()).toBe(2);
   });

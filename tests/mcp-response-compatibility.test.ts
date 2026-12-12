@@ -91,7 +91,7 @@ describe("response compatibility through the real SDK", () => {
   });
   it("gives text-only and structured readers identical successes without changing saved evidence or revisions", async () => {
     const guide = success<{ guide: string }>(await client!.callTool({ name: "how_to_use_this_mcp", arguments: {} }));
-    expect(guide.guide).toContain("LEDGER MCP 0.2");
+    expect(guide.guide).toContain("LEDGER MCP");
     const ledger = success<Ledger>(await client!.callTool({ name: "create_ledger", arguments: ledgerArgs() }));
     const args = reportArgs(ledger.ledger_id);
     const reported = success<ReportedBug>(await client!.callTool({ name: "report_bug", arguments: args }));

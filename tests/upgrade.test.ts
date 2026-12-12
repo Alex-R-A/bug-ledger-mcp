@@ -126,7 +126,7 @@ describe("schema-13 copy upgrade", () => {
     const options = { include_history: true, include_notes: false, include_excerpts: false, check_files: false };
     for (const [tool, args] of [
       ["get_bugs", { ...options, ledger_id: "L-legacy", bug_ids: ["B-001"] }],
-      ["get_bugs_by_reference", { ...options, references: [{ ledger_id: "L-legacy", bug_id: "B-001" }] }],
+      ["get_bugs_across_ledgers", { ...options, references: [{ ledger_id: "L-legacy", bug_id: "B-001" }] }],
     ] as const) {
       const history = call(tool, args).bugs[0].history;
       expect(history.filter(row => ["invalid-a", "invalid-z", "close-offset", "reopen-offset", "same-instant-first", "same-instant-second"].includes(row.actor)))

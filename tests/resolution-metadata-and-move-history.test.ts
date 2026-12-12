@@ -122,7 +122,7 @@ function guards(item_id: string, target_list_id: string) {
   const revision = (db.prepare("SELECT revision FROM lists WHERE id=?").get(target_list_id) as { revision: number }).revision;
   return { item_id, source_list_id: current.item.list_id as string, target_list_id, expected_source_revision: current.list_revision, expected_target_revision: revision, actor_id: "fixture" };
 }
-describe("move_task event addressing", () => {
+describe("move_item_across_ledgers event addressing", () => {
   it("uses destination-primary for same-ledger moves, matching move_list_item, and keeps both list filters", () => {
     const source = list("source"), target = list("target"), id = addListItem(db, { list_id: source, content: "task", actor_id: "fixture" }).item_id;
     const originalEvents = db.prepare("SELECT * FROM work_events ORDER BY id").all(); moveTask(db, guards(id, target));

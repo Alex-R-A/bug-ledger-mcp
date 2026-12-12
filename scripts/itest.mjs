@@ -119,9 +119,9 @@ try {
   const names = tools.result.tools.map((tool) => tool.name);
   const expectedTools = [
     "how_to_use_this_mcp", "server_info", "create_ledger", "find_ledgers", "ledger_summary",
-    "close_ledger", "reopen_ledger", "report_bug", "append_bug_locations", "list_bugs", "get_bugs", "read_bug_field", "read_bug_fields", "list_bug_notes", "read_bug_note", "get_bugs_by_reference", "get_compact_bugs", "verify_bug",
+    "close_ledger", "reopen_ledger", "report_bug", "append_bug_locations", "list_bugs", "get_bugs", "read_bug_field", "read_bug_fields", "list_bug_notes", "read_bug_note", "get_bugs_across_ledgers", "get_compact_bugs", "verify_bug",
     "mark_duplicate", "resolve_bug", "reopen_bug", "correct_bug", "append_bug_note", "hotspots",
-    "find_duplicate_candidates", "find_similar_bugs", "add_files", "mark_files_done", "reset_files",
+    "find_overlapping_bugs", "find_similar_titles", "add_files", "mark_files_done", "reset_files",
     "list_files", "create_list", "add_list_item", "move_list_item", "remove_list_item", "remove_list",
     "mark_list_items_done", "reopen_list_items", "list_items", "project_summary", "remaining_work",
     "create_project", "find_projects", "get_project", "update_project", "append_project_note", "list_project_notes",
@@ -131,7 +131,7 @@ try {
     "get_list_item", "read_list_item_field",
     "add_attachment", "list_attachments", "read_attachment", "set_bug_work", "list_bug_changes",
     "summarize_ledgers", "search_bugs", "find_cross_ledger_duplicates", "find_similar_to_bug", "find_similar_to_draft", "search_attachments",
-    "move_bug", "move_task", "add_bug_reference", "list_bug_references", "remove_bug_reference", "add_related_link", "list_related_links", "remove_related_link",
+    "move_bug", "move_item_across_ledgers", "add_bug_reference", "list_bug_references", "remove_bug_reference", "add_related_link", "list_related_links", "remove_related_link",
     "append_ledger_note", "list_ledger_notes", "set_item_tags", "search_tasks", "tag_cloud",
     "create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item", "list_queue_items",
   ];

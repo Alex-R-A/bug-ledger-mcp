@@ -205,7 +205,7 @@ describe("legacy absolute location identity", () => {
     expect(await success("hotspots", { ledger_id: a, group_by: "file" })).toMatchObject({ top: [{ file: "app.ts", bug_count: 2 }] });
     expect(await success("hotspots", { ledger_id: a, group_by: "file", include_additional: true })).toMatchObject({ top: [{ file: "app.ts", bug_count: 2 }] });
     expect(await success("hotspots", { ledger_id: a, group_by: "dir" })).toMatchObject({ top: [{ dir: ".", bug_count: 2 }] });
-    const clusters = await success<{ clusters: { file: string; bugs: { bug_id: string }[] }[] }>("find_duplicate_candidates", { ledger_id: a });
+    const clusters = await success<{ clusters: { file: string; bugs: { bug_id: string }[] }[] }>("find_overlapping_bugs", { ledger_id: a });
     expect(clusters.clusters).toHaveLength(1);
     expect(clusters.clusters[0].file).toBe("app.ts");
     expect(clusters.clusters[0].bugs.map(bug => bug.bug_id)).toEqual([first.bug_id, second.bug_id]);

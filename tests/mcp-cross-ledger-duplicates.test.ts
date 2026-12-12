@@ -92,7 +92,7 @@ describe("qualified duplicate assertions through the real SDK", () => {
     expect(await call("summarize_ledgers", { ledger_ids: [source.ledger_id] })).toMatchObject({ counts: { total: 1, actionable_open: 0 } });
     expect(await call("remaining_work", { ledger_id: source.ledger_id })).toMatchObject({ total: 0 });
     expect(await call("project_summary", { project_key: "sdk-global-duplicates" })).toMatchObject({ actionable_bugs: 1 });
-    const batch = await call<{ bugs: Bug[] }>("get_bugs_by_reference", { references: [source, target], check_files: false });
+    const batch = await call<{ bugs: Bug[] }>("get_bugs_across_ledgers", { references: [source, target], check_files: false });
     expect(batch.bugs.map(bug => bug.duplicate_of)).toEqual([target, null]);
   });
   it("checks current source and selected target revisions even for equivalent repeats", async () => {

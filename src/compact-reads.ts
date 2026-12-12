@@ -53,7 +53,7 @@ export function compactScope(value: unknown): string { return createHash("sha256
 export function validateCompactFields(value: readonly CompactBugField[] | undefined): CompactBugField[] {
   if (value === undefined) return [...DEFAULT_COMPACT_BUG_FIELDS];
   if (!Array.isArray(value) || value.length > COMPACT_BUG_FIELDS.length || Array.from(value).some(field => !COMPACT_BUG_FIELDS.includes(field))) {
-    throw new LedgerError("fields must contain only supported compact metadata fields.", { code: "INVALID_FIELDS", field: "fields", allowed: [...COMPACT_BUG_FIELDS] });
+    throw new LedgerError("fields contains an unsupported name. Use only the names listed in allowed.", { code: "INVALID_FIELDS", field: "fields", allowed: [...COMPACT_BUG_FIELDS] });
   }
   return COMPACT_BUG_FIELDS.filter(field => value.includes(field));
 }
@@ -195,7 +195,7 @@ export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
   });
   const pageBytes = makeCompactPageSizer("outcomes");
   const fits = (outcomes: CompactBugOutcome[], next: number): boolean => pageBytes(page(outcomes, next)) <= maxBytes;
-  const tooSmall = (): never => { throw new LedgerError("max_bytes cannot fit a compact page with progress.", { code: "BUDGET_TOO_SMALL", field: "max_bytes" }); };
+  const tooSmall = (): never => { throw new LedgerError("max_bytes is too small to return even one record. Increase max_bytes.", { code: "BUDGET_TOO_SMALL", field: "max_bytes" }); };
   const finish = (outcomes: CompactBugOutcome[], next: number): CompactBugPage => {
     const result = page(outcomes, next);
     if (compactJsonBytes(result) > maxBytes) tooSmall();

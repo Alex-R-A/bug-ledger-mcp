@@ -151,7 +151,7 @@ const cursorInput = z.string().max(MAX_CURSOR_CHARS, `Must not exceed ${MAX_CURS
 const storedWorkId = inputText.describe("Exact stored list/item ID. Preserve empty or whitespace-only legacy IDs literally; never trim.");
 const nullableNonBlank = nonBlank.nullable();
 const actor = nonBlank.describe("Stable caller-chosen agent identity label. Reuse across calls; independent reviewers should use distinct labels. Compared literally, not authenticated.");
-const writeRequestId = nonBlank.max(128).describe("Optional retry key, at most 128 UTF-16 code units, scoped to ledger and operation; for example research:unit-17:packet-03. Do not start with a NUL or spaces followed by a NUL. Reuse the same key, actor and arguments after an uncertain response to recover the original result, even after edits or closure. Use a new key for new work; conflicting reuse returns REQUEST_ID_CONFLICT. Omission retains additive writes.");
+const writeRequestId = nonBlank.max(128).describe("Optional retry key, at most 128 UTF-16 code units, scoped to ledger and operation; for example research:unit-17:packet-03. If the response is lost, send the same key, actor and arguments again to get the original result, even after edits or closure. Without a key, sending the call again repeats the write, which can store a duplicate or reverse a later change by someone else; check what is stored before you resend. Use a new key for new work; reusing a key with different arguments returns REQUEST_ID_CONFLICT.");
 const boundedJson = z.unknown().refine((value) => {
   try {
     const encoded = stringifyJsonValue(value, "value", true);
@@ -202,7 +202,7 @@ const outputResolution = z.enum(RESOLUTIONS);
 const actionableOutput = z.boolean().describe("True for an unresolved, unrefuted report without a duplicate classification. Follow a duplicate's canonical reference for any remaining bug work.");
 const selfVerifiedOutput = z.boolean().describe("True when verifier and reporter have the same recorded actor label. False includes missing attribution. Use full bug records for the actor labels.");
 const bugId = inputText.refine(isBugReference, 'Invalid bug id. Use the complete returned identifier, such as "B-REVIEW-OCT25-007"; legacy unprefixed IDs such as "B-007" remain valid for legacy bugs.').describe("Copy the complete server-returned bug ID, including its prefix. Pair it with the owning ledger_id; legacy short IDs are ledger-scoped.");
-const expectedRevision = z.number().int().min(1).describe("Latest revision of the bug or list being changed. On REVISION_CONFLICT, reread and reassess before retrying.");
+const expectedRevision = z.number().int().min(1).describe("Latest revision of the record being changed, from your most recent read of it. On REVISION_CONFLICT, reread and reassess before retrying.");
 
 const lineLocation = z.strictObject({
   path: nonBlank.describe("Source-file path, absolute or relative to this ledger's repo_path; must resolve inside that repository."),
@@ -350,31 +350,31 @@ const bugsOutput = z.strictObject({
   omitted: z.array(z.string()),
 });
 
-const HOW_TO = `LEDGER MCP 0.2 stores code-audit findings, tasks and evidence. It validates inputs and source anchors; verdicts are the caller's judgments, not independently proven facts.
+const HOW_TO = `LEDGER MCP stores code-audit findings, tasks and evidence. It validates inputs and source anchors; verdicts are the caller's judgments, not independently proven facts.
 
 CHOOSE THE SMALLEST READ
 - server_info: confirm the running build, schema and canonical database path.
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
-- ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
+- ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
 - remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, file/directory, status, date and work-field queries.
-- Use get_bugs for full records in one ledger. Pass ledger_id and a bug_ids array, even for one bug. Use get_bugs_by_reference across ledgers with a references array of {ledger_id, bug_id} and per-address lookup errors. Set check_files=false on either tool to skip current-file access.
-- read_bug_field: one stored field or selected note in hash-checked chunks. read_bug_fields: up to 32 selections of one bug in one snapshot with per-field errors and a total UTF-8 budget. Neither accesses current files.
+- Use get_bugs for full records in one ledger. Pass ledger_id and a bug_ids array, even for one bug. Use get_bugs_across_ledgers across ledgers with a references array of {ledger_id, bug_id} and per-address lookup errors. Set check_files=false on either tool to skip current-file access.
+- read_bug_field: one stored field, such as field_path=["smallest_safe_fix"], or one note, in chunks. read_bug_fields: up to 32 selections of one bug in one snapshot with per-field errors and a total UTF-8 budget. Neither accesses current files.
 - list_bug_notes: newest bug notes and stable note IDs, with optional text chunks. read_bug_note: continue a chunk or open one known note by ID.
 - Use get_compact_bugs for metadata on known addresses, preserving every input position. Use search_bugs with view="compact" to discover bugs within a strict byte budget. On either tool, fields=["resolution","actionable"] selects the current resolution and whether the bug is actionable. Each record already includes ledger_id, bug_id and revision. Use read_bug_fields for report text.
 - get_list_item: retrieve a known item directly, including its current owner and list_revision. read_list_item_field: one nested field, such as field_path=["data","programme"], in bounded chunks.
 - list_lists: discover containers. list_items: page one container's direct entries. Set include_data=false to omit stored data payloads. get_list_tree: inspect the hierarchy or one subtree.
-- search_tasks: query task leaves across ledgers. For tasks currently done since a time, use completed_since and read total; no need to page all completed tasks just to count them.
+- search_tasks: query task leaves across ledgers. For tasks currently done since a time, use completed_since; the response's total field is the count, so you need not page through the tasks.
 - list_queues: discover FIFO/LIFO queues. list_queue_items: inspect waiting, reserved, parked or finished entries without taking work.
 - list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots.
-- find_duplicate_candidates: same-ledger location-overlap clusters. find_similar_bugs: same-ledger title pairs. find_cross_ledger_duplicates: qualified pairs from different ledgers.
+- find_overlapping_bugs: same-ledger location-overlap clusters. find_similar_titles: same-ledger title pairs. find_cross_ledger_duplicates: qualified pairs from different ledgers.
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
-- find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. First-class project links do not expand this scope. For other linked ledgers, use list_project_ledgers and search_bugs with their ledger IDs. No bug is created; candidate scores are not proof of duplication.
-- add_bug_reference/list_bug_references: directed evidence references from a bug to another bug, including archived targets. Use related links for undirected associations between open records.
+- find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
+- add_bug_reference/list_bug_references: directed evidence references from a bug to another bug, including a bug in a closed ledger. Use add_related_link for undirected associations; it needs both ledgers open.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
-- Reuse a ledger when it already exists. project_key groups related repositories; create_ledger names must be unique within that project and repository. A name/prefix collision requires finding the existing ledger before deciding again.
+- Reuse a ledger when it already exists. project_key groups related repositories; create_ledger names must be unique within that project and repository. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.
 - bug_prefix identifies the audit, not a bug category: REVIEW-OCT25, not an API-only or GUI-only restriction. A ledger can hold every bug type; use tags for topics. Omission generates AUDIT-... .
 - Copy complete server-returned ledger, bug, list and item IDs. New bugs use B-<prefix>-<number>; legacy B-001-style IDs remain ledger-scoped. Do not invent or shorten IDs, predict the next bug number, or reuse a bug number with another ledger_id.
 - actor_id is a stable caller-chosen agent label. Independent reviewers should use distinct labels. self_verified compares actor strings literally; neither actor nor model labels authenticate identity or prove review independence.
@@ -382,7 +382,7 @@ IDENTITY AND SETUP
 - Existing list/item IDs are opaque. Preserve them exactly, including empty or whitespace-only legacy IDs; omission is different from an empty ID.
 
 REPORT, REVIEW AND RESOLVE
-- Search for an existing finding first. report_bug creates a separate report; repeated reports are not deduplicated on write. append_bug_note adds observations or disagreement without replacing the report or advancing its revision.
+- Search for an existing finding first. report_bug creates a separate report; repeated reports are not deduplicated on write. append_bug_note adds observations or disagreement without replacing the report or advancing its revision; the ledger must be open.
 - report_bug requires model attribution, title, concrete code_path, invariant, failure, reproduction, evidence, smallest_safe_fix, severity, confidence, categories and a source location. Use advertised enum values; free-form labels belong in tags.
 - append_bug_locations adds newly affected files/ranges or snippets to an existing bug with expected_revision. It preserves the original primary anchor, excerpts and hashes; duplicate ranges are no-ops. New hashes describe bytes captured when appending, not the original report time or a frozen checkout. Actor/time remain in history.
 - model states the reporting LLM's provider, model name and version as exposed by the harness. Do not invent identity/version details. Attribution is self-reported, not evidence that the finding is correct.
@@ -390,28 +390,28 @@ REPORT, REVIEW AND RESOLVE
 - A location is {path,start_line,end_line?} or {path,snippet}. Paths may be absolute or repository-relative, must resolve inside the physical repository, and lines are inclusive and 1-based. Omitted end_line selects one line.
 - Prefer exact unique snippets; a single-line whitespace-normalized fallback is supported. Missing/ambiguous matches return candidate_lines for re-anchoring. The report response echoes resolved locations, avoiding an extra detail read.
 - For a pending report, omit verdict, verdict_rationale and counter_evidence. To record an initial verdict, supply all three together; supplying any one requires the other two. Put concerns about an unreviewed finding in evidence or false_positive_risk instead. An initial verdict records the reporter as verifier, which is self-verification, not independent review.
-- verify_bug records confirmed, partial or refuted on a pending report. It does not rerun or prove the finding. Existing verdicts require correct_bug to replace; optional severity/categories corrections otherwise preserve reported classifications.
-- mark_duplicate identifies bug_id as repeating qualified canonical_bug_ref={ledger_id,bug_id}, including across ledgers. Supply expected_revision for the source and expected_target_revision for the selected target. The source ledger must be open; the target may be closed. Resolution stays unchanged; force cannot bypass cycles. Review candidate evidence first: overlapping lines or similar titles do not establish equivalence.
+- verify_bug records confirmed, partial or refuted on a pending report. It does not rerun or prove the finding. To replace a verdict that is already confirmed, partial or refuted, use correct_bug with changes.verdict. Severity and categories stay as reported unless you supply new ones.
+- mark_duplicate records that bug_id is a repeat of the bug in canonical_bug_ref={ledger_id,bug_id}, which may be in another ledger. To close the problem later, resolve the canonical bug; the duplicate needs no closing. Supply expected_revision for the source and expected_target_revision for the selected target. The source ledger must be open; the target may be closed. Resolution stays unchanged; force cannot bypass cycles. Review candidate evidence first: overlapping lines or similar titles do not establish equivalence.
 - Full duplicate_of and summary canonical_bug_ref identify the current terminal root with both ledger_id and bug_id. Equal local IDs in different ledgers identify different reports. Repeating an assertion with the same terminal root is a no-op that preserves the original direct target and its history.
-- Check actionable in search results or queue bug references before assigning work. Follow the canonical reference on duplicate reports and same-file filing hints. Use self_verified when interpreting search verdicts.
-- find_duplicate_candidates and find_similar_bugs always exclude already-marked duplicates. actionable_only=false adds refuted/resolved candidates but does not remove that exclusion. A connected overlap cluster need not overlap pairwise; its title_similarity is the maximum pairwise score.
+- Check actionable in search results or queue bug references before assigning work. If a bug is marked duplicate, work on the bug its canonical reference names. self_verified=true means the reporter judged their own report, so no one else has reviewed it.
+- find_overlapping_bugs and find_similar_titles always exclude already-marked duplicates. actionable_only=false adds refuted/resolved candidates but does not remove that exclusion. A connected overlap cluster need not overlap pairwise; its title_similarity is the maximum pairwise score.
 - Cross-ledger candidates include both addresses and, by default, resolved reports. mark_duplicate records equivalence across ledgers; related links record a broader association.
 - find_similar_to_bug includes duplicate-classified and, by default, resolved candidates, excluding only the seed itself. threshold defaults to 0.5, limit to 25, and canonical_ref identifies the qualified terminal duplicate root. Scores suggest review, not equivalence.
 
-- resolve_bug closes confirmed/partial canonical reports. fixed accepts optional commit_hash; already_fixed accepts optional commit_hash and resolution_reason; wont_fix requires resolution_reason and rejects commit_hash. Optional work_patch changes assigned_to, work_state or blocking_reason atomically under the same expected_revision and one revision increment; null clears and omitted fields remain.
-- reopen_bug returns closed work to open, clearing current resolution metadata while retaining verdict/history. Supply a reason.
+- resolve_bug closes confirmed or partial bugs that are not marked duplicate; a pending bug needs verify_bug first. fixed accepts optional commit_hash; already_fixed accepts optional commit_hash and resolution_reason; wont_fix requires resolution_reason and rejects commit_hash. Optional work_patch changes assigned_to, work_state or blocking_reason atomically under the same expected_revision and one revision increment; null clears and omitted fields remain.
+- reopen_bug returns a resolved bug to open, keeping its verdict and history and clearing its resolution. Supply a reason. The ledger must be open; if it is closed, call reopen_ledger first.
 - correct_bug patches existing fields, including title, evidence and bug tags, with expected_revision and override_reason. Supplied arrays replace sets; [] clears tags; permitted null values clear fields. Use dedicated lifecycle tools for ordinary transitions and notes for additive evidence.
-- correct_bug non-pending verdicts require verdict_rationale and counter_evidence in the same call. Resetting to pending forbids both and clears prior reasoning. changed reports logical field groups, not raw storage-column changes.
-- For correct_bug, changes.duplicate_of is a qualified target or null. A non-null target requires top-level expected_target_revision. That precondition is forbidden when clearing the target or changing only other fields. Endpoint revision checks do not freeze intermediate graph nodes or establish that the evidence judgments are correct.
-- set_bug_work records advisory assignment, work_state or blocking_reason without changing verdict/resolution. Omitted fields are preserved; null clears them. Assignment does not reserve work.
-- close_ledger refuses while actionable bugs, pending tasks or unfinished queue entries remain, then rejects ordinary writes. Optional file coverage does not block closure. reopen_ledger permits further work without reopening individual bugs/tasks.
+- correct_bug non-pending verdicts require verdict_rationale and counter_evidence in the same call. Resetting to pending forbids both and clears prior reasoning. The response's changed array names the fields that were changed.
+- For correct_bug, changes.duplicate_of is a qualified target or null. A non-null target requires top-level expected_target_revision. That precondition is forbidden when clearing the target or changing only other fields. The call is rejected if the target bug has changed since you read it.
+- set_bug_work records advisory assignment, work_state or blocking_reason without changing verdict/resolution. Omitted fields are preserved; null clears them. Assignment is only a label: any agent can still do the work. To give work to exactly one agent, use a queue and take_queue_item.
+- close_ledger refuses while actionable bugs, pending tasks or unfinished queue entries remain, then rejects writes such as new bugs, notes, tasks and resolutions. Files not yet scanned do not block closure; parked queue entries do. reopen_ledger allows writes again; its resolved bugs and finished tasks stay as they are.
 
 COUNTS, DATES AND MONITORING
 - Actionable bugs are open, unrefuted and not marked duplicate, including pending review. Refuting or marking duplicate does not itself close a bug.
-- list_bugs defaults to actionable_only=true. False removes that restriction while keeping other filters. Omitted actionable_only is disabled by contradictory verdict/resolution/duplicate filters; explicit true still wins.
-- search_bugs defaults to status=all. Its open filter means unresolved and can include refuted/duplicate reports. actionable_only=true requires open, unrefuted, nonduplicate reports; severity and verdict filters combine with AND in either view.
+- list_bugs defaults to actionable_only=true. A total of 0 can therefore hide other bugs; set actionable_only=false to list every bug. Filtering for refuted, resolved or duplicate bugs also switches the default off.
+- search_bugs defaults to status=all. status=open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true; severity and verdict filters combine with AND in either view.
 - summarize_ledgers.counts.open includes all unresolved reports; counts.actionable_open excludes refuted findings and duplicates. since adds historical event counts and closure_events_by_resolution, plus distinct_currently_closed for current-ledger members whose latest actual closure is in the interval. One bug may close/reopen repeatedly; event and distinct counts answer different questions. Check counts_complete and missing identity/history counts before treating distinct cohorts as complete.
-- list_bug_changes returns lifecycle changes and separate triage_changes for duplicate edits, refutations and moves between ledgers. Start from summarize_ledgers.change_cursor to see new activity in both streams. Triage entries explain edits that can change actionable totals; several edits can refer to the same bug.
+- list_bug_changes returns lifecycle changes and separate triage_changes for duplicate edits, refutations and moves between ledgers. To watch from now on, call summarize_ledgers, pass its change_cursor as cursor with the same ledger_ids, and save next_cursor after every poll. Triage entries explain edits that can change actionable totals; several edits can refer to the same bug.
 - For distinct bugs closed now since a timestamp, use search_bugs(status="closed", resolved_since=..., view="compact", fields=["resolution"]). total counts matching current bugs; page records only when their identities are needed.
 - Current totals follow current ownership. Interval events remain attributed to the ledger where they occurred, so a move can change selected totals without filing/closure events.
 - resolved_since selects bugs closed NOW whose latest actual closure meets the bound; later reopened bugs are excluded. completed_since similarly selects tasks done NOW. These conflict with status=open or status=pending respectively.
@@ -428,7 +428,7 @@ READ SIZE AND SOURCE CHECKS
 - search_tasks defaults include_resolution=true and include_data=false. For smaller discovery reads, set include_resolution=false. Optional max_bytes=1..1048576 bounds the complete UTF-8 result_data including cursor, without a mode gate or first-record overflow. Oversized tasks become identity stubs with truncated=true; read_list_item_field retrieves their omitted fields. Stubs advance next_cursor; BUDGET_TOO_SMALL requires a larger budget. Output options may change between pages; filters and matching membership must remain the same.
 - Compact exact reads never access source files or body/prose columns. Contextual lookup failures are bounded per-position codes; selected-data corruption and storage failures fail the whole call. Unselected JSON is not parsed. Cursor pages each have one database snapshot and may observe later writes.
 - Compact search matches prose and notes for query and canonicalizes paths for file or directory filters. Its cursor binds normalized filters, projection and matching membership. Returned metadata may change between pages. Oversized records retain qualified identity and revision, or return BUDGET_TOO_SMALL when those cannot fit. Use view="compact" with fields or max_bytes. The default summary includes actionable status, self-verification and any canonical duplicate reference.
-- get_bugs and get_bugs_by_reference accept at most 100 requested IDs/addresses and return each resolved bug once, in first-request order. Do not align returned records one-to-one with repeated input positions.
+- get_bugs and get_bugs_across_ledgers accept at most 100 requested IDs/addresses and return each resolved bug once, in first-request order. Do not align returned records one-to-one with repeated input positions.
 - Their max_chars is a soft budget over serialized bug records in UTF-16 units, minimum 1000/default 40000. Wrappers, omitted addresses, errors and transport are excluded. The first valid record may exceed the budget; re-request omitted tails.
 - Qualified reads never silently redirect moved addresses. Per-address lookup errors are still reported beyond the record budget. Invalid arguments, malformed stored values or storage failures fail the whole call.
 - include_history defaults false; stored notes/excerpts default true. check_files defaults true; false skips all current-file I/O and returns drift=unavailable and null current hashes/comparisons, meaning not checked. Omitting excerpts alone does not disable file checks.
@@ -441,7 +441,7 @@ READ SIZE AND SOURCE CHECKS
 - read_bug_field uses the same typed-value hash and UTF-16 offsets, with expected_hash required for offset>0. Select one note via field_path=["notes","0"] or ["notes","0","text"]; note_index is a snapshot-relative ordinal, not a durable ID. note_count helps select later notes. Whole-note arrays are not returned, and returned-text bounds do not bound hashing of the complete selected value.
 - Use list_bug_notes for newest notes and note IDs. It returns an empty list for a bug without notes. Set include_text=false for a small index; continue a chunk with read_bug_note(note_id, offset=next_offset, expected_hash=hash). New append_bug_note calls return note_id; exact retries of pre-upgrade writes can return the older response. A note ID remains the same after moving its bug.
 - search_bugs(bug_id=...) discovers exact current addresses, including repeated legacy short IDs. query still searches prose. Copy a qualified address from the matches before writing.
-- For a sanitized location set metadata_only=true alongside a path and positive line range. The path must resolve to a file inside the repository. The source file is not opened or hashed, and the line range is unverified. Use one capture mode per resolved file and range. Get the metadata_only flag in full bug records from get_bugs or get_bugs_by_reference. Search location summaries show coordinates only.
+- For a sanitized location set metadata_only=true alongside a path and positive line range. The path must resolve to a file inside the repository. The source file is not opened or hashed, and the line range is unverified. Use one capture mode per resolved file and range. Get the metadata_only flag in full bug records from get_bugs or get_bugs_across_ledgers. Search location summaries show coordinates only.
 - read_bug_fields limits paths to 16 segments and total max_bytes to 1..1048576, default 16384. Its strict UTF-8 budget includes identities, hashes, continuation and error markers. A successful read can fit only empty field markers: if non-null next_offset equals offset, increase max_bytes or request fewer selections instead of repeating unchanged. If one selection still cannot progress or fit at the maximum budget, use read_bug_field. max_chars_per_field bounds displayed UTF-16 text, not full-value hashing work. Malformed roots/selections and storage corruption fail the call; missing fields, changed hashes and invalid offsets become ordered field_error outcomes.
 - read_attachment integrity checks may reuse validated content/hash state while the stored representation remains unchanged; a hash is not freshly recomputed for every chunk.
 - Ordinary text and list JSON fields have a 40000-unit limit. Attachments allow 16 MiB of valid UTF-8 text and keep evidence separate from work items. Source capture accepts files up to 16 MiB.
@@ -451,40 +451,40 @@ READ SIZE AND SOURCE CHECKS
 WORK LISTS AND COVERAGE
 - create_list creates a root container. add_list_item defaults to a task; kind=list creates a structural entry plus its child list. content names that child list, data belongs to the item, and child_list_data belongs to the container.
 - Additions append by default; exactly one before_item_id/after_item_id inserts relative to a sibling in the same list. Positions are server-managed.
-- list_items defaults status=all and reveals structural entries. pending/done hides nested-list entries and filters direct task leaves; recursive counts are independent of that filter.
+- list_items defaults status=all and reveals structural entries. pending/done hides nested-list entries and returns only tasks directly in that list, so an empty result does not mean the work below is finished: check counts.remaining or get_list_tree.
 - mark_list_items_done, reopen_list_items and assign_list_items accept task leaves only. Structural entries have null status/done. assign_lists assigns containers and does not assign their task leaves.
 - Task and queue JSON numbers must retain their decimal value when re-serialized; integers must also be safe. Send other exact values, including negative zero and large IDs, as strings.
-- To guard a task removal, pass expected_owner with list_id and list_revision from the same get_list_item read. For completion, reopening or assignment, pass expected_items with one item_id, list_id and list_revision per distinct task. Any conflict rolls back the whole batch. Unguarded calls retain prior behavior.
+- To guard remove_list_item, pass expected_owner with list_id and list_revision from the same get_list_item read. For completion, reopening or assignment, pass expected_items with one item_id, list_id and list_revision per distinct task. Any conflict rolls back the whole batch. Unguarded calls retain prior behavior.
 - To guard remove_list, read get_list_tree and pass expected_owner with its ledger_id, parent_list_id and list.revision from the same read.
-- Completion preserves content/data and can retain JSON resolution. Repeated completion is a no-op; reopening clears current completion/resolution while prior values remain in history.
-- Removal requires empty nested lists and preserves snapshots in list_work_history; there is no recursive deletion of tasks.
+- mark_list_items_done stores your findings in its optional resolution argument (JSON). It completes only the tasks you name, never the list that holds them. Repeated completion is a no-op; reopening clears current completion/resolution while prior values remain in history.
+- To remove a list that still has entries, remove each entry first with remove_list_item, including completed tasks, then call remove_list. Nothing is removed recursively; list_work_history keeps a snapshot.
 - add_files tracks existing source paths, absolute or repository-relative. Invalid paths are rejected individually; repeated known paths are ignored.
-- mark_files_done changes tracked pending files only. Already-done rows retain original completion and assignee; reset_files clears those values before another scan. Untracked paths must first be added. Supply request_id to recover an uncertain completion without reapplying it after a later reset; a new scan requires a new ID.
+- mark_files_done changes tracked pending files only. Already-done rows retain original completion and assignee; reset_files clears those values before another scan. Untracked paths must first be added. To have a file scanned again, call reset_files, then mark_files_done after the new scan with a new request_id.
 - list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Coverage is advisory, not an exclusive reservation and not bug/task completion.
 
 QUEUES
 - create_queue selects a fixed fifo (oldest first) or lifo (newest first, also called FILO) mode. Queues belong to one ledger and remain separate from lists and bug/task totals.
 - enqueue_queue_item stores content, optional JSON data and/or a reference={kind,ledger_id,record_id} to an existing bug or list item. References follow moves; removed items remain visible as unavailable. Referencing closed ledgers does not modify them.
 - Supply your own unique request_id for each new enqueue or take. Retry uncertain calls with the SAME request_id, actor and values. JSON object-key order is ignored for enqueue retries; array order and values matter, and original stored data is unchanged. A new ID means new work; repeated entries referencing the same bug are allowed.
-- take_queue_item atomically reserves the next waiting entry. Only a claim with state=reserved owns work. Retried claims return their historical state plus the item's current state; a released claim is not revived. An empty result has item=null and state=empty; a new take attempt needs a new request_id.
-- finish_queue_item needs the returned reservation_token and reserving actor_id. It finishes only queue work, never the linked bug/task. release_queue_item returns unfinished work to its original enqueue position; list_queue_items(state=reserved) exposes tokens for explicit recovery by another actor when a worker stops.
+- take_queue_item atomically reserves the next waiting entry. Only a claim with state=reserved owns work. Repeating a request_id returns that call's original outcome, so a request_id that once returned state=empty always returns empty. To check again for work, use a new request_id.
+- finish_queue_item needs the returned reservation_token and reserving actor_id. It finishes only queue work, never the linked bug/task. release_queue_item returns unfinished work to its original enqueue position; To recover work from a stopped worker, another actor reads reservation.reservation_token from list_queue_items(state=reserved), makes sure the worker has really stopped, calls release_queue_item, then take_queue_item.
 - remaining_work.total counts actionable bugs and pending tasks. Its pending_queue_items counts unfinished queue entries separately. Use list_queue_items(include_bug_resolution=true) to see whether a linked report needs bug work and where duplicates point.
-- park_queue_item moves waiting work to parked with a required reason and expected_queue_revision; reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
+- park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
 - Reservations do not expire automatically. Actor labels and tokens coordinate cooperative clients, not authenticated access. Explicit release must be coordinated with the original worker; a token cannot stop external code edits already underway. FIFO/LIFO defines acquisition order, not completion order across workers.
 - Existing enqueue/take/finish/release outcomes remain recoverable after the queue's ledger closes. A new entry, reservation, completion or release still requires its owning ledger open.
 - list_queue_items defaults state=all and include_data=false, ordered by queue mode. It returns counts for all states; total is the filtered count. Queue changes invalidate cursors. Reference titles/addresses remain live within each page and may change between pages.
 - Queue listings use a soft serialized-record character budget, minimum 1000/default 40000, and limit<=500. The first record may exceed the budget; wrappers and transport are excluded. Reads never hash or read source files. Finished entries and claim receipts are retained.
 
 MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
-- move_list_item reorders/reparents within one ledger, optionally using a target sibling anchor. move_task appends to another list and can cross ledgers. Both preserve complete nested subtrees and reject cycles/depth above 32.
+- move_list_item reorders/reparents within one ledger, optionally using a target sibling anchor. move_item_across_ledgers appends to another list and can cross ledgers. Both preserve complete nested subtrees and reject cycles/depth above 32.
 - Read source_list_id and expected_source_revision together from get_list_item.item.list_id and list_revision. Read target_list_id and expected_target_revision together from list_items.list. Same-list moves use the same revision twice.
 - On ITEM_MOVED or REVISION_CONFLICT, reread ownership AND revisions before deciding again; never refresh only a revision against an old owner.
 - set_item_tags replaces a task leaf's normalized set; [] clears it. Supply matching list_id/expected_list_revision from the same read. Use correct_bug for BUG tags, and create_ledger.tags for ledger discovery labels.
 - move_bug requires open source/target ledgers and a current bug revision. Every recorded absolute path must lie beneath the target repository root. It does not move files, check their existence or recapture evidence.
 - Prefixed bug IDs remain stable; legacy local numbers can change. Old addresses return BUG_MOVED with the current locator, never silently redirecting writes. Duplicate UID links follow moved sources and targets, including incoming assertions from other ledgers.
 - Related links are undirected related-to associations, not dependencies, and follow record moves. Query a current endpoint; a surviving endpoint can expose a removed item with available=false.
-- Directed bug references are separate from related links and duplicate assertions. add_bug_reference requires an open source ledger and an existing target that may be archived. It preserves target rows and both bugs' states/revisions, points to the selected report rather than its duplicate root, and records source-side history. Repeating the same direction retains first attribution; the opposite direction is independent.
-- list_bug_references defaults outgoing; incoming/all views are derived discovery and may change while the archived target's stored rows remain unchanged. remove_bug_reference requires its current source and reference_id, with the source ledger open. Both operations follow stable bug identities after moves; list cursors bind matching references and direction while endpoint metadata remains live per page.
+- Directed bug references are separate from related links and duplicate assertions. add_bug_reference requires an open source ledger and an existing target, which may be in a closed ledger. It preserves target rows and both bugs' states/revisions, points to the selected report rather than its duplicate root, and records source-side history. Repeating the same direction retains first attribution; the opposite direction is independent.
+- list_bug_references defaults outgoing; incoming/all views are derived discovery and may change while the target bug itself stays unchanged. remove_bug_reference requires its current source and reference_id, with the source ledger open. Both operations follow stable bug identities after moves; list cursors bind matching references and direction while endpoint metadata remains live per page.
 - append_ledger_note stores attributed, timestamped ledger purpose/history without replacing previous notes. list_ledger_notes works on closed ledgers and has a first-note budget exception.
 - Attachments have exactly one ledger/bug/item owner. Omit both bug_id and item_id for ledger-owned evidence; list_attachments then lists only that owner's metadata. Removed-item attachments remain discoverable by the old item_id.
 - add_attachment accepts optional producer metadata: role, language, entry_ref, input_refs, compatibility and context. Qualified references declare attachment_content or item_field hash domains; record ownership is validated, field existence/hash declarations and compatibility are not verified. expected_context and metadata.context must match the destination at creation; they grant no execution permission.
@@ -502,11 +502,11 @@ RESULTS, CONFLICTS AND TRUST
 - Revision-controlled bug changes require expected_revision and return the resulting revision; no-ops preserve it. Additive notes do not consume revisions. REVISION_EXHAUSTED rejects changed writes transactionally.
 - Old duplicate_of history entries retain raw numeric values and carry legacy_reference=true. Do not qualify those historical numbers using the record's current ledger. New duplicate_of_uid history values are JSON strings containing the stable target UID and bug_ref as addressed at the event; later moves do not rewrite those stored values.
 - REVISION_CONFLICT requires refreshing/reassessing; advisory current_state is not a full record. Do not blindly replay a stale write.
-- LEDGER_NOT_FOUND or BUG_NOT_FOUND means refresh with find_ledgers or list_bugs. For BUG_MOVED/BUG_WRONG_LEDGER, inspect the current locator and reassess before explicitly addressing it; writes never silently redirect.
+- LEDGER_NOT_FOUND or BUG_NOT_FOUND means refresh with find_ledgers or list_bugs. BUG_MOVED gives the new address in current_ledger_id and current_bug_id; read the bug there before you write. Writes are never redirected for you.
 - If supplied prose arrives blank, the validation message reports received field lengths. Keep the original arguments and resend complete text when appropriate; do not substitute placeholders or bypass MCP with direct database edits.
 - SQLite BUSY uses after_delay; BUSY_SNAPSHOT uses after_refresh; LOCKED requires releasing the blocking resource. Follow the recovery payload and retry complete calls rather than statements in stale transactions.
-- report_bug, append_bug_note, append_ledger_note and add_attachment accept optional request_id, at most 128 characters. Retry the same ledger/operation key, actor and caller arguments to recover the exact historical result even after later changes or closure; conflicting reuse returns REQUEST_ID_CONFLICT. Omitted keys retain additive writes, so inspect current records before repeating an uncertain unkeyed call. They remain annotated idempotentHint=false because keys are optional.
-- close_ledger, reopen_ledger, add_bug_reference and add_related_link also accept optional request_id. For ledger lifecycle calls supply actor_id with it. Relationship keys are scoped to the source ledger for directed references and the left ledger for related links. Reuse the exact original arguments; a replay returns the historical result, not the current state. Without a key a delayed retry can undo a later decision.
+- report_bug, append_bug_note, append_ledger_note and add_attachment accept optional request_id, at most 128 characters. Retry the same ledger/operation key, actor and caller arguments to recover the exact historical result even after later changes or closure; conflicting reuse returns REQUEST_ID_CONFLICT. Without a key, sending the call again repeats the write and stores a duplicate, so check what is stored before you resend.
+- close_ledger, reopen_ledger, add_bug_reference and add_related_link also accept optional request_id. For ledger lifecycle calls supply actor_id with it. Relationship keys are scoped to the source ledger for directed references and the left ledger for related links. Reuse the exact original arguments; a replay returns the historical result, not the current state. Without a key, a late retry can reverse a later change by someone else, for example close a ledger that was reopened.
 - add_attachment_from_file requires request_id. Retry with the same tool, key, actor, path, checksum and other arguments to recover the original receipt even after deleting the staging file.
 - Reuse next_cursor with the same scope/filters. CURSOR_STALE means restart without it. Most guarded cursors check matching membership; file/attachment cursors check matching metadata, and list_items uses list revision. Record details can change between pages.
 - Raw-scope cursor tokens permit at most 1048576 encoded characters; compact cursors retain their 512-character limit. Oversized continuation state fails with CURSOR_TOO_LARGE before a token is issued. These are token bounds, not transport or scan-work bounds.
@@ -567,7 +567,7 @@ server.registerTool("server_info", {
 }));
 
 server.registerTool("create_ledger", {
-  description: "Start an audit for one repository under a shared project key. Records repository state and assigns an audit-specific bug prefix; use tags to classify individual findings. On LEDGER_NAME_TAKEN, existing_ledger_id identifies the matching audit when available.",
+  description: "Start an audit for one repository under a shared project key. Records repository state and assigns an audit-specific bug prefix; use tags to classify individual findings. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.",
   inputSchema: z.strictObject({
     project_key: nonBlank.describe("Stable logical project key shared by ledgers across related repositories; spelling is normalized."),
     repo_path: nonBlank.describe("Absolute path to the repository root."),
@@ -738,7 +738,7 @@ server.registerTool("remaining_work", {
 },(args)=>run(()=>remainingWork(db,args)));
 
 server.registerTool("close_ledger", {
-  description: "Seal a completed audit against ordinary writes. Refuses while actionable bugs, unfinished tasks including legacy tasks without a status, or unfinished queue entries remain; optional file coverage does not block closure. Use reopen_ledger to resume. Supply request_id and actor_id together to recover an uncertain result without repeating a later decision.",
+  description: "Seal a completed audit against ordinary writes. Refuses while actionable bugs, unfinished tasks including legacy tasks without a status, or unfinished queue entries remain; optional file coverage does not block closure. Use reopen_ledger to resume. Supply request_id and actor_id together so that you can retry safely after a lost response. A retry without them could close the ledger again after someone reopened it.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     request_id: writeRequestId.optional(),
@@ -850,7 +850,7 @@ const reportInput = z.strictObject({
 });
 
 server.registerTool("report_bug", {
-  description: "File a distinct code defect with source evidence and reproduction. Check a title or location for duplicates with find_similar_to_draft, which searches only ledgers sharing the original project_key. Use search_bugs for other linked ledgers. Use append_bug_note for new observations on a known bug. Set metadata_only=true to skip source capture for a line range. Omit verdict, verdict_rationale and counter_evidence for pending, or supply all three together for an initial verdict. Put unreviewed concerns in evidence or false_positive_risk. Optional request_id allows 128 UTF-16 code units.",
+  description: "File a distinct code defect with source evidence and reproduction. Check a title or location for duplicates with find_similar_to_draft, which searches only ledgers sharing the original project_key. Use search_bugs for other linked ledgers. Use append_bug_note for new observations on a known bug. Set metadata_only=true to skip source capture for a line range. Omit verdict, verdict_rationale and counter_evidence for pending, or supply all three together for an initial verdict. Put unreviewed concerns in evidence or false_positive_risk. Supply request_id so that you can safely retry if the response is lost.",
   inputSchema: reportInput,
   outputSchema: mutationStatus.extend({
     ledger_id: z.string(),
@@ -891,7 +891,7 @@ server.registerTool("append_bug_locations", {
 }, args => run(() => appendBugLocations(db, args)));
 
 server.registerTool("list_bugs", {
-  description: "Browse compact summaries and current revisions within one ledger, normally limited to actionable open findings. Use get_bugs for full evidence or search_bugs for cross-ledger and full-text searches.",
+  description: "Browse compact summaries and current revisions within one ledger, by default only actionable ones: open, not refuted and not marked duplicate. A total of 0 can therefore hide other bugs; set actionable_only=false to list every bug. Use get_bugs for full evidence or search_bugs for cross-ledger and full-text searches.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     severity: severity.optional(),
@@ -913,7 +913,7 @@ server.registerTool("list_bugs", {
 }, (args) => run(() => listBugs(db, args)));
 
 server.registerTool("get_bugs", {
-  description: "Read full records for known bugs in one ledger, deduplicated in request order. Pass bug_ids as an array, even for one bug. Set check_files=false to skip current-file checks and include_excerpts=false to omit stored excerpts. Re-request omitted IDs after reaching the soft budget. Use get_bugs_by_reference for mixed ledgers.",
+  description: "Read full records for known bugs in one ledger, deduplicated in request order. Pass bug_ids as an array, even for one bug. Set check_files=false to skip current-file checks and include_excerpts=false to omit stored excerpts. The omitted array in the response lists requested bugs left out to keep the response small; call again with those IDs. Use get_bugs_across_ledgers for mixed ledgers.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_ids: z.array(bugId).min(1).max(100).describe("Array of 1-100 server-returned IDs from this ledger. For one bug, pass a one-element array. Repeated references to the same bug return one record."),
@@ -929,7 +929,7 @@ server.registerTool("get_bugs", {
 
 const notePathHelp = 'For one note, use ["notes","0","text"] for the first note text, or ["notes","0"] for its attributed record. The zero-based index must be a string. ["notes"] and negative indices are unsupported. Use list_bug_notes for newest notes or to find an index.';
 server.registerTool("read_bug_field", {
-  description: "Read one stored bug field or one selected note in bounded chunks, without loading a full report or accessing current files. Strings return raw text; other values return JSON text. Hash covers the complete typed value; continuation requires the previous hash.",
+  description: "Read one stored bug field or one selected note in bounded chunks, without loading a full report or accessing current files. Strings return raw text; other values return JSON text. If next_offset is not null, read on by passing it as offset and the returned hash as expected_hash.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId,
     field_path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).describe(`Allowed roots: ${BUG_FIELD_ROOTS.join(", ")}. Nested JSON uses literal string keys/array indices, including empty or escaped surrogate keys. ${notePathHelp}`),
     offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional().describe("Default 0. UTF-16 code-unit offset; cannot split a surrogate pair. The end-of-value offset is allowed."),
@@ -1025,8 +1025,8 @@ server.registerTool("get_compact_bugs", {
   ]))}),
   annotations:{readOnlyHint:true,openWorldHint:false},
 },args=>run(()=>getCompactBugs(db,args)));
-server.registerTool("get_bugs_by_reference", {
-  description: "Read full reports from qualified addresses under one shared budget. Set check_files=false to read stored evidence without current-file I/O. For metadata such as resolution or assigned_to, use get_compact_bugs. Returns distinct records, per-reference lookup errors and qualified omissions. Follow BUG_MOVED to recover a moved address.",
+server.registerTool("get_bugs_across_ledgers", {
+  description: "Read full reports from qualified addresses under one shared budget. Set check_files=false to read stored evidence without current-file I/O. For metadata such as resolution or assigned_to, use get_compact_bugs. Returns distinct records, per-reference lookup errors and qualified omissions. A BUG_MOVED error gives the new address in current_ledger_id and current_bug_id.",
   inputSchema: z.strictObject({
     references: z.array(bugReference).min(1).max(100).describe("1-100 exact qualified addresses. Each resolved bug is returned once within its ledger, so repeated input positions do not map one-to-one to returned records."),
     include_history: z.boolean().optional().describe("Default false; include the field-edit audit history."),
@@ -1077,9 +1077,9 @@ server.registerTool("mark_duplicate", {
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
-    canonical_bug_ref: qualifiedBugInput.describe("Explicit target ledger and complete bug ID. The stored assertion retains this selected target; reads return the current terminal root."),
+    canonical_bug_ref: qualifiedBugInput.describe("Explicit target ledger and complete bug ID. The stored assertion retains this selected target; if that bug is itself a duplicate, reads show the bug at the end of the chain."),
     expected_revision: expectedRevision,
-    expected_target_revision: expectedRevision.describe("Revision read from canonical_bug_ref. Guards this selected endpoint, not the complete duplicate graph or the evidence judgment."),
+    expected_target_revision: expectedRevision.describe("Revision read from canonical_bug_ref. The call is rejected if the canonical bug has changed since."),
     actor_id: actor,
   }),
   outputSchema: mutationStatus.extend({ canonical_bug_ref: qualifiedBugOutput }),
@@ -1113,7 +1113,7 @@ const resolveInput = z.strictObject({
 });
 
 server.registerTool("resolve_bug", {
-  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. Resolve the canonical report when a bug is marked duplicate. Required reasons and allowed commit metadata depend on the resolution.",
+  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. A pending bug needs verify_bug first. If the bug is marked duplicate, resolve its canonical bug instead. Required reasons and allowed commit metadata depend on the resolution.",
   inputSchema: resolveInput,
   outputSchema: mutationStatus.extend({
     resolution: z.enum(["fixed", "already_fixed", "wont_fix"]),
@@ -1125,7 +1125,7 @@ server.registerTool("resolve_bug", {
 }, (args) => run(() => resolveBug(db, args as Parameters<typeof resolveBug>[1])));
 
 server.registerTool("reopen_bug", {
-  description: "Return closed work to open, retaining the verdict and audit history while clearing resolution metadata. Supply a reason explaining why the closure should be revisited.",
+  description: "Return a resolved bug to open, keeping its verdict and history and clearing its resolution. The ledger must be open; if it is closed, call reopen_ledger first. Supply a reason explaining why the closure should be revisited.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
@@ -1168,7 +1168,7 @@ const correctionChanges = z.strictObject({
 );
 
 server.registerTool("correct_bug", {
-  description: "Audited patch for existing prose, bug tags or exceptional state corrections. Requires expected_revision and override_reason. Corrections may update closed ledgers; if the corrected bug is actionable there, reopen_ledger_required identifies the need to reopen before ordinary work. Prefer dedicated lifecycle tools for ordinary review/resolution and append_bug_note for added observations.",
+  description: "Change what is already recorded on a bug: its text, tags, severity, verdict, resolution or duplicate target. Requires expected_revision and override_reason. The correction itself is saved even in a closed ledger. If the response contains reopen_ledger_required=true, the bug now needs work again, so reopen the ledger with reopen_ledger before working on it. Prefer dedicated lifecycle tools for ordinary review/resolution and append_bug_note for added observations.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
@@ -1190,7 +1190,7 @@ server.registerTool("correct_bug", {
 }, (args) => run(() => correctBug(db, args)));
 
 server.registerTool("append_bug_note", {
-  description: "Add attributed observations to an existing bug. Returns a stable note_id for read_bug_note. Exact retries of older writes may lack that ID; use list_bug_notes. Does not advance the bug revision.",
+  description: "Add attributed observations to an existing bug. The ledger must be open; if it is closed, call reopen_ledger first. Returns a note_id for read_bug_note; if a retry returns none, find the note with list_bug_notes. Does not advance the bug revision.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
@@ -1227,7 +1227,7 @@ server.registerTool("hotspots", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => hotspots(db, args)));
 
-server.registerTool("find_duplicate_candidates", {
+server.registerTool("find_overlapping_bugs", {
   description: "Find possible duplicates through connected source-location overlaps within one ledger. Members need not all overlap directly. Invalid legacy line ranges are excluded, as are already-marked duplicates. Inspect evidence before mark_duplicate.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
@@ -1261,7 +1261,7 @@ server.registerTool("find_duplicate_candidates", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => findDuplicateCandidates(db, args)));
 
-server.registerTool("find_similar_bugs", {
+server.registerTool("find_similar_titles", {
   description: "Find ranked possible-duplicate pairs by shared title words within one ledger, regardless of location. Already-marked duplicates are excluded. Review evidence before mark_duplicate; top bounds results, not comparison work.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
@@ -1425,7 +1425,7 @@ server.registerTool("list_queues", {
 }, args => run(() => listQueues(db, args)));
 
 server.registerTool("enqueue_queue_item", {
-  description: "Add content and/or a bug/list-item reference, optionally with JSON data. New entries need an open owner; existing requests replay after closure. References follow moves and may target closed ledgers. Same request_id/values safely retries, ignoring object-key order; a new ID means another entry.",
+  description: "Add content and/or a bug/list-item reference, optionally with JSON data. New entries need an open ledger; a retry with an existing request_id still works after closure. References follow moves and may target closed ledgers. Same request_id/values safely retries, ignoring object-key order; a new ID means another entry.",
   inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor, content: nonBlank.optional(), data: boundedJson.optional(), reference: queueReferenceInput.optional() })
     .refine(args => args.content !== undefined || args.reference !== undefined, "Provide content or reference."),
   outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput, created: z.boolean() }),
@@ -1433,21 +1433,21 @@ server.registerTool("enqueue_queue_item", {
 }, args => run(() => enqueueQueueItem(db, args)));
 
 server.registerTool("take_queue_item", {
-  description: "Atomically reserve the next waiting entry in FIFO/LIFO order. Only claim.state=reserved grants work; item=null/state=empty means none available. Same request_id recovers its historical outcome even after release/completion or ledger closure. A new take requires a new ID and open owner.",
+  description: "Atomically reserve the next waiting entry in FIFO/LIFO order. Only claim.state=reserved grants work; item=null/state=empty means none available. Same request_id recovers its historical outcome even after release/completion or ledger closure. To check again for work, use a new request_id; the ledger must be open.",
   inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor }),
   outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput.nullable(), claim: queueClaimOutput, replayed: z.boolean() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, args => run(() => takeQueueItem(db, args)));
 
 server.registerTool("finish_queue_item", {
-  description: "Finish queue work using its current reservation token and reserving actor. New completion requires an open owner; repeating completed work with that token is a no-op even after closure. Never closes a linked bug or completes a linked task. Finished entries remain readable.",
+  description: "Finish queue work using its current reservation token and reserving actor. The ledger must be open to finish an entry; repeating completed work with that token is a no-op even after closure. Never closes a linked bug or completes a linked task. Finished entries remain readable.",
   inputSchema: queueReservationInput,
   outputSchema: queueSettlementOutput,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, args => run(() => finishQueueItem(db, args)));
 
 server.registerTool("release_queue_item", {
-  description: "Return reserved work to its original enqueue position; new releases require an open owner. A different actor may explicitly recover a stopped worker with the listed token; coordinate first, because reservations never expire. Old release retries work after closure and never release a newer reservation.",
+  description: "Return reserved work to its original enqueue position; a new release requires an open ledger. Reservations never expire. To recover work from a stopped worker, a different actor may release it: read reservation.reservation_token from list_queue_items, and first make sure the worker has really stopped. Repeating a release with the same token is safe: it never releases a newer reservation.",
   inputSchema: queueReservationInput,
   outputSchema: queueSettlementOutput,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1469,7 +1469,7 @@ server.registerTool("resume_queue_item", {
 }, args => run(() => resumeQueueItem(db, args)));
 
 server.registerTool("list_queue_items", {
-  description: "Inspect queue entries in FIFO/LIFO order. Set include_bug_resolution=true for each linked bug's actionable status, verdict, resolution and canonical reference when duplicated. Queue work has its own state. Restart a stale cursor.",
+  description: "Inspect queue entries in FIFO/LIFO order. Set include_bug_resolution=true for each linked bug's actionable status, verdict, resolution and canonical reference when duplicated. Each entry's state (waiting, reserved, parked or done) is separate from the linked bug's state. On CURSOR_STALE, restart without a cursor.",
   inputSchema: z.strictObject({ queue_id: nonBlank, state: lenientEnum(["waiting", "reserved", "parked", "done", "all"]).optional(), include_data: z.boolean().optional(),
     include_bug_resolution: z.boolean().optional().describe("Default false. Include actionable status, verdict, resolution and any canonical duplicate reference for available bugs. Keep this flag unchanged between pages."),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(), max_chars: queuePageBudget }),
@@ -1518,7 +1518,7 @@ server.registerTool("read_list_item_field", {
 }, (args) => run(() => readListItemField(db, args)));
 
 server.registerTool("move_list_item", {
-  description: "Reorder an item or move its nested subtree to another list in the same ledger. Optional sibling anchors control placement; otherwise append. Bind revisions to the explicit source and target lists. Use move_task across ledgers.",
+  description: "Reorder an item or move its nested subtree to another list in the same ledger. Optional sibling anchors control placement; otherwise append. expected_source_revision belongs to source_list_id and expected_target_revision to target_list_id. Use move_item_across_ledgers across ledgers.",
   inputSchema: z.strictObject({ item_id:storedWorkId,actor_id:actor,source_list_id:storedWorkId.describe("Owning item.list_id from the same get_list_item read as expected_source_revision."),target_list_id:storedWorkId.describe("Destination list; anchors must belong here. Must share the source ledger."),expected_source_revision:expectedRevision.describe("Source list_revision from the same get_list_item read as source_list_id."),expected_target_revision:expectedRevision.describe("Destination list.revision from list_items. Same-list reorders use the source revision again."),before_item_id:storedWorkId.optional(),after_item_id:storedWorkId.optional() }),
   outputSchema: z.strictObject({ moved:z.boolean(),list_id:z.string() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1545,7 +1545,7 @@ server.registerTool("remove_list", {
 },(args)=>run(()=>removeList(db,args)));
 
 server.registerTool("mark_list_items_done", {
-  description: "Complete task leaves with an optional JSON resolution, preserving content and data. Already-completed tasks are no-ops. Pass expected_items to guard every task's owner and list revision.",
+  description: "Complete task leaves, storing your findings in the optional JSON resolution. Only the tasks you name are completed, never the list that holds them. Already-completed tasks are no-ops. Pass expected_items to guard every task's owner and list revision.",
   inputSchema: z.strictObject({ item_ids:z.array(storedWorkId).min(1).max(1000),actor_id:actor,resolution:boundedJson.optional(),expected_items:expectedBatchItems.optional() }),
   outputSchema: z.strictObject({ marked_done: z.number().int().min(0), already_done: z.number().int().min(0) }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -1566,7 +1566,7 @@ server.registerTool("list_items", {
 }, (args) => run(() => listItems(db, args)));
 
 server.registerTool("assign_list_items", {
-  description: "Set or clear advisory assignees on task leaves. Use assign_lists for a structural item's child list. Assignment does not reserve work. Pass expected_items to guard every task's owner and list revision.",
+  description: "Set or clear advisory assignees on task leaves. Use assign_lists for a structural item's child list. Assignment is only a label: any agent can still complete the task. To give work to exactly one agent, use a queue and take_queue_item. Pass expected_items to guard every task's owner and list revision.",
   inputSchema: z.strictObject({ item_ids: z.array(storedWorkId).min(1).max(1000), assigned_to: z.union([nonBlank, z.null()]), actor_id: actor, expected_items:expectedBatchItems.optional() }),
   outputSchema: z.strictObject({ assigned: z.number().int().min(0) }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -1658,7 +1658,7 @@ const attachmentInput = z.strictObject({
 });
 
 server.registerTool("add_attachment", {
-  description: "Store up to 16 MiB of UTF-8 text as evidence for one bug, item or ledger. For a local file, use add_attachment_from_file when listed, or run scripts/mcp-call.mjs add_attachment --content-file from a shell. Returns attachment metadata. request_id and the producer role, language and compatibility labels each allow 128 UTF-16 code units.",
+  description: `Store up to 16 MiB of UTF-8 text as evidence for one bug, item or ledger. ${process.env.LEDGER_ATTACHMENT_DIR === undefined ? "To attach a file, pass its text as content; for a large local file, read how_to_use_this_mcp(section=limits) first." : "To attach a local file, use add_attachment_from_file."} Returns attachment metadata. request_id and the producer role, language and compatibility labels each allow 128 UTF-16 code units.`,
   inputSchema: attachmentInput,
   outputSchema: attachmentRecord,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -1722,7 +1722,7 @@ server.registerTool("set_bug_work", {
 server.registerTool("list_bug_changes", {
   description: "Monitor filing, resolution and reopening in changes, plus duplicate, refutation and move edits in triage_changes. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection.",
   inputSchema: z.strictObject({
-    ledger_ids: ledgerSelection, cursor: cursorInput.optional().describe("Omit for history, or use summarize_ledgers.change_cursor for future activity. Older cursors resume lifecycle activity and start triage history at its beginning. Use the same ledger selection. Discard after restoring, replacing or compacting the database."),
+    ledger_ids: ledgerSelection, cursor: cursorInput.optional().describe("Omit for history, or use summarize_ledgers.change_cursor for future activity. A cursor saved by an older server version also returns the whole triage history once. Use the same ledger selection. Discard after restoring, replacing or compacting the database."),
     limit: z.number().int().min(1).max(500).optional().describe("Maximum records in each stream, applied separately to changes and triage_changes."),
   }),
   outputSchema: z.strictObject({
@@ -1770,14 +1770,14 @@ server.registerTool("summarize_ledgers", {
 }, (args) => run(() => summarizeLedgers(db, args)));
 
 server.registerTool("search_bugs", {
-  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. Filter open or closed matches with status. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. Restart on CURSOR_STALE or CURSOR_MISMATCH.',
+  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. Filter open or closed matches with status. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection,
     bug_id: bugId.optional().describe("Exact current bug ID. Returns every matching legacy short ID in the selected ledgers, or the matching full prefixed ID. Does not search prose or historical aliases."),
     query: nonBlank.optional().describe("Case-insensitive literal text in bug prose or appended notes, with leading/trailing query whitespace trimmed. Unicode lowercase treats both Greek sigma forms alike; full Unicode case folding is not applied. Default substring matching; whole_word=true adds word boundaries. Attachment contents are not searched."),
     whole_word: z.boolean().optional().describe("Default false. True requires query and excludes matches adjacent to Unicode letters, numbers, combining marks or connector punctuation, including underscore. No stemming or semantic matching."),
     reporter_actor: nonBlank.optional().describe("Exact literal reporter actor label, including case and surrounding spaces. Omit for all reporters; this filters both summary and compact views."),
-    status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. Filters current resolution only: open still includes unresolved refuted findings and duplicates."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
+    status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
     file: nonBlank.optional().describe("Absolute file path or file URL; matches primary or additional recorded locations. Within each ledger, a recorded path takes precedence over its current symlink target."), dir: nonBlank.optional().describe("Absolute directory path or file URL; includes recorded files in descendant directories."),
     created_since: zonedTimestamp.optional().describe("Inclusive bug-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."), resolved_since: zonedTimestamp.optional().describe("Inclusive latest actual closure bound for bugs closed now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened bugs and conflicts with status=open."),
     assigned_to: nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."), work_state: nonBlank.optional().describe("Exact advisory work-state label after trimming the supplied filter."), has_blocker: z.boolean().optional().describe("True selects non-null blocking_reason; false selects null. This is advisory metadata."),
@@ -1847,7 +1847,7 @@ const draftSimilarMatch = similarMatch.safeExtend({ preview: z.strictObject({
   code_path: z.string().max(400), failure: z.string().max(400),
 }).optional().describe("Optional stored prose prefixes, at most 400 UTF-16 units each; omitted before identity stubs when the byte budget is tight.") });
 server.registerTool("find_similar_to_draft", {
-  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. First-class project links do not expand this scope; use list_project_ledgers and search_bugs for other linked ledgers. Creates no report. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. Results use a strict byte budget and require judgment.",
+  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers and pass them to search_bugs. Creates no report. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. A match is only a candidate: read it before deciding that it is the same bug.",
   inputSchema: z.strictObject({ ledger_id: nonBlank.describe("Existing context ledger determines the original project_key and repository; linked project membership does not expand the search."), title: nonBlank.optional(),
     locations: z.array(lineLocation).min(1).max(1000).optional().describe("Resolved positive line ranges for location mode; snippets are not accepted. Absolute or repository-relative paths are compared using physical path identity, without reading file contents."),
     mode: lenientEnum(["title", "location"]).optional().describe("Default title requires title. location requires locations. Only the selected signal is used."),
@@ -1913,7 +1913,7 @@ server.registerTool("move_bug", {
   annotations: { readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false },
 }, (args) => run(() => moveBug(db, args)));
 
-server.registerTool("move_task", {
+server.registerTool("move_item_across_ledgers", {
   description: "Transfer a task or structural item with its complete subtree to the end of another list, including across ledgers. Preserves IDs, data, evidence and history. Both ledgers must be open; cycles and depth above 32 are rejected.",
   inputSchema: z.strictObject({ item_id:storedWorkId,source_list_id:storedWorkId.describe("Owning item.list_id from the same get_list_item read as expected_source_revision."),target_list_id:storedWorkId.describe("Destination list; the moved entry is appended. May belong to another open ledger."),expected_source_revision:expectedRevision.describe("Source list_revision from the same get_list_item read as source_list_id."),expected_target_revision:expectedRevision.describe("Destination list.revision from list_items; bind it to target_list_id."),actor_id:actor }),
   outputSchema: z.strictObject({ item_id:z.string(),moved:z.boolean(),from_ledger_id:z.string(),ledger_id:z.string(),from_list_id:z.string(),list_id:z.string(),source_list_revision:z.number().int().min(1),target_list_revision:z.number().int().min(1),moved_lists:z.number().int().min(0) }),
@@ -1978,7 +1978,7 @@ server.registerTool("remove_related_link", {
 
 const ledgerNoteOutput = z.strictObject({ note_id:z.string(),ledger_id:z.string(),actor_id:z.string(),text:z.string(),created_at:z.string() });
 server.registerTool("append_ledger_note", {
-  description: "Append attributed, timestamped ledger purpose, history or context without replacing prior notes. The ledger must be open for a new write. No revision is needed. Optional request_id recovers the exact original result on retry; omission retains additive writes.",
+  description: "Append attributed, timestamped ledger purpose, history or context without replacing prior notes. The ledger must be open for a new write. No revision is needed. Supply request_id so that you can safely retry if the response is lost; without it, a retry stores the note twice.",
   inputSchema: z.strictObject({ ledger_id:nonBlank,actor_id:actor,text:nonBlank,request_id:writeRequestId.optional() }),
   outputSchema: ledgerNoteOutput,
   annotations: { readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false },
@@ -2005,7 +2005,7 @@ const taskSearchOutput = z.strictObject({
 });
 const taskSearchStub = z.strictObject({ item_id:z.string(),list_id:z.string(),ledger_id:z.string(),truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Search task leaves across ledgers by content, tags, dates or assignee. Use include_resolution=false for discovery without completion bodies; optional max_bytes independently bounds the complete result. Oversized tasks become explicit identity stubs; read_list_item_field retrieves their content or resolution. For currently done tasks since a time, use completed_since and read total. Filters combine with AND; restart stale cursors.",
+  description: "Search task leaves across ledgers by content, tags, dates or assignee. Use include_resolution=false for discovery without completion bodies; optional max_bytes independently bounds the complete result. Oversized tasks become explicit identity stubs; read_list_item_field retrieves their content or resolution. For currently done tasks since a time, use completed_since; the response's total field is the count. Filters combine with AND; restart stale cursors.",
   inputSchema: z.strictObject({
     ledger_ids:ledgerSelection,status:lenientEnum(["pending","done","all"]).optional().describe("Default all; pending includes legacy non-done tasks. Search results report those tasks as pending."),query:nonBlank.optional().describe("Case-insensitive substring of task content only; data JSON and attachments are not searched."),tags:z.array(storedTag).optional().describe("All normalized requested tags must match."),assigned_to:nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."),
     created_since:zonedTimestamp.optional().describe("Inclusive task-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."),completed_since:zonedTimestamp.optional().describe("Inclusive completion bound for tasks done now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened tasks and conflicts with status=pending."),include_data:z.boolean().optional().describe("Default false; true includes stored task data independently of include_resolution. Identity stubs omit all bodies."),

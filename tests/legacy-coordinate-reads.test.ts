@@ -105,15 +105,15 @@ describe("stored legacy line anchors through the compiled MCP SDK", () => {
     const read = await call<{ bugs: { locations: { start_line: number; end_line: number; drift: string }[] }[] }>("get_bugs", {
       ledger_id: ledger, bug_ids: [bugId], include_excerpts: false, check_files: false });
     expect(read.bugs[0].locations[0]).toMatchObject({ start_line: 1.5, end_line: 2.5, drift: "unavailable" });
-    const qualified = await call<{ bugs: { locations: { start_line: number; end_line: number }[] }[] }>("get_bugs_by_reference", {
+    const qualified = await call<{ bugs: { locations: { start_line: number; end_line: number }[] }[] }>("get_bugs_across_ledgers", {
       references: [{ ledger_id: ledger, bug_id: bugId }], check_files: false });
     expect(qualified.bugs[0].locations[0]).toMatchObject({ start_line: 1.5, end_line: 2.5 });
     const found = await call<{ bugs: { locations: { start_line: number; end_line: number }[] }[] }>("search_bugs", { ledger_ids: [ledger] });
     expect(found.bugs[0].locations[0]).toMatchObject({ start_line: 1.5, end_line: 2.5 });
-    const similar = await call<{ pairs: { bugs: { start_line: number | null; end_line: number | null }[] }[] }>("find_similar_bugs", {
+    const similar = await call<{ pairs: { bugs: { start_line: number | null; end_line: number | null }[] }[] }>("find_similar_titles", {
       ledger_id: ledger, min_title_similarity: 1 });
     expect(similar.pairs[0].bugs[0]).toMatchObject({ start_line: 1.5, end_line: 2.5 });
-    expect(await call("find_duplicate_candidates", { ledger_id: ledger })).toMatchObject({ total_clusters: 0 });
+    expect(await call("find_overlapping_bugs", { ledger_id: ledger })).toMatchObject({ total_clusters: 0 });
     expect(stored()).toEqual(before);
     for (const [name, args] of [
       ["report_bug", { ...report(), location: { path: "fixture.ts", start_line: 1.5, end_line: 2.5 } }],
@@ -131,7 +131,7 @@ describe("stored legacy line anchors through the compiled MCP SDK", () => {
     for (const [name, args] of [
       ["get_bugs", { ledger_id: ledger, bug_ids: [bugId], check_files: false }],
       ["search_bugs", { ledger_ids: [ledger] }],
-      ["find_similar_bugs", { ledger_id: ledger, min_title_similarity: 1 }],
+      ["find_similar_titles", { ledger_id: ledger, min_title_similarity: 1 }],
     ] as const) {
       const result = await client!.callTool({ name, arguments: args });
       expect(result.isError).toBe(true); expect(result.structuredContent).toBeUndefined();

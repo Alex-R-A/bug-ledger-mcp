@@ -12,7 +12,7 @@ let nativeCapture: NativeCapture | undefined;
 function loadNativeCapture(): NativeCapture {
   if (nativeCapture) return nativeCapture;
   if (process.platform !== "darwin" && process.platform !== "linux") {
-    throw new LedgerError("Source capture requires macOS or Linux with kernel-constrained file opens.", {
+    throw new LedgerError("Reading source files is not supported on this system. Submit the location with start_line and metadata_only=true to record it without reading the file.", {
       code: "LOCATION_CAPTURE_UNSUPPORTED", field: "location.path", retry: "manual_decision",
     });
   }
@@ -38,7 +38,7 @@ export function openCapturedSource(root: string, path: string, rootDev: bigint, 
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "NATIVE_CAPTURE_UNSUPPORTED") {
-      throw new LedgerError("The operating system does not support the constrained file opens required for source capture.", {
+      throw new LedgerError("Reading source files is not supported on this system. Submit the location with start_line and metadata_only=true to record it without reading the file.", {
         code: "LOCATION_CAPTURE_UNSUPPORTED", field: "location.path", retry: "manual_decision",
       });
     }

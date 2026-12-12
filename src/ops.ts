@@ -309,7 +309,7 @@ export function createLedger(db: Db, args: { project_key: string; repo_path: str
   requireRawText(args, ["project_key", "repo_path", "name", "model"]);
   const normalizedProjectKey = projectKey(args.project_key);
   const prefix = args.bug_prefix === undefined ? null : normalizeBugPrefix(args.bug_prefix);
-  const prefixTaken = () => new LedgerError("That audit prefix is already assigned to another ledger. Choose a distinct, bug-agnostic audit identity.", {
+  const prefixTaken = () => new LedgerError("That bug_prefix is already used by another ledger. Choose a different one that names this audit, for example REVIEW-OCT25.", {
     code: "LEDGER_PREFIX_TAKEN", field: "bug_prefix",
   });
   const requestedRepoPath = requireAbsoluteProjectPath(args.repo_path, "repo_path");
@@ -707,7 +707,7 @@ export function remainingWork(db: Db, args: {
     if (args.cursor !== undefined) {
       const decoded=decodeWorkCursor(args.cursor,"remaining_work");
       if(decoded.scope!==scope)throw new LedgerError("The remaining_work cursor does not match these filters.",{code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
-      if(decoded.fingerprint===undefined)throw new LedgerError("Restart remaining_work without a cursor; this cursor has no membership fingerprint.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+      if(decoded.fingerprint===undefined)throw new LedgerError("This cursor was made by an older server version. Restart remaining_work without a cursor.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
       previousFingerprint=decoded.fingerprint;
       try {
         const parsed: unknown = JSON.parse(decoded.after);
@@ -1731,7 +1731,7 @@ function applyVerdictEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, ar
   if (bug.verdict !== "pending") {
     if (!args.force) {
       throw new LedgerError(
-        `Verdict is already "${bug.verdict}", set by ${bug.verifier_actor ?? "unknown"} at ${bug.verified_at ?? "unknown"}. Record disagreement with append_bug_note.`,
+        `Verdict is already "${bug.verdict}", set by ${bug.verifier_actor ?? "unknown"} at ${bug.verified_at ?? "unknown"}. To replace a wrong verdict, use correct_bug; to record disagreement without changing it, use append_bug_note.`,
         {
           code: "VERDICT_ALREADY_SET",
           retry: "manual_decision",
@@ -2131,7 +2131,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
   });
 }
 
-// ---------- find_duplicate_candidates ----------
+// ---------- find_overlapping_bugs ----------
 
 interface DuplicateScanArgs {
   ledger_id: string;
@@ -2140,7 +2140,7 @@ interface DuplicateScanArgs {
   top?: number;
 }
 
-// Title-overlap score for a candidate cluster. find_duplicate_candidates keys on
+// Title-overlap score for a candidate cluster. find_overlapping_bugs keys on
 // line overlap alone, which co-locates distinct defects that merely share a span;
 // this max pairwise token Jaccard lets a caller rank genuine restatements (near-
 // identical titles) above incidental line-sharing. Lexical only, no model; tokens
@@ -3608,7 +3608,7 @@ export function listWorkHistory(db:Db,args:{ledger_id:string;list_id?:string;ite
   })};});
 }
 
-// ---------- find_similar_bugs ----------
+// ---------- find_similar_titles ----------
 
 interface SimilarBugsArgs {
   ledger_id: string;
@@ -3617,7 +3617,7 @@ interface SimilarBugsArgs {
   top?: number;
 }
 
-// Location-independent dedup. find_duplicate_candidates only clusters bugs whose
+// Location-independent dedup. find_overlapping_bugs only clusters bugs whose
 // line ranges overlap, so two finders who anchor the same defect at different lines
 // (a producer-side vs a consumer-side anchor) never compare. This returns ranked
 // PAIRS of bugs whose titles meet the threshold, regardless of location. Pairs (not
@@ -3781,7 +3781,7 @@ export function addAttachment(db: Db, args: AttachmentOwnerArgs & {
       record_id: subject.kind === "bug" ? publicBugId(db, args.ledger_id, parseBugId(subject.id)) : subject.id };
     for (const [field, context] of [["expected_context", expectedContext], ["metadata.context", producerMetadata?.context]] as const) {
       if (context && (context.ledger_id !== destination.ledger_id || context.kind !== destination.kind || context.record_id !== destination.record_id)) {
-        throw new LedgerError("The declared attachment context does not match the destination.", {
+        throw new LedgerError("The context you supplied names a different ledger, bug or item than the one this attachment would belong to. Compare expected_context with destination_context, then correct whichever is wrong.", {
           code: "ATTACHMENT_CONTEXT_MISMATCH", field, extra: { expected_context: context, destination_context: destination },
         });
       }
@@ -4074,7 +4074,7 @@ function decodeBugChangeCursor(input: string, scope: string[] | null): { lifecyc
     throw new LedgerError("Invalid list_bug_changes cursor.", { code: "INVALID_CURSOR", field: "cursor" });
   }
   if (JSON.stringify(cursor.scope) !== JSON.stringify(scope)) {
-    throw new LedgerError("The change cursor does not match this ledger selection.", {
+    throw new LedgerError("This cursor was made for a different ledger_ids selection. Use the same ledger_ids, or get a new cursor from summarize_ledgers.", {
       code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
     });
   }
@@ -4135,7 +4135,7 @@ export function listBugChanges(db: Db, args: { ledger_ids?: string[]; cursor?: s
     const editRowid = editLogRowid(db);
     const maximum = changeFeedMaximum(db, editRowid);
     if ((after.lifecycle !== undefined && after.lifecycle > maximum.lifecycle) || (after.triage !== undefined && after.triage > maximum.triage)) {
-      throw new LedgerError("The change cursor is ahead of this database.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+      throw new LedgerError("This cursor is newer than the database, which may have been restored or replaced. Get a new cursor from summarize_ledgers.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
     }
     const selectedSql = selected === null ? "" : ` AND ledger_id IN (${selected.map(() => "?").join(",")})`;
     const rows = db.prepare(`SELECT id, ledger_id, bug_seq, bug_uid, event_type, at, actor_id, old_resolution, new_resolution
@@ -4499,7 +4499,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         throw new LedgerError("The search cursor does not match these filters.", { code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh" });
       }
       if (cursor.fingerprint === undefined) {
-        throw new LedgerError("Restart search_bugs without a cursor; this cursor has no membership fingerprint.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+        throw new LedgerError("This cursor was made by an older server version. Restart search_bugs without a cursor.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
       }
       previousFingerprint = cursor.fingerprint;
       try {

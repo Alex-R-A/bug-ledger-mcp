@@ -51,7 +51,7 @@ describe("build publication and source identity", () => {
     writeFileSync(join(repo, "dist/operator-extra.txt"), "retain this file\n");
     const before = digest(join(repo, "dist")), info = call("server_info"), guide = call("how_to_use_this_mcp");
     const index = join(repo, "src/index.ts"), original = readFileSync(index, "utf8");
-    writeFileSync(index, original.replace("LEDGER MCP 0.2 stores", "FAILED_BUILD_MARKER stores") + '\nconst buildSafetyTypeError: number = "invalid";\n');
+    writeFileSync(index, original.replace("LEDGER MCP stores", "FAILED_BUILD_MARKER stores") + '\nconst buildSafetyTypeError: number = "invalid";\n');
     const failedTs = build();
     expect(failedTs.status, failedTs.stdout + failedTs.stderr).not.toBe(0);
     expect(failedTs.stdout + failedTs.stderr).toContain("TS2322");
@@ -63,7 +63,7 @@ describe("build publication and source identity", () => {
     expect(failedNative.status).not.toBe(0);
     expect(digest(join(repo, "dist"))).toEqual(before);
 
-    writeFileSync(index, original.replace("LEDGER MCP 0.2 stores", "CHECKOUT_B_MARKER stores"));
+    writeFileSync(index, original.replace("LEDGER MCP stores", "CHECKOUT_B_MARKER stores"));
     git("add", "src/index.ts"); git("-c", "user.email=fixture@example.test", "-c", "user.name=Fixture", "commit", "-qm", "snapshot B");
     const commitB = git("rev-parse", "HEAD");
     git("checkout", "--detach", "-q", commitA);
@@ -104,7 +104,7 @@ describe("build publication and source identity", () => {
     expect(call("server_info").commit).toBe(shortA);
     expect(call("how_to_use_this_mcp")).toEqual(guide);
     expect(readFileSync(join(repo, "dist/operator-extra.txt"), "utf8")).toBe("retain this file\n");
-    writeFileSync(index, original.replace("LEDGER MCP 0.2 stores", "DIRTY_SNAPSHOT_MARKER stores"));
+    writeFileSync(index, original.replace("LEDGER MCP stores", "DIRTY_SNAPSHOT_MARKER stores"));
     const dirtySnapshot = await race("dirty-snapshot");
     expect(dirtySnapshot.status, dirtySnapshot.output).toBe(0);
     expect(git("status", "--porcelain")).toBe("");
