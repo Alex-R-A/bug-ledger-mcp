@@ -70,7 +70,7 @@ async function setup(args) {
     if (created.status !== 0 || !existsSync(database)) {
       const glibc = process.report?.getReport().header.glibcVersionRuntime;
       fail(created.stderr.includes("version `GLIBC_")
-        ? `the bundled SQLite module needs glibc 2.34 or newer, as in Debian 12, Ubuntu 22.04 or RHEL 9. This system has glibc ${glibc ?? "of an unknown version"}.`
+        ? `the bundled SQLite module needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 or RHEL 8. This system has glibc ${glibc ?? "of an unknown version"}.`
         : `could not create the database.\n${created.stderr}`);
     }
   }

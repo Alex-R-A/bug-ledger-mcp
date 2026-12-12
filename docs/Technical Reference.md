@@ -322,9 +322,12 @@ Ledger requires Node.js 22 or newer and a local filesystem on macOS or Linux.
 Source capture also requires macOS kernel support for `O_RESOLVE_BENEATH` and
 `O_NOFOLLOW_ANY`, or Linux 5.6 or newer with `openat2` permitted by its sandbox.
 Other operating systems and kernels lacking these facilities are unsupported;
-capture refuses to fall back to pathname checks. The bundled SQLite module needs
-glibc 2.34 or newer on Linux (Debian 12, Ubuntu 22.04, RHEL 9), or musl as on
-Alpine Linux; with an older glibc the server cannot start. The included installer supports `claude`, `codex`,
+capture refuses to fall back to pathname checks. The SQLite module
+bundled by `better-sqlite3` needs glibc 2.34 on Linux (Debian 12, Ubuntu 22.04,
+RHEL 9), or musl as on Alpine Linux. For glibc 2.28 to 2.33 (Debian 11, Ubuntu
+20.04, RHEL 8) the package ships the same version in
+`prebuilds/linux-<arch>/better_sqlite3.node`, compiled from that package's
+unmodified source in Red Hat's UBI 8 image, and uses it only there. The included installer supports `claude`, `codex`,
 `antigravity` (Gemini Antigravity, `agy`) and `opencode`. It also accepts
 `gemini` for the older Gemini CLI, which Antigravity replaces.
 
@@ -536,7 +539,9 @@ checkout's `dist` files.
 Releases ship prebuilt helpers. `npm run prebuilds` builds them on an Apple
 Silicon Mac with Docker running: both macOS architectures locally, Linux arm64
 and x64 in `node:22-bullseye` containers (glibc 2.31, with the database file
-helper linked statically), then writes `prebuilds/SHA256SUMS`. `npm pack` and
+helper linked statically), and the SQLite module for older Linux in UBI 8
+(`scripts/build-sqlite.sh`). It must be repeated after every `better-sqlite3`
+update; packing checks that the versions match. It then writes `prebuilds/SHA256SUMS`. `npm pack` and
 `npm publish` refuse to run unless every platform's helpers are present and
 match that file, and unless the build is stamped with a clean commit
 (`LEDGER_ALLOW_DIRTY_PACK=1` overrides that for a local test package). `prebuilds/` is not committed.

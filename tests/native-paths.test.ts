@@ -15,7 +15,7 @@ beforeEach(() => {
   copyFileSync(join(process.cwd(), "dist", "native-paths.js"), join(pkg, "dist", "native-paths.js"));
 });
 afterEach(() => { rmSync(pkg, { recursive: true, force: true }); });
-async function resolver(): Promise<{ nativeHelperPath(name: string): string }> {
+async function resolver(): Promise<{ nativeHelperPath(name: string): string; sqliteBindingPath(version?: string): string | undefined }> {
   return import(`${pathToFileURL(join(pkg, "dist", "native-paths.js")).href}?load=${++loads}`);
 }
 const platform = prebuildPlatform();
@@ -48,5 +48,14 @@ describe("native helper resolution", () => {
     writeFileSync(join(pkg, "prebuilds", "other-platform", "native-capture.node"), "");
     const { nativeHelperPath } = await resolver();
     expect(nativeHelperPath("native-capture.node")).toBe(join(pkg, "dist", "native-capture.node"));
+  });
+
+  it("uses the shipped SQLite module only on a glibc older than better-sqlite3's own supports", async () => {
+    const directory = join(pkg, "prebuilds", `linux-${process.arch}`), shipped = join(directory, "better_sqlite3.node"), { sqliteBindingPath } = await resolver();
+    expect(sqliteBindingPath("2.31")).toBeUndefined(); // Not shipped for this architecture.
+    mkdirSync(directory, { recursive: true }); writeFileSync(shipped, "");
+    for (const version of ["2.28", "2.31", "2.33", "2.33.9000"]) expect(sqliteBindingPath(version), version).toBe(shipped);
+    for (const version of ["2.34", "2.36", "2.40", "3.0", "", "unknown"]) expect(sqliteBindingPath(version), version).toBeUndefined();
+    if (process.platform !== "linux") expect(sqliteBindingPath()).toBeUndefined();
   });
 });

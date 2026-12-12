@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { ADDITIONS_13_TO_14, ADDITIONS_14_TO_15, ADDITIONS_16_TO_17, ADDITIONS_17_TO_18, ADDITIONS_18_TO_19, ADDITIONS_19_TO_20, APPLICATION_ID, SCHEMA_VERSION, SQLITE_SIDECAR_SUFFIXES, assertCurrentSchema, assertSchema13, assertSchema14, assertSchema15, assertSchema16, assertSchema17, assertSchema18, assertSchema19, assertUpgradeBackfillsSafe, backfillLegacyProjects, canonicalDbPath, migrateDuplicateEdgesToUid, migrateQueueItemsToParking, unshadowedRowid, type Db } from "./db.js";
+import { ADDITIONS_13_TO_14, ADDITIONS_14_TO_15, ADDITIONS_16_TO_17, ADDITIONS_17_TO_18, ADDITIONS_18_TO_19, ADDITIONS_19_TO_20, APPLICATION_ID, SCHEMA_VERSION, SQLITE_SIDECAR_SUFFIXES, assertCurrentSchema, assertSchema13, assertSchema14, assertSchema15, assertSchema16, assertSchema17, assertSchema18, assertSchema19, assertUpgradeBackfillsSafe, backfillLegacyProjects, canonicalDbPath, connectSqlite, migrateDuplicateEdgesToUid, migrateQueueItemsToParking, unshadowedRowid, type Db } from "./db.js";
 import { BUG_NOTE_ID_PATTERN } from "./identity.js";
 import { acquireDatabaseGuard, type DatabaseGuard } from "./db-guard.js";
 
@@ -86,7 +86,7 @@ function compareOriginalSchema(source: Db, destination: Db, version: number): vo
     }
     let expected = original.sql;
     if (original.type === "table" && expected !== null && changes[original.name]) {
-      const reference = new Database(":memory:");
+      const reference = connectSqlite(":memory:");
       try {
         reference.exec(expected);
         for (const change of changes[original.name]) reference.exec(`ALTER TABLE ${quoteIdentifier(original.name)} ${change}`);
@@ -282,7 +282,7 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
   try {
     sourceGuard = acquireDatabaseGuard(sourcePath);
     sourceGuard.assertPath();
-    source = new Database(sourcePath, { readonly: true, fileMustExist: true });
+    source = connectSqlite(sourcePath, { readonly: true, fileMustExist: true });
     sourceGuard.assertPath();
     const dataVersion = source.pragma("data_version", { simple: true });
     source.exec("BEGIN");
@@ -307,7 +307,7 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
     await source.backup(destinationPath, { progress: () => 1024 });
     assertDestinationIdentity();
 
-    destination = new Database(destinationPath, { fileMustExist: true });
+    destination = connectSqlite(destinationPath, { fileMustExist: true });
     assertDestinationIdentity();
     destination.pragma("journal_mode = DELETE");
     // Rebuilding queue_items temporarily removes the parent of queue_claims.

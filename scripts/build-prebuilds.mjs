@@ -2,16 +2,20 @@
 // Release step: build the native helpers for every shipped platform into prebuilds/, then write
 // prebuilds/SHA256SUMS. Run on an Apple Silicon Mac with Docker running. macOS helpers are
 // compiled here; Linux helpers are compiled in node:22-bullseye containers (glibc 2.31), with the
-// database file helper linked statically. Not shipped in the package.
+// database file helper linked statically. The SQLite module for glibc 2.28 to 2.33 is compiled in
+// Red Hat's UBI 8 image by build-sqlite.sh. Not shipped in the package.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const out = join(root, "prebuilds");
 const image = "node:22-bullseye";
+const ubi = "registry.access.redhat.com/ubi8/ubi@sha256:97884199d05727fd9d36ce51885a80a2f96a4184b45045be9f44d244b90af1d9";
+const sqliteVersion = JSON.parse(readFileSync(join(root, "node_modules/better-sqlite3/package.json"), "utf8")).version;
 
 function run(command, args, env = process.env) {
   const result = spawnSync(command, args, { cwd: root, stdio: "inherit", env });
@@ -23,7 +27,7 @@ function run(command, args, env = process.env) {
 
 const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
 function checksums() {
-  return platforms.flatMap(dir => ["db-file-helper", "native-capture.node"].map(file =>
+  return platforms.flatMap(dir => ["db-file-helper", "native-capture.node", ...(dir.startsWith("linux-") ? ["better_sqlite3.node", "better-sqlite3.version"] : [])].map(file =>
     `${createHash("sha256").update(readFileSync(join(out, dir, file))).digest("hex")}  ${dir}/${file}`));
 }
 // --check (run by prepack): every platform's helpers exist and match SHA256SUMS, and the build is clean.
@@ -35,6 +39,13 @@ if (process.argv[2] === "--check") {
   if (actual === undefined || actual !== expected) {
     process.stderr.write("build-prebuilds: prebuilds/ is missing a platform or does not match SHA256SUMS; run npm run prebuilds before packing.\n");
     process.exit(1);
+  }
+  for (const dir of ["linux-arm64", "linux-x64"]) {
+    const built = readFileSync(join(out, dir, "better-sqlite3.version"), "utf8").trim();
+    if (built !== sqliteVersion) {
+      process.stderr.write(`build-prebuilds: ${dir} has better-sqlite3 ${built}, but ${sqliteVersion} is installed; run npm run prebuilds.\n`);
+      process.exit(1);
+    }
   }
   // A packed build must name a committed tree: server_info reports this commit to users.
   const { commit } = JSON.parse(readFileSync(join(root, "dist", "build-info.json"), "utf8"));
@@ -60,6 +71,14 @@ for (const [dir, platform] of [["linux-arm64", "linux/arm64"], ["linux-x64", "li
     "-v", `${root}/native:/src/native:ro`, "-v", `${root}/scripts/build-native.mjs:/src/scripts/build-native.mjs:ro`,
     "-v", `${join(out, dir)}:/out`, "-e", "LEDGER_NATIVE_STRICT=1", "-w", "/src", image,
     "node", "scripts/build-native.mjs", "--output", "/out/native-capture.node", "--static-helper"]);
+  // UBI 8 has no Node 22, so take the official build from the Node image.
+  const node = mkdtempSync(join(tmpdir(), "ledger-node-"));
+  try {
+    run("docker", ["run", "--rm", "--platform", platform, "-v", `${node}:/n`, image, "cp", "-R", "/usr/local/bin", "/usr/local/lib", "/usr/local/include", "/n/"]);
+    run("docker", ["run", "--rm", "--platform", platform, "-v", `${root}/node_modules/better-sqlite3:/in/better-sqlite3:ro`, "-v", `${root}/node_modules/node-addon-api:/in/node-addon-api:ro`,
+      "-v", `${root}/scripts/build-sqlite.sh:/build.sh:ro`, "-v", `${node}:/opt/node:ro`, "-v", `${join(out, dir)}:/out`, ubi, "bash", "/build.sh"]);
+  } finally { rmSync(node, { recursive: true, force: true }); }
+  writeFileSync(join(out, dir, "better-sqlite3.version"), `${sqliteVersion}\n`);
 }
 const sums = checksums();
 writeFileSync(join(out, "SHA256SUMS"), `${sums.join("\n")}\n`);

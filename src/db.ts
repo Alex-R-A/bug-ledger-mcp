@@ -7,9 +7,14 @@ import { randomBytes } from "node:crypto";
 import { assertWellFormedText, normalizeEnum, normalizeTag, openLedgerDatabasePaths, parseBugId, sqliteLockKind } from "./util.js";
 import { registerTimestampSortKey, storedTimestampMillis } from "./timestamps.js";
 import { acquireDatabaseGuard, type DatabaseGuard } from "./db-guard.js";
-import { nativeHelperPath } from "./native-paths.js";
+import { nativeHelperPath, sqliteBindingPath } from "./native-paths.js";
 
 export type Db = Database.Database;
+
+/** Opens SQLite with the module that fits this system; see sqliteBindingPath. */
+export function connectSqlite(path: string, options: Database.Options = {}): Db {
+  return new Database(path, { ...options, nativeBinding: sqliteBindingPath() });
+}
 export const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 
 export function unshadowedRowid(db: Db, table: "bugs" | "edit_log"): "rowid" | "_rowid_" | "oid" | undefined {
@@ -1429,7 +1434,7 @@ function inspectExisting(path: string, allowInitialization: boolean): void {
 
   let preview: Db | undefined;
   try {
-    preview = new Database(path, { readonly: true, fileMustExist: true });
+    preview = connectSqlite(path, { readonly: true, fileMustExist: true });
     const identity = inspectIdentity(preview, path);
     if (identity === "empty" && !allowInitialization) {
       throw new Error(`Database at "${path}" is empty and is not an initialized Ledger database.`);
@@ -1586,7 +1591,7 @@ export function openDb(
     const creationUmask = process.umask(0o077);
     try {
       mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-      db = new Database(dbPath, { fileMustExist: !allowInitialization });
+      db = connectSqlite(dbPath, { fileMustExist: !allowInitialization });
     } finally { process.umask(creationUmask); }
     // A fresh SQLite file has no inode before the constructor. Guard it before
     // executing any SQL or configuring WAL; existing files were guarded above.
