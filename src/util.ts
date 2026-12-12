@@ -130,10 +130,17 @@ export const CATEGORIES = [
   "maintainability", "api_contract", "database", "configuration", "other",
 ] as const;
 
-// Normalize enum echo variants: Unicode composition (NFC), case, surrounding
-// space, internal spaces/hyphens, apostrophes ("WON'T FIX" -> wont_fix).
+// Normalize enum echo variants: case, surrounding space, internal
+// spaces/hyphens, apostrophes ("WON'T FIX" -> wont_fix). Project keys are stored
+// in this form, so changing it would split projects in existing databases.
 export function normalizeEnum(input: string): string {
-  return input.normalize("NFC").trim().toLowerCase().replace(/['’]/g, "").replace(/[\s-]+/g, "_");
+  return input.trim().toLowerCase().replace(/['’]/g, "").replace(/[\s-]+/g, "_");
+}
+
+// Tags also fold Unicode composition. Filters apply this to stored tags too, so
+// tags saved in another composition still match.
+export function normalizeTag(input: string): string {
+  return normalizeEnum(input.normalize("NFC"));
 }
 
 // Tags are a free-form, normalized set, not a closed enum: any label is accepted,
@@ -156,7 +163,7 @@ export function canonicalTags(tags: string[]): string[] {
         code: "INVALID_TAG", field: "tags", example: { tags: ["security-sweep"] }, extra: { index },
       });
     }
-    const value = normalizeEnum(tag);
+    const value = normalizeTag(tag);
     if (value.length === 0) {
       throw new LedgerError(`Invalid tag at index ${index}: ${JSON.stringify(tag)} normalizes to an empty label.`, {
         code: "INVALID_TAG",

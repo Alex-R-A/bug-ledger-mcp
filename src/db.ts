@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "nod
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
-import { assertWellFormedText, normalizeEnum, openLedgerDatabasePaths, parseBugId, sqliteLockKind } from "./util.js";
+import { assertWellFormedText, normalizeEnum, normalizeTag, openLedgerDatabasePaths, parseBugId, sqliteLockKind } from "./util.js";
 import { registerTimestampSortKey, storedTimestampMillis } from "./timestamps.js";
 import { acquireDatabaseGuard, type DatabaseGuard } from "./db-guard.js";
 import { nativeHelperPath } from "./native-paths.js";
@@ -1528,7 +1528,7 @@ function configureConnection(db: Db, path: string): void {
   // Legacy tags retain their original bytes. Filter by the same Unicode-aware
   // identity used by canonicalTags without rewriting those stored values.
   db.function("ledger_normalize_tag", { deterministic: true }, (value: unknown) =>
-    typeof value === "string" ? normalizeEnum(value) : null);
+    typeof value === "string" ? normalizeTag(value) : null);
   // Historical attachment owners can use any spelling accepted by parseBugId.
   db.function("ledger_attachment_bug_seq", { deterministic: true }, (value: unknown) => {
     if (typeof value !== "string") return null;

@@ -1,14 +1,16 @@
 // Regressions for the 2026-12-09 whole-project audit (ledger L-4a2ad0ecce5ac25a).
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
+import { addAttachmentFromFile, resolveAttachmentDirectory } from "../src/attachment-files.js";
 import { captureDirtyState } from "../src/git.js";
 import { resolveAndCapture } from "../src/locations.js";
 import {
-  addBug, addListItem, bugChangeCursor, createLedger, createList, getListTree, listBugChanges, listItems, listWorkHistory,
+  addBug, addListItem, bugChangeCursor, createLedger, createList, findLedgers, getListTree, listBugChanges, listItems, listWorkHistory,
   type AddBugArgs,
 } from "../src/ops.js";
 import { moveBug } from "../src/extended-ops.js";
@@ -98,6 +100,27 @@ describe("audit 2026-12-09 regressions", () => {
     }
     // An ordinary file in the same repository is unaffected.
     expect(bug(id).bug_id).toBeTruthy();
+  });
+
+  it("007: refuses an attachment upload of the open database file", () => {
+    const id = ledger("attachment"), directory = resolveAttachmentDirectory(work);
+    const upload = (path: string, sha: string) => addAttachmentFromFile(db, directory, {
+      ledger_id: id, actor_id: "a", name: path, path, expected_sha256: sha, request_id: `upload:${path}`,
+    });
+    for (const path of ["ledger.db", "ledger.db-wal"]) {
+      expect(() => upload(path, "0".repeat(64))).toThrowError(expect.objectContaining({ code: "ATTACHMENT_IS_LEDGER_DATABASE", field: "path" }));
+    }
+    writeFileSync(join(work, "evidence.txt"), "ok");
+    expect(upload("evidence.txt", createHash("sha256").update("ok").digest("hex")).byte_length).toBe(2);
+  });
+
+  it("004: project keys keep the stored spelling that earlier versions wrote", () => {
+    const nfd = "cafe\u0301";
+    // 0.3.0 stored project keys without Unicode composition.
+    expect(createLedger(db, { project_key: nfd, repo_path: repo, name: "first" })).toBeTruthy();
+    createLedger(db, { project_key: nfd, repo_path: repo, name: "second" });
+    expect(db.prepare("SELECT DISTINCT project_key FROM ledgers").pluck().all()).toEqual([nfd]);
+    expect(findLedgers(db, { project_key: nfd })).toMatchObject({ total: 2 });
   });
 
   it("008: a bug filed as refuted produces a refuted triage event", () => {

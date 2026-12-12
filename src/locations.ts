@@ -131,11 +131,12 @@ function sameFile(path: string, target: BigIntStats): boolean {
   } catch { return false; }
 }
 
-function refuseOpenDatabase(path: string, target: BigIntStats): void {
+export function refuseOpenDatabase(path: string, target: BigIntStats, use: "location" | "attachment" = "location"): void {
   for (const database of openLedgerDatabasePaths) {
     if (["", "-wal", "-shm", "-journal"].some(suffix => sameFile(database + suffix, target))) {
-      throw new LedgerError(`"${path}" is a database file Ledger has open. Reading it here would release Ledger's SQLite locks, so it cannot be a bug location.`, {
-        code: "LOCATION_IS_LEDGER_DATABASE", field: "location.path", extra: { path },
+      throw new LedgerError(`"${path}" is a database file Ledger has open. Reading it here would release Ledger's SQLite locks, so it cannot be ${use === "location" ? "a bug location" : "an attachment"}.`, {
+        code: use === "location" ? "LOCATION_IS_LEDGER_DATABASE" : "ATTACHMENT_IS_LEDGER_DATABASE",
+        field: use === "location" ? "location.path" : "path", extra: { path },
       });
     }
   }

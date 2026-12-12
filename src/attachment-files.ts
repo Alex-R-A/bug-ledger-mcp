@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, readSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Db } from "./db.js";
+import { refuseOpenDatabase } from "./locations.js";
 import { openCapturedSource } from "./native-capture.js";
 import { addAttachment, attachmentSubject, getLedger, requireOpenLedger, ATTACHMENT_LIMIT_BYTES, type AttachmentMetadata } from "./ops.js";
 import { assertWellFormedText, LedgerError } from "./util.js";
@@ -62,6 +63,7 @@ function readAttachmentFile(directory: AttachmentDirectory, path: string, expect
     throw unavailableFile(cause);
   }
   if (!inspected.isFile() || inspected.nlink !== 1n) throw unavailableFile();
+  refuseOpenDatabase(path, inspected, "attachment");
   const fd = openAttachmentFile(directory, path);
   const changed = () => new LedgerError("The file changed while it was read. Verify its size and checksum before retrying.", {
     code: "ATTACHMENT_FILE_CHANGED", field: "path", retry: "after_refresh",

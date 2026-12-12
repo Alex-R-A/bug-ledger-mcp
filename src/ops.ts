@@ -1739,7 +1739,7 @@ function applyVerdictEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, ar
             current_verdict: bug.verdict,
             set_by: bug.verifier_actor,
             set_at: bug.verified_at,
-            suggested_tool: "append_bug_note",
+            suggested_tools: ["correct_bug", "append_bug_note"],
           },
         },
       );
