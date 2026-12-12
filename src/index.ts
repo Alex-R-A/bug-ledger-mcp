@@ -1228,7 +1228,7 @@ const hotspotEntry = z.strictObject({
   ledgers: placeCount.describe("Ledgers with a report here."),
 });
 server.registerTool("hotspots", {
-  description: "Show where bugs cluster, by file or directory, in one ledger or across every ledger of a project. Each place is counted by outcome and severity; directory counts include everything below. Ranked by open bugs, or with actionable_only=false by all real ones. Counts are reports: the same bug filed in two ledgers counts twice unless one is marked duplicate.",
+  description: "Count bugs per file or directory to show where they cluster, in one ledger or across every ledger of a project. Use this instead of fetching bugs and counting them yourself. Each place is counted by outcome and severity; directory counts include everything below. Ranked by open bugs, or with actionable_only=false by all real ones. Counts are reports: the same bug filed in two ledgers counts twice unless one is marked duplicate.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
@@ -1757,7 +1757,7 @@ server.registerTool("set_bug_work", {
 }, (args) => run(() => setBugWork(db, args)));
 
 server.registerTool("list_bug_changes", {
-  description: "Monitor filing, resolution and reopening in changes, plus duplicate, refutation and move edits in triage_changes. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection.",
+  description: "Poll for new events with a saved cursor: filing, resolution and reopening in changes, plus duplicate, refutation and move edits in triage_changes. Notes, confirmed verdicts and assignments are not reported here; to catch up on everything since a time, use search_bugs with changed_since. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection.",
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection, cursor: cursorInput.optional().describe("Omit for history, or use summarize_ledgers.change_cursor for future activity. A cursor saved by an older server version also returns the whole triage history once. Use the same ledger selection. Discard after restoring, replacing or compacting the database."),
     limit: z.number().int().min(1).max(500).optional().describe("Maximum records in each stream, applied separately to changes and triage_changes."),
@@ -1781,7 +1781,7 @@ server.registerTool("list_bug_changes", {
 }, (args) => run(() => listBugChanges(db, args)));
 
 server.registerTool("summarize_ledgers", {
-  description: "Get combined bug counts for all or selected ledgers. Use counts.actionable_open for remaining bug work. Pass since to also count how many bugs were filed, closed and reopened from that time on. The response always contains change_cursor; pass it to list_bug_changes to watch for later changes.",
+  description: "Get combined bug counts for all or selected ledgers. Use counts.actionable_open for remaining bug work. Pass since to also count how many bugs were filed, closed and reopened from that time on; to learn which bugs changed and how, use search_bugs with changed_since instead. The response always contains change_cursor; pass it to list_bug_changes to watch for later changes.",
   inputSchema: z.strictObject({ ledger_ids: ledgerSelection, since: zonedTimestamp.optional().describe("Inclusive event-interval start. ISO 8601 with seconds, timezone and at most millisecond precision. Omission returns interval=null.") }),
   outputSchema: z.strictObject({
     as_of: z.string(), ledger_count: z.number().int().min(0),
