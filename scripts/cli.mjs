@@ -67,7 +67,12 @@ async function setup(args) {
     const env = { ...process.env, LEDGER_DB: database, LEDGER_MCP_SERVER: server };
     delete env.LEDGER_REQUIRE_EXISTING_DB;
     const created = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
-    if (created.status !== 0 || !existsSync(database)) fail(`could not create the database.\n${created.stderr}`);
+    if (created.status !== 0 || !existsSync(database)) {
+      const glibc = process.report?.getReport().header.glibcVersionRuntime;
+      fail(created.stderr.includes("version `GLIBC_")
+        ? `the bundled SQLite module needs glibc 2.34 or newer, as in Debian 12, Ubuntu 22.04 or RHEL 9. This system has glibc ${glibc ?? "of an unknown version"}.`
+        : `could not create the database.\n${created.stderr}`);
+    }
   }
   const status = run("install-mcp.mjs", [client, "--server", server, "--database", database]);
   if (status === 0) process.stdout.write(`Restart ${client}, then ask it to call how_to_use_this_mcp.\n`);

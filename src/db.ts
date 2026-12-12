@@ -1344,7 +1344,7 @@ function runDatabaseFileHelper(args: string[]): Buffer {
     maxBuffer: 4096,
   });
   if (result.error) {
-    throw new Error("The native database file helper is missing, incompatible, or did not finish.", { cause: result.error });
+    throw new Error("The native database file helper is missing, incompatible, or did not finish. If it is missing, build it with bug-ledger-mcp build-native, or with npm run build in a source checkout.", { cause: result.error });
   }
   if (result.signal !== null || result.status !== 0) {
     const detail = result.stderr?.toString("utf8").trim() ?? "";

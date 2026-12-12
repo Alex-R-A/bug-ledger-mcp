@@ -24,7 +24,7 @@ function loadNativeCapture(): NativeCapture {
     nativeCapture = loaded as NativeCapture;
     return nativeCapture;
   } catch (cause) {
-    const error = new LedgerError("The native source-capture helper is missing or incompatible. Install a verified release containing its matching helper, or build an isolated release before installation.", {
+    const error = new LedgerError("Ledger's native helper for reading source files is missing or does not fit this system. Build it with bug-ledger-mcp build-native, or with npm run build in a source checkout, then restart the server.", {
       code: "LOCATION_CAPTURE_UNAVAILABLE", field: "location.path", retry: "manual_decision",
     });
     error.cause = cause;

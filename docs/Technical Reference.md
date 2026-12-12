@@ -322,7 +322,9 @@ Ledger requires Node.js 22 or newer and a local filesystem on macOS or Linux.
 Source capture also requires macOS kernel support for `O_RESOLVE_BENEATH` and
 `O_NOFOLLOW_ANY`, or Linux 5.6 or newer with `openat2` permitted by its sandbox.
 Other operating systems and kernels lacking these facilities are unsupported;
-capture refuses to fall back to pathname checks. The included installer supports `claude`, `codex`,
+capture refuses to fall back to pathname checks. The bundled SQLite module needs
+glibc 2.34 or newer on Linux (Debian 12, Ubuntu 22.04, RHEL 9), or musl as on
+Alpine Linux; with an older glibc the server cannot start. The included installer supports `claude`, `codex`,
 `antigravity` (Gemini Antigravity, `agy`) and `opencode`. It also accepts
 `gemini` for the older Gemini CLI, which Antigravity replaces.
 

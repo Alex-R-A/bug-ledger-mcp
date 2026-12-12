@@ -134,7 +134,8 @@ describe("native helper availability", () => {
     const wrapper = await import("../src/native-capture.js");
     expect(load).not.toHaveBeenCalled();
     expect(() => wrapper.openCapturedSource(root, "src/source.ts", 0n, 0n))
-      .toThrowError(expect.objectContaining({ code: "LOCATION_CAPTURE_UNAVAILABLE", retry: "manual_decision", cause }));
+      .toThrowError(expect.objectContaining({ code: "LOCATION_CAPTURE_UNAVAILABLE", retry: "manual_decision", cause,
+        message: expect.stringContaining("bug-ledger-mcp build-native") as string }));
     expect(load).toHaveBeenCalledOnce();
   });
 
