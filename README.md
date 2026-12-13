@@ -67,7 +67,7 @@ yesterday?
 
 ## Install
 
-You need Node.js 22 or newer on macOS or Linux.
+You need Node.js 22.14 or newer on macOS or Linux.
 
 ```sh
 npm install -g bug-ledger-mcp

@@ -237,6 +237,25 @@ async function inventory() {
   return registrations;
 }
 
+// The clients' own commands, or the file to edit where the client has none.
+function removal(item) {
+  if (item.harness === "opencode") return `delete the "ledger" entry under "mcp" in ${item.saved.path}`;
+  return `run: ${{ claude: "claude mcp remove ledger --scope user", codex: "codex mcp remove ledger", antigravity: "agy mcp remove ledger", gemini: "gemini mcp remove ledger --scope user" }[item.harness]}`;
+}
+function replaceHint(item, database) {
+  const path = typeof database === "string" ? ` --database ${/\s/.test(database) ? JSON.stringify(database) : database}` : "";
+  return `To replace this registration, ${removal(item)}\nThen run: bug-ledger-mcp setup ${item.harness}${path}`;
+}
+// Upgrading or removing a Node version can delete the registered Node or the server installed with it.
+function requirePresent(item, path, what, database) {
+  if (typeof path !== "string" || !isAbsolute(path)) return;
+  try { statSync(path); }
+  catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") return;
+    stop(`${item.harness}: its registration uses ${what} at ${path}, which no longer exists, so Ledger cannot start there. Nothing was changed.\n${replaceHint(item, database)}`);
+  }
+}
+
 function savedPaths(item) {
   const entry = item.entry;
   if (!isObject(entry)) stop(`${item.harness}: existing Ledger registration cannot be verified; it was left unchanged.`);
@@ -252,6 +271,8 @@ function savedPaths(item) {
     environment = entry.env;
   }
   if (!isObject(environment) || !own(environment, "LEDGER_DB")) stop(`${item.harness}: existing Ledger registration has no explicit LEDGER_DB; installation refused.`);
+  requirePresent(item, item.harness === "opencode" ? entry.command[0] : entry.command, "Node", environment.LEDGER_DB);
+  requirePresent(item, server, "a Ledger server", environment.LEDGER_DB);
   return {
     server: existingFile(server, `${item.harness} registered server`),
     database: existingFile(environment.LEDGER_DB, `${item.harness} registered LEDGER_DB`, true),
@@ -429,23 +450,41 @@ function writeConfig(item, source, all) {
   throw new AggregateError(errors, message, { cause: errors[0] });
 }
 
+// Homebrew's versioned directory disappears on upgrade; its opt link always names the current one.
+function nodeCommand() {
+  const match = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/(.+)$/.exec(process.execPath);
+  if (match) {
+    const stable = join(match[1], "opt", match[2], match[3]);
+    try { if (realpathSync.native(stable) === realpathSync.native(process.execPath)) return stable; } catch { /* Keep the exact path. */ }
+  }
+  return process.execPath;
+}
+
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
     process.stdout.write("Usage: npm run mcp:install -- <codex|claude|gemini|antigravity|opencode> [--server ABS] [--database ABS]\n");
     return;
   }
-  const request = requestFrom(process.argv.slice(2));
-  if (Number(process.versions.node.split(".")[0]) < 22) stop("Node 22 or newer is required.");
+  // Used by "bug-ledger-mcp setup" to default to the database other clients already share.
+  const query = process.argv.length === 3 && process.argv[2] === "--registered-database";
+  const request = query ? {} : requestFrom(process.argv.slice(2));
+  if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node 22.14 or newer is required.");
   const all = await inventory();
   let shared;
   for (const item of all) {
     if (!own(item, "entry")) continue;
     const paths = savedPaths(item);
-    if (shared && (paths.database !== shared.database || paths.server !== shared.server)) stop("Existing global Ledger registrations disagree on their database or server path; nothing was changed.");
-    shared = paths;
+    if (shared && (paths.database !== shared.database || paths.server !== shared.server)) stop(`Existing global Ledger registrations disagree on their database or server path; nothing was changed.\n${[shared, { ...paths, harness: item.harness }].map(known => `${known.harness}: server ${known.server}, database ${known.database}`).join("\n")}`);
+    shared = { ...paths, harness: item.harness, item };
+  }
+  if (query) {
+    if (shared) process.stdout.write(shared.database);
+    return;
   }
   const selected = all.find((item) => item.harness === request.harness);
   if (own(selected, "entry")) {
+    const wanted = request.server === undefined ? shared.server : existingFile(request.server, "--server");
+    if (wanted !== shared.server) stop(`${request.harness}: Ledger is already registered, but from another copy: ${shared.server}\nThis copy is ${wanted}. Nothing was changed.\n${replaceHint(selected, shared.database)}`);
     process.stdout.write(`${request.harness}: Ledger is already installed; existing registration unchanged.\n`);
     return;
   }
@@ -456,30 +495,31 @@ async function main() {
   }
   const server = existingFile(request.server ?? process.env.LEDGER_MCP_SERVER ?? shared?.server, "--server or LEDGER_MCP_SERVER");
   const database = existingFile(request.database ?? process.env.LEDGER_DB ?? shared?.database, "--database or LEDGER_DB", true);
-  if (shared && (database !== shared.database || server !== shared.server)) stop("The requested database and server must match existing global Ledger registrations; nothing was changed.");
+  if (shared && (database !== shared.database || server !== shared.server)) stop(`The requested database and server must match existing global Ledger registrations; nothing was changed.\n${shared.harness} uses server ${shared.server}\nand database ${shared.database}${server !== shared.server ? `\n${replaceHint(shared.item, shared.database)}` : ""}`);
   for (const path of [server, database]) {
     const stat = statSync(path);
     if (selected.saved.path === path || (selected.saved.stat && selected.saved.stat.dev === stat.dev && selected.saved.stat.ino === stat.ino)) stop("The selected configuration aliases the server or database; installation refused.");
   }
   const schema = databaseHeader(database);
   const env = { LEDGER_DB: database, LEDGER_REQUIRE_EXISTING_DB: "1" };
-  const entry = { command: process.execPath, args: [server], env };
+  const node = nodeCommand();
+  const entry = { command: node, args: [server], env };
   if (request.harness === "codex") {
     const command = selected.command ?? findCommand("codex");
     if (codexEntry(command) !== undefined) stop("codex: a Ledger registration now exists; it was left unchanged.");
     for (const item of all) assertUnchanged(item.saved);
     const envArgs = Object.entries(env).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
-    const result = codex(command, ["mcp", "add", "ledger", ...envArgs, "--", process.execPath, server]);
+    const result = codex(command, ["mcp", "add", "ledger", ...envArgs, "--", node, server]);
     if (result.error || result.status !== 0) stop("codex: installation failed; inspect its registration before retrying.");
   } else {
-    const local = request.harness === "opencode" ? { type: "local", command: [process.execPath, server], environment: env, enabled: true } : entry;
+    const local = request.harness === "opencode" ? { type: "local", command: [node, server], environment: env, enabled: true } : entry;
     const source = insertedSource(selected, local);
     parseConfig({ ...selected.saved, source }, request.harness);
     const backup = writeConfig(selected, source, all);
     if (backup) process.stdout.write(`Previous settings retained at ${JSON.stringify(backup)}. Stop the app and compare this copy if settings changed during installation.\n`);
   }
   process.stdout.write(`${request.harness}: installed Ledger with an explicit shared database path.\n`);
-  process.stdout.write(`Database header reports Ledger schema ${schema}; runtime compatibility and connectivity were not checked.\n`);
+  process.stdout.write(`Database: ${database} (Ledger schema ${schema}).\n`);
 }
 
 try { await main(); }

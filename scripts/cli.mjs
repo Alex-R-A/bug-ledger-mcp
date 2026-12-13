@@ -29,6 +29,11 @@ function fail(message) {
   process.exit(2);
 }
 
+// Older versions lack the Node-API version the SQLite module needs, and crash without a message.
+if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) {
+  fail(`Node.js 22.14 or newer is required. This is ${process.version}, at ${process.execPath}.`);
+}
+
 function run(script, args, env = process.env) {
   const result = spawnSync(process.execPath, [join(here, script), ...args], { stdio: "inherit", env });
   if (result.error) fail(result.error.message);
@@ -57,21 +62,30 @@ async function setup(args) {
     fail(`no native helpers for ${process.platform}-${process.arch} (missing ${missing.join(", ")}). `
       + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Build them with:\n  bug-ledger-mcp build-native");
   }
+  database ??= process.env.LEDGER_DB;
+  if (database === undefined) {
+    const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database"], { encoding: "utf8" });
+    if (registered.status !== 0) { process.stderr.write(registered.stderr); process.exit(2); }
+    database = registered.stdout || undefined;
+  }
   if (database === undefined) {
     const { SCHEMA_VERSION } = await import("../dist/db.js");
-    database = process.env.LEDGER_DB ?? join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
+    database = join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
   }
   if (!isAbsolute(database)) database = resolve(database);
-  if (!existsSync(database)) {
-    process.stdout.write(`Creating the Ledger database at ${database}\n`);
+  // Starting the server once creates a missing database and proves that this copy works with it.
+  const existing = existsSync(database);
+  if (!existing) process.stdout.write(`Creating the Ledger database at ${database}\n`);
+  {
     const env = { ...process.env, LEDGER_DB: database, LEDGER_MCP_SERVER: server };
     delete env.LEDGER_REQUIRE_EXISTING_DB;
-    const created = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
-    if (created.status !== 0 || !existsSync(database)) {
+    if (existing) env.LEDGER_REQUIRE_EXISTING_DB = "1";
+    const started = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
+    if (started.status !== 0 || !existsSync(database)) {
       const glibc = process.report?.getReport().header.glibcVersionRuntime;
-      fail(created.stderr.includes("version `GLIBC_")
+      fail(started.stderr.includes("version `GLIBC_")
         ? `the bundled SQLite module needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 or RHEL 8. This system has glibc ${glibc ?? "of an unknown version"}.`
-        : `could not create the database.\n${created.stderr}`);
+        : `could not ${existing ? "open" : "create"} the database at ${database}. No client was changed.\n${/^\w*Error: (.+)$/m.exec(started.stderr)?.[1] ?? started.stderr}`);
     }
   }
   const status = run("install-mcp.mjs", [client, "--server", server, "--database", database]);

@@ -13,6 +13,8 @@ export type Db = Database.Database;
 
 /** Opens SQLite with the module that fits this system; see sqliteBindingPath. */
 export function connectSqlite(path: string, options: Database.Options = {}): Db {
+  // Without Node-API 10 the module crashes the process instead of failing to load.
+  if (Number(process.versions.napi) < 10) throw new Error(`Ledger needs Node.js 22.14 or newer. This is ${process.version}, at ${process.execPath}.`);
   return new Database(path, { ...options, nativeBinding: sqliteBindingPath() });
 }
 export const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;

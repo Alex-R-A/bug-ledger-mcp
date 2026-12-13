@@ -6,8 +6,8 @@
 // Red Hat's UBI 8 image by build-sqlite.sh. Not shipped in the package.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,6 +46,17 @@ if (process.argv[2] === "--check") {
       process.stderr.write(`build-prebuilds: ${dir} has better-sqlite3 ${built}, but ${sqliteVersion} is installed; run npm run prebuilds.\n`);
       process.exit(1);
     }
+  }
+  // npm leaves build settings from this machine in better-sqlite3/build, with local paths.
+  // The folder holds nothing the package uses, so it must not be bundled.
+  rmSync(join(root, "node_modules/better-sqlite3/build"), { recursive: true, force: true });
+  const bundled = spawnSync("npm", ["ls", "--omit=dev", "--all", "--parseable"], { cwd: root, encoding: "utf8" }).stdout.trim().split("\n").filter(path => path !== root);
+  const personal = [...bundled, ...["dist", "docs", "native", "prebuilds", "scripts", "README.md"].map(path => join(root, path))].flatMap(path =>
+    statSync(path).isDirectory() ? readdirSync(path, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)) : [path])
+    .filter(path => readFileSync(path).includes(homedir()));
+  if (bundled.length === 0 || personal.length > 0) {
+    process.stderr.write(`build-prebuilds: files to be published contain this machine's home path, or the bundled packages could not be listed:\n${personal.join("\n")}\n`);
+    process.exit(1);
   }
   // A packed build must name a committed tree: server_info reports this commit to users.
   const { commit } = JSON.parse(readFileSync(join(root, "dist", "build-info.json"), "utf8"));

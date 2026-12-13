@@ -318,7 +318,7 @@ which earlier builds of the same schema version ignore.
 
 ## Connect an LLM app
 
-Ledger requires Node.js 22 or newer and a local filesystem on macOS or Linux.
+Ledger requires Node.js 22.14 or newer (23.6 or newer on the 23 line) and a local filesystem on macOS or Linux.
 Source capture also requires macOS kernel support for `O_RESOLVE_BENEATH` and
 `O_NOFOLLOW_ANY`, or Linux 5.6 or newer with `openat2` permitted by its sandbox.
 Other operating systems and kernels lacking these facilities are unsupported;

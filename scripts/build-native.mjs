@@ -26,8 +26,7 @@ const compilerHint = process.platform === "darwin"
   : existsSync("/etc/alpine-release")
     ? "Install a C compiler and the kernel headers with: apk add build-base linux-headers"
     : "Install a C compiler and the kernel headers, for example: sudo apt-get install build-essential (Debian, Ubuntu) or sudo dnf install gcc kernel-headers (Fedora)";
-// Shown instead of a stack trace: during npm install the message is the only
-// guidance the user sees.
+// Shown instead of a stack trace: the message is the only guidance the user sees.
 function fail(message) {
   process.stderr.write(`bug-ledger-mcp: ${message}\n`);
   process.exit(1);
@@ -47,9 +46,11 @@ let failure;
 try {
   const temporary = join(staging, "native-capture.node");
   const temporaryDatabaseHelper = join(staging, "db-file-helper");
+  // Otherwise the helpers are marked as needing the macOS version they were built on.
+  const deploymentTarget = "-mmacosx-version-min=11.0";
   const archFlags = options.arch ? ["-arch", options.arch] : [];
   const platformFlags = process.platform === "darwin"
-    ? [...archFlags, "-bundle", "-undefined", "dynamic_lookup"]
+    ? [...archFlags, deploymentTarget, "-bundle", "-undefined", "dynamic_lookup"]
     : ["-shared", "-fPIC"];
   const compiler = process.env.CC || "cc";
   // Development and release builds (LEDGER_NATIVE_STRICT=1) treat warnings as
@@ -66,7 +67,7 @@ try {
     failure = `Native source capture build failed: ${result.error?.message ?? `compiler exited ${result.status}`}. ${compilerHint}, or set CC to a working C compiler.`;
   }
   const databaseResult = failure === undefined && spawnSync(compiler, [
-    "-std=c11", "-O2", ...warnings, ...archFlags, ...(options.staticHelper ? ["-static"] : []),
+    "-std=c11", "-O2", ...warnings, ...archFlags, ...(process.platform === "darwin" ? [deploymentTarget] : []), ...(options.staticHelper ? ["-static"] : []),
     join(root, "native/db_file_helper.c"), "-o", temporaryDatabaseHelper,
   ], { stdio: "inherit" });
   if (databaseResult && (databaseResult.error || databaseResult.status !== 0)) {

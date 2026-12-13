@@ -53,7 +53,7 @@
     "prebuilds": "node scripts/build-prebuilds.mjs"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=22.14.0"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
