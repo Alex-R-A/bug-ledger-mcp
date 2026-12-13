@@ -255,6 +255,69 @@ chunks. Continue with `next_cursor`; a budget too small even for an identity and
 continuation returns `BUDGET_TOO_SMALL`. The surrounding MCP message is excluded
 from this limit.
 
+### Find prior decisions before assigning work
+
+Use `search_prior_work` to check a proposed change across bugs and tasks.
+Select up to 500 exact `ledger_ids`, including closed audits. To search
+a project, page through `list_project_ledgers` first. A `seed` identifies
+one bug or task leaf by `ledger_id`, `kind` (`bug` or `item`) and
+`record_id`. With no explicit selection it searches only the seed ledger.
+It excludes the seed from results and checks direct links and explicit ID
+mentions. Links to other audits never widen the selection.
+
+For a proposed retry, pass `questions` such as
+`["receipt",{"alternatives":["retry","replay"]}]`. Each concept gets a
+separate question. Any term can match. Supply up to 50 literal alternatives
+in total, each a single paragraph of up to 275 UTF-16 units. Matching
+ignores case and uses substrings unless `whole_word` is true. A `draft`
+without questions is one literal phrase. With questions, only those terms
+and explicit IDs in the draft guide the search. Use either draft or seed.
+Add `paths` for exact case-sensitive filenames or paths, `tags` for
+normalized labels, or `references` for known qualified records and their
+mentions. Each adds leads independently. A shared filename does not
+establish an edit conflict. A bare legacy bug number in prose is ambiguous.
+
+The search covers task instructions, current resolution text, bug prose,
+judgments and bug notes across all states. It includes refuted findings
+and duplicates. Check the canonical pointer and the report's own evidence.
+`search_tasks` still searches content alone. For gaps, repeat the same
+search without a cursor and with `data_mode` set to `values`. This also
+searches nested strings on previously unmatched tasks. Matches inside
+data come first in this mode. Keys alone do not match. Use
+`list_work_history` for earlier decisions cleared by reopening and
+`read_attachment` for cited evidence. History, attachment bodies and
+live source files are outside this search.
+
+Direct addresses, seed relationships, ID mentions and file clues precede
+ordinary text. Ranking favors distinct questions together in one paragraph
+within 275 units, then across a record, then distinct terms. A repeated
+literal cannot earn two votes. Term indexes start at zero. `total` counts
+unique records, and `visible` counts records showing the match in this
+page's excerpts. Check unmatched questions and matches without visible
+evidence separately. Try other terms or widen the selected ledgers when
+needed. Neither a hit nor an empty result decides whether two changes
+can proceed independently.
+
+Inspect the recorded resolution alongside the proposal. For bugs,
+`notes.match_id` identifies the strongest matching note and
+`notes.latest_id` identifies the newest. An omitted note can qualify
+both. Use `list_bug_notes` to check the rest. Open each excerpt with its
+`reader`. Use `record_id` as `item_id` for task fields, or as `bug_id`
+with `ledger_id` for bug fields. Pass the exact `field_path` segments.
+For a note use `read_bug_note` with `note_id` alone as the locator. Supply
+`expected_hash` and start at offset zero for full context. Follow
+`next_offset` and recheck ownership before relying on a result.
+
+Pages default to 20 records (maximum 100) and 16 KiB (maximum 1 MiB)
+of UTF-8 result data including the cursor. Increase `max_bytes` on
+`BUDGET_TOO_SMALL`. A truncated record keeps its address. Follow
+`next_cursor` unchanged until null, changing only `limit` or `max_bytes`.
+A null cursor ends record paging even if evidence is incomplete. Restart
+without a cursor on `CURSOR_STALE` or `CURSOR_MISMATCH`. Each page reads
+a fresh snapshot and checks the ordered results and evidence for changes.
+
+### Inspect stored bug locations
+
 Ordinary bug locations retain the file's report-time SHA-256 checksum. Reads
 compare the whole file and captured range separately. For a sanitized report,
 set `metadata_only:true` on the line-range location. Ledger records the path

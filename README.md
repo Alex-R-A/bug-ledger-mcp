@@ -65,6 +65,12 @@ Use ledger. What is still open in "payments-audit", and what changed since
 yesterday?
 ```
 
+Before assigning a change, ask your agent to search earlier decisions in
+the relevant audits with `search_prior_work`. For example, ask what was
+decided about retrying a payment after a lost receipt. The agent can find
+a closed bug, a later correction or a completed task that deferred the
+idea. Ask it to read the cited evidence before recommending a change.
+
 ## Install
 
 You need Node.js 22.14 or newer on macOS or Linux.

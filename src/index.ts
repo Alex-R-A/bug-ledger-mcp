@@ -25,6 +25,7 @@ import {
   removeRelatedLink, searchTasks, setItemTags, tagCloud, editTask } from "./extended-ops.js";
 import { getCompactBugs, COMPACT_BUG_FIELDS } from "./compact-reads.js";
 import { searchCompactBugs } from "./compact-search.js";
+import { searchPriorWork } from "./prior-work.js";
 import { findSimilarToBug, findSimilarToDraft, searchAttachments } from "./discovery.js";
 import { createQueue, enqueueQueueItem, enqueueQueueItems, finishQueueItem, listQueueItems, listQueues, parkQueueItem, queueItemOutput, releaseQueueItem, resumeQueueItem, takeQueueItem } from "./queues.js";
 import { appendBugLocations, APPEND_LOCATION_LIMIT, BUG_LOCATION_LIMIT } from "./bug-locations.js";
@@ -362,6 +363,8 @@ CHOOSE THE SMALLEST READ
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
 - ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
 - remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key.
+- search_prior_work: compare earlier bugs and tasks before assigning work. Pass ledger_ids and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
+- Task data values are unsearched by default. Repeat search_prior_work with data_mode=values and no cursor to include them. Use record_id as item_id for items or as bug_id with ledger_id for bugs. Read cited evidence with read_list_item_field, read_bug_field or read_bug_note by note_id. Copy expected_hash from the excerpt and start at offset 0 for full context. Recheck current ownership. Use read_attachment for cited attachment IDs.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
 - Use get_bugs for full records in one ledger. Pass ledger_id and a bug_ids array, even for one bug. Use get_bugs_across_ledgers across ledgers with a references array of {ledger_id, bug_id} and per-address lookup errors. Set check_files=false on either tool to skip current-file access.
 - read_bug_field: one stored field, such as field_path=["smallest_safe_fix"], or one note, in chunks. read_bug_fields: up to 32 selections of one bug in one snapshot with per-field errors and a total UTF-8 budget. Neither accesses current files.
@@ -399,7 +402,7 @@ REPORT, REVIEW AND RESOLVE
 - verify_bug records confirmed, partial or refuted on a pending report. It does not rerun or prove the finding. To replace a verdict that is already confirmed, partial or refuted, use correct_bug with changes.verdict. Severity and categories stay as reported unless you supply new ones.
 - mark_duplicate records that bug_id is a repeat of the bug in canonical_bug_ref={ledger_id,bug_id}, which may be in another ledger. To close the problem later, resolve the canonical bug; the duplicate needs no closing. Supply expected_revision for the source and expected_target_revision for the selected target. The source ledger must be open; the target may be closed. Resolution stays unchanged; force cannot bypass cycles. Review candidate evidence first: overlapping lines or similar titles do not establish equivalence.
 - Full duplicate_of and summary canonical_bug_ref identify the current terminal root with both ledger_id and bug_id. Equal local IDs in different ledgers identify different reports. Repeating an assertion with the same terminal root is a no-op that preserves the original direct target and its history.
-- Check actionable in search results or queue bug references before assigning work. If a bug is marked duplicate, work on the bug its canonical reference names. self_verified=true means the reporter judged their own report, so no one else has reviewed it.
+- Check actionable in search results or queue bug references before assigning work. If a bug is marked duplicate, work on the bug its canonical reference names. self_verified=true means the reporter and verifier labels match. Neither value proves whether another reviewer checked the report.
 - find_overlapping_bugs and find_similar_titles always exclude already-marked duplicates. actionable_only=false adds refuted/resolved candidates but does not remove that exclusion. A connected overlap cluster need not overlap pairwise; its title_similarity is the maximum pairwise score.
 - Cross-ledger candidates include both addresses and, by default, resolved reports. mark_duplicate records equivalence across ledgers; related links record a broader association.
 - find_similar_to_bug includes duplicate-classified and, by default, resolved candidates, excluding only the seed itself. threshold defaults to 0.5, limit to 25, and canonical_ref identifies the qualified terminal duplicate root. Scores suggest review, not equivalence.
@@ -425,10 +428,10 @@ COUNTS, DATES AND MONITORING
 - Start monitoring from summarize_ledgers.change_cursor with the same ledger selection, then retain list_bug_changes.next_cursor even when a page is empty. Omit the cursor to start from recorded history. Discard feed cursors after restoring or replacing database history.
 - Case-insensitive text searches use Unicode lowercase and treat both Greek sigma forms alike; they do not apply full Unicode case folding. Bug prose search includes appended bug notes and trims leading/trailing query whitespace. whole_word=true requires query or queries and matches the literal term or phrase with Unicode word boundaries, excluding matches inside concurrency, currency_code or currencyCode when querying currency. Default substring search remains available; no stemming or semantic matching is performed.
 - search_bugs(reporter_actor=...) matches that exact literal reporter label. Use compact fields reporter_actor and created_at with severity/verdict/resolution for personal filing reports; ledger_summary totals cover the entire ledger, not one reporter.
-- Task queries search leaf content; task data JSON and attachment contents are not text-indexed. All requested normalized tags must match.
+- search_tasks queries match leaf content only and require all requested tags. Use search_prior_work to search resolutions or nested task data. Each tag there is an independent lead. Attachment bodies are excluded.
 
 READ SIZE AND SOURCE CHECKS
-- get_compact_bugs, search_bugs(view="compact"), find_similar_to_bug, find_similar_to_draft and search_attachments default max_bytes=16384, maximum 1048576. The hard UTF-8 budget covers JSON.stringify of the entire successful result_data, including envelope, cursor and outcomes. MCP text duplication, wire framing and whole-call errors are excluded. BUDGET_TOO_SMALL requires a larger budget.
+- get_compact_bugs, search_prior_work, search_bugs(view="compact"), find_similar_to_bug, find_similar_to_draft and search_attachments default max_bytes=16384, maximum 1048576. The hard UTF-8 budget covers JSON.stringify of the entire successful result_data, including envelope, cursor and outcomes. MCP text duplication, wire framing and whole-call errors are excluded. BUDGET_TOO_SMALL requires a larger budget.
 - get_compact_bugs accepts 1..100 qualified references from one or more ledgers and preserves repeats with input_index. Split larger inputs into batches of at most 100; each batch has its own cursor. fields replaces optional metadata; [] keeps identity/revision. Normal records always include ledger_id, bug_id and revision. Oversized records become explicit truncated stubs, retaining identity/revision when they fit and otherwise input_index only. Follow next_cursor with the same ordered references and projection; max_bytes may change but does not raise the input-count limit. No tail address/error arrays are returned.
 - Compact reporter_actor and created_at are opt-in fields; existing default projections stay unchanged. These are recorded actor/time metadata, not proof of identity or independent review.
 - search_tasks defaults include_resolution=true and include_data=false. For smaller discovery reads, set include_resolution=false. Optional max_bytes=1..1048576 bounds the complete UTF-8 result_data including cursor, without a mode gate or first-record overflow. Oversized tasks become identity stubs with truncated=true; read_list_item_field retrieves their omitted fields. Stubs advance next_cursor; BUDGET_TOO_SMALL requires a larger budget. Output options may change between pages; filters and matching membership must remain the same.
@@ -1811,7 +1814,7 @@ const bugChangeOutput = {
   last_changed_at: z.string().optional(),
 };
 server.registerTool("search_bugs", {
-  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. To look for several words or phrases, pass them all in queries instead of calling once per term. To catch up on what happened since a time, use changed_since. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
+  description: 'Find bugs across ledgers by ID, prose, tags, paths, dates or work fields. For decisions across bugs and tasks use search_prior_work. To look for several words or phrases, pass them all in queries instead of calling once per term. To catch up on what happened since a time, use changed_since. Filter open or closed matches with status. The total in the response counts all matching bugs, not only those on this page. For selected metadata, set view=compact and use fields=["resolution","actionable"] or other supported fields. Use read_bug_fields for report text. For remaining work use actionable_only=true. Follow canonical references for duplicates. Keep filters and fields unchanged when paging. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor.',
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection,
     project_key: storedLookupText.optional().describe("Only bugs in ledgers with this project_key. Combines with ledger_ids."),
@@ -1893,7 +1896,7 @@ const draftSimilarMatch = similarMatch.safeExtend({ preview: z.strictObject({
   code_path: z.string().max(400), failure: z.string().max(400),
 }).optional().describe("Optional stored prose prefixes, at most 400 UTF-16 units each; omitted before identity stubs when the byte budget is tight.") });
 server.registerTool("find_similar_to_draft", {
-  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers and pass them to search_bugs. Creates no report. mode=location finds reports on the same lines, however they are worded. mode=title finds only titles that share words, so an empty result there does not mean the bug is new. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. A match is only a candidate: read it before deciding that it is the same bug.",
+  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers and pass them to search_bugs. Use search_prior_work to include tasks and prior decisions. Creates no report. mode=location finds reports on the same lines, however they are worded. mode=title finds only titles that share words, so an empty result there does not mean the bug is new. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. A match is only a candidate: read it before deciding that it is the same bug.",
   inputSchema: z.strictObject({ ledger_id: nonBlank.describe("Existing context ledger determines the original project_key and repository; linked project membership does not expand the search."), title: nonBlank.optional(),
     locations: z.array(lineLocation).min(1).max(1000).optional().describe("Resolved positive line ranges for location mode; snippets are not accepted. Absolute or repository-relative paths are compared using physical path identity, without reading file contents."),
     mode: lenientEnum(["title", "location"]).optional().describe("Default title requires title. location requires locations. Only the selected signal is used."),
@@ -2009,7 +2012,7 @@ server.registerTool("add_related_link", {
 }, (args) => run(() => addRelatedLink(db, args)));
 
 server.registerTool("list_related_links", {
-  description: "Read related-to links from one current bug or item. Endpoints use current locators after moves; removed item endpoints remain visible from surviving records. CURSOR_STALE requires restarting for the same record.",
+  description: "Read related-to links from one current bug or item. Use search_prior_work to find unlinked evidence too. Endpoints use current locators after moves; removed item endpoints remain visible from surviving records. CURSOR_STALE requires restarting for the same record.",
   inputSchema: relatedEndpoint.safeExtend({ cursor:cursorInput.optional(),limit:z.number().int().min(1).max(500).optional() }),
   outputSchema: z.strictObject({ total:z.number().int().min(0),returned:z.number().int().min(0),next_cursor:z.string().nullable(),links:z.array(relatedLinkOutput) }),
   annotations: { readOnlyHint:true,openWorldHint:false },
@@ -2055,6 +2058,74 @@ server.registerTool("edit_task", {
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, (args) => run(() => editTask(db, args)));
 
+const priorAddress = z.strictObject({ kind: z.enum(["bug", "item"]), ledger_id: z.string(), record_id: z.string() });
+const priorTarget = priorAddress.extend({ state: z.enum(["selected", "outside_scope", "unavailable", "structural"]) });
+const priorLink = z.strictObject({ relation: z.enum(["related", "incoming", "outgoing", "duplicate_of", "duplicate"]),
+  target: priorTarget, id: z.string().optional() });
+const priorStrings = z.array(z.string());
+const priorCount = z.number().int().nonnegative();
+const priorTermIDs = z.array(priorCount).describe("Zero-based indexes into the response terms array.");
+const priorCitation = z.strictObject({ id: z.string(), field_path: priorStrings, note_id: z.string().optional(),
+  ledger_id: z.string().optional(), name: z.string().optional(), ambiguous: z.boolean().optional() });
+const priorExcerpt = z.strictObject({
+  reader: z.enum(["read_list_item_field", "read_bug_field", "read_bug_note"]).describe("For notes use note_id alone. Otherwise pass field_path and the current record address. Copy expected_hash to detect changes."),
+  field_path: priorStrings, note_id: z.string().optional(), created_at: z.string().optional(), actor: z.string().optional(),
+  excerpt: z.string(), offset: priorCount, length: priorCount, expected_hash: z.string(), truncated: z.boolean(), terms: priorTermIDs,
+});
+const priorHit = priorAddress.extend({
+  title: z.string(), title_truncated: z.boolean(), status: z.string(), matched_terms: priorTermIDs, matched_paths: priorStrings, matched_tags: priorStrings,
+  proximity: z.enum(["none", "single", "together", "scattered"]), reasons: priorStrings,
+  excerpts: z.array(priorExcerpt), omitted_matching_fields: priorCount,
+  links: z.array(priorLink), omitted_links: priorCount, citations: z.array(priorCitation), omitted_citations: priorCount,
+  incomplete: z.boolean(), truncated: z.literal(false),
+});
+const priorResult = z.union([
+  priorHit.extend({ kind: z.literal("item"), list_id: z.string(), completed_at: z.string().nullable(),
+    resolution: z.strictObject({ field_path: priorStrings, excerpt: z.string(), length: priorCount, expected_hash: z.string(),
+      truncated: z.boolean(), keys: priorStrings, omitted_keys: priorCount }).nullable(),
+    data_keys: z.strictObject({ present: z.boolean(), keys: priorStrings, omitted_keys: priorCount }) }),
+  priorHit.extend({ kind: z.literal("bug"), revision: priorCount, severity: z.string(), verdict: z.string(),
+    self_verified: z.boolean(), actionable: z.boolean(), duplicate_of: priorTarget.nullable(), resolution_reason: priorExcerpt.nullable(),
+    notes: z.strictObject({ total: priorCount, omitted: priorCount, match_id: z.string().nullable(), latest_id: z.string().nullable(),
+      newer_than_match: priorCount.nullable() }).describe("match_id identifies the strongest matching note. latest_id may be unrelated. Use list_bug_notes to check omitted qualifications.") }),
+  priorAddress.extend({ list_id: z.string().optional(), status: z.string(), truncated: z.literal(true), incomplete: z.literal(true) }),
+]);
+const priorTerm = nonBlank.max(275);
+const priorEndpoint = relatedEndpoint.safeExtend({
+  kind: lenientEnum(["bug","item"]).describe("Use bug for a finding or item for a task leaf. A nested-list container cannot be searched as a task."),
+});
+server.registerTool("search_prior_work", {
+  description: "Before assigning work, find earlier decisions and counterexamples across bugs and tasks, including closed work, resolutions and bug notes. Supply questions and ledger_ids, or start from a seed. Check links, citations and omitted evidence. Read full sources before relying on a match. No hits cannot establish independence.",
+  inputSchema: z.strictObject({
+    ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Required unless a seed supplies its ledger. Links never widen it."),
+    seed: priorEndpoint.optional().describe("Starting bug or task leaf. Find its direct links and explicit ID mentions. Seed excluded from totals. Add questions for behavior and paths for file matches."),
+    draft: nonBlank.optional().describe("Unfiled text. Without questions it is one literal phrase up to 275 characters. With questions only those terms and explicit IDs from the draft are used. Omit with seed."),
+    questions: z.array(z.union([priorTerm, z.strictObject({ label: nonBlank.max(120).optional(),
+      alternatives: z.array(priorTerm).min(1).max(MAX_SEARCH_QUERIES) })])).min(1).max(MAX_SEARCH_QUERIES).optional()
+      .describe('Use separate questions for independent concepts, e.g. ["receipt",{"alternatives":["retry","replay"]}]. Any term can match. Group synonyms only. At most 50 terms total. Labels are not searched.'),
+    whole_word: z.boolean().optional().describe("Default false for case-insensitive literal substrings. True requires Unicode word boundaries."),
+    paths: z.array(nonBlank).min(1).max(50).optional().describe("Case-sensitive filenames or paths in prose and stored locations. Independent leads, without current file access."),
+    references: z.array(priorEndpoint).min(1).max(50).optional().describe("Include these qualified records and search for their IDs. Use current addresses in selected ledgers."),
+    tags: z.array(storedTag).min(1).max(50).optional().describe("Any normalized tag adds a lead. Untagged text hits stay eligible."),
+    data_mode: lenientEnum(["off", "values"]).optional().describe("Default off. Repeat without cursor using values to search nested data strings on every selected task, including earlier misses."),
+    limit: z.number().int().min(1).max(100).optional().describe("Default 20 records. The byte limit can shorten a page."),
+    max_bytes: z.number().int().min(1).max(1048576).optional().describe("Hard UTF-8 result budget including cursor. Default 16384. Increase on BUDGET_TOO_SMALL."),
+    cursor: z.string().max(512).optional().describe("Continue the same search. Only limit and max_bytes may change. Restart on CURSOR_STALE or CURSOR_MISMATCH."),
+  }),
+  outputSchema: z.strictObject({
+    ledger_ids: priorStrings, closed_ledger_ids: priorStrings, seed: priorAddress.optional(), seed_links: z.array(priorLink).optional(),
+    omitted_seed_links: priorCount.optional(), seed_citations: z.array(priorCitation).optional(), omitted_seed_citations: priorCount.optional(),
+    data_mode: z.enum(["off", "values"]), data_hint: z.string().optional(), whole_word: z.boolean(), window_chars: priorCount, paths: priorStrings, tags: priorStrings,
+    excluded: priorStrings, total: priorCount, text_hits: priorCount, additional: priorCount, together: priorCount, scattered: priorCount,
+    data_hits: priorCount.optional(), data_only: priorCount.optional(),
+    terms: z.array(z.strictObject({ term: z.string(), total: priorCount, visible: priorCount })),
+    questions: z.array(z.strictObject({ label: z.string().optional(), terms: priorTermIDs, total: priorCount, visible: priorCount })),
+    results: z.array(priorResult), returned: priorCount, next_cursor: z.string().nullable(),
+    budget_scope: z.literal("result_data"), max_bytes: priorCount,
+  }),
+  annotations: { readOnlyHint: true, openWorldHint: false },
+}, args => run(() => searchPriorWork(db, args)));
+
 const taskSearchOutput = z.strictObject({
   item_id:z.string(),list_id:z.string(),ledger_id:z.string(),content:z.string(),status:z.enum(["pending","done"]),tags:z.array(z.string()),
   assigned_to:z.string().nullable(),created_by:z.string(),created_at:z.string(),completed_by:z.string().nullable(),completed_at:z.string().nullable(),
@@ -2062,7 +2133,7 @@ const taskSearchOutput = z.strictObject({
 });
 const taskSearchStub = z.strictObject({ item_id:z.string(),list_id:z.string(),ledger_id:z.string(),truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Search task leaves across ledgers by content, tags, dates or assignee. Use include_resolution=false for discovery without completion bodies; optional max_bytes independently bounds the complete result. Oversized tasks become explicit identity stubs; read_list_item_field retrieves their content or resolution. For currently done tasks since a time, use completed_since; the response's total field is the count. Filters combine with AND; restart stale cursors.",
+  description: "Search task leaves across ledgers by content, tags, dates or assignee. Use search_prior_work for matches inside resolutions, data or bug notes. Use include_resolution=false for discovery without completion bodies; optional max_bytes independently bounds the complete result. Oversized tasks become explicit identity stubs; read_list_item_field retrieves their content or resolution. For currently done tasks since a time, use completed_since; the response's total field is the count. Filters combine with AND; restart stale cursors.",
   inputSchema: z.strictObject({
     ledger_ids:ledgerSelection,status:lenientEnum(["pending","done","all"]).optional().describe("Default all; pending includes legacy non-done tasks. Search results report those tasks as pending."),query:nonBlank.optional().describe("Case-insensitive substring of task content only; data JSON and attachments are not searched."),tags:z.array(storedTag).optional().describe("All normalized requested tags must match."),assigned_to:nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."),
     created_since:zonedTimestamp.optional().describe("Inclusive task-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."),completed_since:zonedTimestamp.optional().describe("Inclusive completion bound for tasks done now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened tasks and conflicts with status=pending."),include_data:z.boolean().optional().describe("Default false; true includes stored task data independently of include_resolution. Identity stubs omit all bodies."),

@@ -3,7 +3,7 @@ import type { Db } from "./db.js";
 // Default lowercasing is context-sensitive for Greek final sigma. Folding both
 // lowercase forms together makes literal substring matching independent of the
 // characters that follow the query in a stored value.
-function folded(value: string): string {
+export function folded(value: string): string {
   return value.toLowerCase().replace(/\u03c2/g, "\u03c3");
 }
 
@@ -22,6 +22,10 @@ function wordAfter(value: string, offset: number): boolean {
   return offset < value.length && wordCharacter.test(String.fromCodePoint(value.codePointAt(offset)!));
 }
 
+export function wordBoundaries(text: string, start: number, end: number): boolean {
+  return !wordBefore(text, start) && !wordAfter(text, end);
+}
+
 function foldedMatcher(query: string, wholeWord: boolean): (text: string) => boolean {
   const needle = folded(query);
   if (!wholeWord) return text => text.includes(needle);
@@ -30,7 +34,7 @@ function foldedMatcher(query: string, wholeWord: boolean): (text: string) => boo
     while (from <= text.length) {
       const at = text.indexOf(needle, from);
       if (at < 0) return false;
-      if (!wordBefore(text, at) && !wordAfter(text, at + needle.length)) return true;
+      if (wordBoundaries(text, at, at + needle.length)) return true;
       from = at + 1;
     }
     return false;
