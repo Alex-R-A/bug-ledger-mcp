@@ -124,7 +124,8 @@ describe("one-shot CLI transport failures using synthetic servers", () => {
     const result = await run("closed-input", { args: { evidence: "PRIVATE_PAYLOAD_".repeat(7000) } });
     expect(result.exceededDeadline).toBe(false); expect(result.code).toBe(1); expect(result.stdout).toBe("");
     expect(result.stderr).toMatch(/mcp-call: (tools\/call|notifications\/initialized):/);
-    expect(result.stderr).toContain("EPIPE"); expect(result.stderr).not.toContain("Unhandled");
+    // The failed write and the server's exit are reported by the system in either order.
+    expect(result.stderr).toMatch(/EPIPE|server closed/); expect(result.stderr).not.toContain("Unhandled");
     expect(result.stderr).not.toContain("PRIVATE_PAYLOAD_"); expect(recordedCalls()).toEqual([]);
   });
 
