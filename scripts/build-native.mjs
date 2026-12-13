@@ -40,8 +40,14 @@ if (!include) {
 }
 const output = options.output ?? join(root, "dist/native-capture.node");
 const databaseHelper = join(dirname(output), "db-file-helper");
-mkdirSync(dirname(output), { recursive: true });
-const staging = mkdtempSync(join(dirname(output), ".native-capture-"));
+let staging;
+try {
+  mkdirSync(dirname(output), { recursive: true });
+  staging = mkdtempSync(join(dirname(output), ".native-capture-"));
+} catch (error) {
+  if (!["EACCES", "EPERM", "EROFS"].includes(error?.code)) throw error;
+  fail(`No permission to write to ${dirname(output)}. Run this command as the user who installed the package; if you installed it with sudo, use: sudo bug-ledger-mcp build-native`);
+}
 let failure;
 try {
   const temporary = join(staging, "native-capture.node");

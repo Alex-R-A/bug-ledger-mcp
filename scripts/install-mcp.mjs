@@ -242,21 +242,28 @@ function removal(item) {
   if (item.harness === "opencode") return `delete the "ledger" entry under "mcp" in ${item.saved.path}`;
   return `run: ${{ claude: "claude mcp remove ledger --scope user", codex: "codex mcp remove ledger", antigravity: "agy mcp remove ledger", gemini: "gemini mcp remove ledger --scope user" }[item.harness]}`;
 }
-function replaceHint(item, database) {
+// Every outdated registration at once: one that remains would block registering the others.
+function replaceHint(items, database) {
   const path = typeof database === "string" ? ` --database ${/\s/.test(database) ? JSON.stringify(database) : database}` : "";
-  return `To replace this registration, ${removal(item)}\nThen run: bug-ledger-mcp setup ${item.harness}${path}`;
+  return [`To replace ${items.length === 1 ? "this registration" : "these registrations"}:`,
+    ...items.map(item => `  ${item.harness}: ${removal(item)}`), "Then run:",
+    ...items.map(item => `  bug-ledger-mcp setup ${item.harness}${path}`)].join("\n");
 }
+const registeredCommand = item => item.harness === "opencode"
+  ? { node: item.entry?.command?.[0], server: item.entry?.command?.[1] } : { node: item.entry?.command, server: item.entry?.args?.[0] };
+const gone = path => {
+  if (typeof path !== "string" || !isAbsolute(path)) return false;
+  try { statSync(path); return false; }
+  catch (error) { return error?.code === "ENOENT" || error?.code === "ENOTDIR"; }
+};
 // Upgrading or removing a Node version can delete the registered Node or the server installed with it.
-function requirePresent(item, path, what, database) {
-  if (typeof path !== "string" || !isAbsolute(path)) return;
-  try { statSync(path); }
-  catch (error) {
-    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") return;
-    stop(`${item.harness}: its registration uses ${what} at ${path}, which no longer exists, so Ledger cannot start there. Nothing was changed.\n${replaceHint(item, database)}`);
-  }
+function requirePresent(item, path, what, database, all) {
+  if (!gone(path)) return;
+  const outdated = all.filter(other => own(other, "entry") && Object.values(registeredCommand(other)).some(gone));
+  stop(`${item.harness}: its registration uses ${what} at ${path}, which no longer exists, so Ledger cannot start there. Nothing was changed.\n${replaceHint(outdated, database)}`);
 }
 
-function savedPaths(item) {
+function savedPaths(item, all) {
   const entry = item.entry;
   if (!isObject(entry)) stop(`${item.harness}: existing Ledger registration cannot be verified; it was left unchanged.`);
   let server;
@@ -271,8 +278,8 @@ function savedPaths(item) {
     environment = entry.env;
   }
   if (!isObject(environment) || !own(environment, "LEDGER_DB")) stop(`${item.harness}: existing Ledger registration has no explicit LEDGER_DB; installation refused.`);
-  requirePresent(item, item.harness === "opencode" ? entry.command[0] : entry.command, "Node", environment.LEDGER_DB);
-  requirePresent(item, server, "a Ledger server", environment.LEDGER_DB);
+  requirePresent(item, registeredCommand(item).node, "Node", environment.LEDGER_DB, all);
+  requirePresent(item, server, "a Ledger server", environment.LEDGER_DB, all);
   return {
     server: existingFile(server, `${item.harness} registered server`),
     database: existingFile(environment.LEDGER_DB, `${item.harness} registered LEDGER_DB`, true),
@@ -473,10 +480,11 @@ async function main() {
   let shared;
   for (const item of all) {
     if (!own(item, "entry")) continue;
-    const paths = savedPaths(item);
+    const paths = savedPaths(item, all);
     if (shared && (paths.database !== shared.database || paths.server !== shared.server)) stop(`Existing global Ledger registrations disagree on their database or server path; nothing was changed.\n${[shared, { ...paths, harness: item.harness }].map(known => `${known.harness}: server ${known.server}, database ${known.database}`).join("\n")}`);
-    shared = { ...paths, harness: item.harness, item };
+    shared = { ...paths, harness: item.harness };
   }
+  const registered = all.filter(item => own(item, "entry"));
   if (query) {
     if (shared) process.stdout.write(shared.database);
     return;
@@ -484,7 +492,7 @@ async function main() {
   const selected = all.find((item) => item.harness === request.harness);
   if (own(selected, "entry")) {
     const wanted = request.server === undefined ? shared.server : existingFile(request.server, "--server");
-    if (wanted !== shared.server) stop(`${request.harness}: Ledger is already registered, but from another copy: ${shared.server}\nThis copy is ${wanted}. Nothing was changed.\n${replaceHint(selected, shared.database)}`);
+    if (wanted !== shared.server) stop(`${request.harness}: Ledger is already registered, but from another copy: ${shared.server}\nThis copy is ${wanted}. Nothing was changed.\n${replaceHint(registered, shared.database)}`);
     process.stdout.write(`${request.harness}: Ledger is already installed; existing registration unchanged.\n`);
     return;
   }
@@ -495,7 +503,7 @@ async function main() {
   }
   const server = existingFile(request.server ?? process.env.LEDGER_MCP_SERVER ?? shared?.server, "--server or LEDGER_MCP_SERVER");
   const database = existingFile(request.database ?? process.env.LEDGER_DB ?? shared?.database, "--database or LEDGER_DB", true);
-  if (shared && (database !== shared.database || server !== shared.server)) stop(`The requested database and server must match existing global Ledger registrations; nothing was changed.\n${shared.harness} uses server ${shared.server}\nand database ${shared.database}${server !== shared.server ? `\n${replaceHint(shared.item, shared.database)}` : ""}`);
+  if (shared && (database !== shared.database || server !== shared.server)) stop(`The requested database and server must match existing global Ledger registrations; nothing was changed.\n${shared.harness} uses server ${shared.server}\nand database ${shared.database}${server !== shared.server ? `\n${replaceHint(registered, shared.database)}` : ""}`);
   for (const path of [server, database]) {
     const stat = statSync(path);
     if (selected.saved.path === path || (selected.saved.stat && selected.saved.stat.dev === stat.dev && selected.saved.stat.ino === stat.ino)) stop("The selected configuration aliases the server or database; installation refused.");

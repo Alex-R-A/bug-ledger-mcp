@@ -63,10 +63,16 @@ async function setup(args) {
       + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Build them with:\n  bug-ledger-mcp build-native");
   }
   database ??= process.env.LEDGER_DB;
-  if (database === undefined) {
-    const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database"], { encoding: "utf8" });
-    if (registered.status !== 0) { process.stderr.write(registered.stderr); process.exit(2); }
-    database = registered.stdout || undefined;
+  // Checked before anything is created, so a refusal leaves no unused database behind.
+  const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database"], { encoding: "utf8" });
+  if (registered.status !== 0) { process.stderr.write(registered.stderr); process.exit(2); }
+  if (registered.stdout) {
+    const real = path => { try { return realpathSync.native(path); } catch { return resolve(path); } };
+    if (database !== undefined && real(database) !== real(registered.stdout)) {
+      fail(`other clients already use the database at ${registered.stdout}, and every client must share one. `
+        + `Nothing was changed. Leave out --database${process.env.LEDGER_DB === undefined ? "" : " and unset LEDGER_DB"} to use it.`);
+    }
+    database = registered.stdout;
   }
   if (database === undefined) {
     const { SCHEMA_VERSION } = await import("../dist/db.js");

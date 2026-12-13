@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -35,7 +35,9 @@ describe("bug-ledger-mcp setup", () => {
   });
 
   it("uses the database other clients share when none is given, and creates no second one", () => {
-    const database = join(home, "mine.db"); ok(run(["setup", "claude", "--database", database])); ok(run(["setup", "opencode"]));
+    const database = join(home, "mine.db"), other = join(home, "other.db"); ok(run(["setup", "claude", "--database", database]));
+    for (const result of [run(["setup", "opencode", "--database", other]), run(["setup", "opencode"], { env: { LEDGER_DB: other } })]) expect(refused(result)).toContain(`other clients already use the database at ${database}`);
+    expect(existsSync(other)).toBe(false); symlinkSync(database, join(home, "alias.db")); ok(run(["setup", "opencode", "--database", join(home, "alias.db")]));
     expect(opencode().environment.LEDGER_DB).toBe(database); expect(existsSync(join(home, ".ledger", "ledger-v20.db"))).toBe(false);
   });
 
@@ -60,7 +62,21 @@ describe("bug-ledger-mcp setup", () => {
   it("says when a client still uses another installed copy instead of calling it installed", () => {
     ok(run(["setup", "opencode"])); const second = copyPackage("second"), message = refused(run(["setup", "opencode"], { from: second }));
     expect(message).toContain(join(pkg, "dist", "index.js")); expect(message).toContain(join(second, "dist", "index.js")); expect(message).toContain(`delete the "ledger" entry under "mcp" in ${join(home, ".config/opencode/opencode.jsonc")}`);
-    expect(refused(run(["setup", "claude"], { from: second }))).toMatch(/opencode uses server .*To replace this registration/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    expect(refused(run(["setup", "claude"], { from: second }))).toMatch(/opencode uses server .*To replace this registration:/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
+  });
+
+  it("lists every client to register again, since one left over would block the rest", () => {
+    ok(run(["setup", "claude"])); ok(run(["setup", "opencode"])); const second = copyPackage("second");
+    for (const prepare of [() => undefined, () => rmSync(join(home, "first"), { recursive: true })]) {
+      prepare(); const message = refused(run(["setup", "claude"], { from: second }));
+      expect(message).toContain("claude: run: claude mcp remove ledger --scope user"); expect(message).toContain('opencode: delete the "ledger" entry'); for (const client of ["claude", "opencode"]) expect(message).toContain(`bug-ledger-mcp setup ${client} --database ${defaultDatabase()}`);
+    }
+    writeFileSync(join(home, ".claude.json"), "{}"); writeFileSync(join(home, ".config/opencode/opencode.jsonc"), "{}"); for (const client of ["claude", "opencode"]) ok(run(["setup", client, "--database", defaultDatabase()], { from: second })); expect(claude().args).toEqual([join(second, "dist", "index.js")]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("says to use sudo when helpers are built in a folder that only root can change", () => {
+    chmodSync(join(pkg, "dist"), 0o500);
+    try { const result = run(["build-native"]); expect(result.status).toBe(1); expect(result.stderr).toContain("sudo bug-ledger-mcp build-native"); expect(result.stderr).not.toContain("node:fs"); } finally { chmodSync(join(pkg, "dist"), 0o700); }
   });
 
   it("registers Homebrew's lasting Node path, not the version folder an upgrade deletes", () => {
