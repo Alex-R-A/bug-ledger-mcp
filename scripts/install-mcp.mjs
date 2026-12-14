@@ -202,13 +202,12 @@ function codexEntry(command, env) {
   return value;
 }
 
+const opencodeJson = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "opencode.json");
+const opencodeJsonc = opencodeJson + "c";
 function opencodePath() {
   if (process.env.LEDGER_OPENCODE_CONFIG !== undefined) return process.env.LEDGER_OPENCODE_CONFIG;
-  const directory = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode");
-  const json = join(directory, "opencode.json");
-  const jsonc = join(directory, "opencode.jsonc");
-  if (optionalStat(json) && optionalStat(jsonc)) stop("opencode: both global JSON and JSONC configurations exist; set LEDGER_OPENCODE_CONFIG explicitly.");
-  return optionalStat(json) ? json : jsonc;
+  if (optionalStat(opencodeJson) && optionalStat(opencodeJsonc)) stop("opencode: both global JSON and JSONC configurations exist; set LEDGER_OPENCODE_CONFIG explicitly.");
+  return optionalStat(opencodeJson) ? opencodeJson : opencodeJsonc;
 }
 
 async function inventory() {
@@ -623,6 +622,7 @@ async function verifyLedger(database, backup) {
     try { fsyncSync(fd); } finally { closeSync(fd); }
     const verified = join(dir, "ledger.db");
     renameSync(file, verified);
+    console.error(`Backed up ${database} (schema ${SCHEMA_VERSION}, ${count} ${count === 1 ? "ledger" : "ledgers"}).`);
     console.log("Verified Ledger backup: " + verified);
     return { file: verified, schema: SCHEMA_VERSION, ledgers: count };
   } finally {
@@ -688,7 +688,7 @@ async function maintenance(action, args, all, registered, shared) {
     return;
   }
   if (!args.length && optionalStat(join(here, "../src"))) stop("From a source checkout, select a separate built release with upgrade --server /release/dist/index.js.");
-  const original = statSync(shared.database);
+  const original = statSync(shared.database, { bigint: true });
   const { file, schema } = await verifyLedger(shared.database, true);
   const trial = mkdtempSync(join(dirname(file), "probe-"));
   try {
@@ -708,7 +708,13 @@ async function maintenance(action, args, all, registered, shared) {
           actual.db_path !== realpathSync.native(path)) stop("Release identity or database mismatch. No clients changed.");
     }
   } finally { rmSync(trial, { recursive: true, force: true }); }
-  const current = statSync(shared.database);
+  // The original file can still exist after a client's database symlink moves.
+  for (const item of registered) {
+    if (savedPaths(item, all, action).database !== shared.database) {
+      stop(item.harness + ": registered database path changed during verification. No clients changed.");
+    }
+  }
+  const current = statSync(shared.database, { bigint: true });
   if (current.dev !== original.dev || current.ino !== original.ino) stop("Database replaced during upgrade. No clients changed.");
   const changed = updateClients(all, registered, target);
   console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + info.commit + "." + restart);
@@ -754,9 +760,13 @@ async function main() {
   if (query) {
     if (selected.harness === "codex" && !selected.command) findCommand("codex");
     const path = shared?.database ?? configTarget(request.database);
-    for (const { saved } of all) {
-      if (saved.path === path || path.startsWith(saved.path + sep) || saved.path.startsWith(path + sep)) {
-        stop("The database path overlaps a client settings file at " + saved.path + ". Choose a separate database file.");
+    // Creating either name may change which settings file OpenCode selects.
+    const settings = new Set(all.map(item => item.saved.path));
+    settings.add(configTarget(opencodeJson));
+    settings.add(configTarget(opencodeJsonc));
+    for (const file of settings) {
+      if (file === path || path.startsWith(file + sep) || file.startsWith(path + sep)) {
+        stop("The database path overlaps a client settings file at " + file + ". Choose a separate database file.");
       }
     }
     if (shared) process.stdout.write(shared.database);

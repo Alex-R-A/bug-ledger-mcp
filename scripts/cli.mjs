@@ -3,7 +3,7 @@
 // stdio. "setup <client>" creates the shared database when needed and
 // registers this installed copy with one AI client.
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,7 +77,7 @@ async function setup(args) {
     if (!database || database !== database.trim() || database.startsWith("-")) fail("Use a database path without surrounding whitespace or a leading dash.");
     if (!isAbsolute(database)) database = resolve(database);
   }
-  const { SCHEMA_VERSION, assertSafeDefaultSelection } = await import("../dist/db.js");
+  const { SCHEMA_VERSION, assertSafeDefaultSelection, canonicalDbPath } = await import("../dist/db.js");
   const defaultPath = join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
   // Checked before anything is created, so a refusal leaves no unused database behind.
   const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database", client,
@@ -99,8 +99,13 @@ async function setup(args) {
       fail("Found other database files in ~/.ledger. Use --database with the verified current file. No database was created.");
     }
   }
-  // Starting the server once creates a missing database and proves that this copy works with it.
-  const existing = existsSync(database);
+  // Pin the selected file before launch. A successful call alone does not
+  // establish that the server opened this database or even this release.
+  database = canonicalDbPath(database);
+  const build = JSON.parse(readFileSync(join(dirname(server), "build-info.json"), "utf8"));
+  if (!build?.commit || !build.version) fail("Missing Ledger build identity. No database was opened.");
+  const before = statSync(database, { bigint: true, throwIfNoEntry: false });
+  const existing = before !== undefined;
   if (!existing && registered.stdout) fail("The registered database disappeared. Refusing to create a replacement.");
   {
     const env = { ...process.env, LEDGER_DB: database, LEDGER_MCP_SERVER: server };
@@ -108,12 +113,23 @@ async function setup(args) {
     if (!existing) process.stdout.write(`Creating the Ledger database at ${database}\n`);
     if (existing) env.LEDGER_REQUIRE_EXISTING_DB = "1";
     const started = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
+    if (started.error) fail("Ledger startup check failed. No client was changed. " + started.error.message);
     if (started.status !== 0 || !existsSync(database)) {
       const glibc = process.report?.getReport().header.glibcVersionRuntime;
       fail(started.stderr.includes("version `GLIBC_")
         ? `the bundled SQLite module needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 or RHEL 8. This system has glibc ${glibc ?? "of an unknown version"}.`
         : `could not ${existing ? "open" : "create"} the database at ${database}. No client was changed.\n${/^\w*Error: (.+)$/m.exec(started.stderr)?.[1] ?? started.stderr}`);
     }
+    let actual;
+    try { actual = JSON.parse(started.stdout); }
+    catch { fail("Ledger returned unreadable server_info. No client was changed."); }
+    if (actual?.name !== "ledger" || actual.schema_version !== SCHEMA_VERSION ||
+        actual.commit !== build.commit || actual.version !== build.version) {
+      fail("Ledger did not confirm the expected build and schema. No client was changed.");
+    }
+    if (actual.db_path !== database) fail("Ledger did not confirm the selected database at " + database + ". No client was changed.");
+    const after = statSync(database, { bigint: true });
+    if (before && (before.dev !== after.dev || before.ino !== after.ino)) fail("Database replaced during setup. No client was changed.");
   }
   const status = run("install-mcp.mjs", ["--setup", client, "--server", server, "--database", database]);
   if (status === 0) process.stdout.write(`Restart ${client}, then check the database and build with server_info. Ask how_to_use_this_mcp for guidance.\n`);

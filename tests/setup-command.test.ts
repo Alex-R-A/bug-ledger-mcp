@@ -30,7 +30,8 @@ describe("bug-ledger-mcp setup", () => {
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
     for (const value of ["--server", "", "  "]) refused(run(["setup", "claude", "--database", value]));
-    for (const path of [".claude.json", ".codex/config.toml", ".claude.json/data.db", ".codex"]) {
+    for (const path of [".claude.json", ".codex/config.toml", ".claude.json/data.db", ".codex",
+      ".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"]) {
       expect(refused(run(["setup", "claude", "--database", join(home, path)]))).toContain("settings file");
     }
     expect(refused(run(["setup", "codex"], { env: { PATH: home } }))).toContain("codex CLI");
@@ -85,7 +86,10 @@ describe("bug-ledger-mcp setup", () => {
     try {
       db.exec("CREATE TABLE example(id INTEGER); INSERT INTO example VALUES(7)");
       expect(existsSync(defaultDatabase() + "-wal")).toBe(true);
-      const path = ok(run(["backup"])).trim().split("Verified Ledger backup: ")[1];
+      const backup = run(["backup"]);
+      const path = ok(backup).trim().split("Verified Ledger backup: ")[1];
+      expect(backup.stderr).toContain(`Backed up ${defaultDatabase()} (schema 20, 0 ledgers)`);
+      expect(backup.stdout.trim()).toBe("Verified Ledger backup: " + path);
       const copy = new Database(path, { fileMustExist: true, readonly: true });
       try { expect(copy.prepare("SELECT id FROM example").pluck().get()).toBe(7); }
       finally { copy.close(); }
@@ -99,6 +103,51 @@ describe("bug-ledger-mcp setup", () => {
       expect(claude().env.LEDGER_DB).toBe(defaultDatabase());
       expect(db.prepare("SELECT id FROM example ORDER BY id").pluck().all()).toEqual([7,9]);
     } finally { db.close(); }
+  });
+
+  it("rejects a successful startup against the wrong file or a replaced file", () => {
+    const selected = join(home, "selected.db"), other = join(home, "other.db");
+    openDb(selected).close();
+    openDb(other).close();
+    const hook = join(home, "redirect.mjs");
+    writeFileSync(hook, `
+      import { renameSync } from "node:fs";
+      if (process.argv[1] === ${JSON.stringify(join(pkg, "dist/index.js"))}) {
+        if (process.env.REPLACE_DB) renameSync(${JSON.stringify(other)}, process.env.LEDGER_DB);
+        else process.env.LEDGER_DB = ${JSON.stringify(other)};
+      }
+    `);
+    const env = { NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim() };
+    const args = ["setup", "claude", "--database", selected];
+    expect(refused(run(args, { env }))).toContain("did not confirm the selected database");
+    expect(refused(run(args, { env: { ...env, REPLACE_DB: "1" } }))).toContain("Database replaced during setup");
+    expect(existsSync(join(home, ".claude.json"))).toBe(false);
+  });
+
+  it("rechecks each client's database alias after probing a release", () => {
+    ok(run(["setup", "claude"]));
+    ok(run(["setup", "opencode"]));
+    const config = join(home, ".claude.json"), alias = join(home, "active.db"), other = join(home, "other.db");
+    openDb(other).close();
+    symlinkSync(defaultDatabase(), alias);
+    const before = readFileSync(config, "utf8").replace(defaultDatabase(), alias);
+    writeFileSync(config, before);
+    const candidate = join(copyPackage("next"), "dist/index.js");
+    const hook = join(home, "retarget.mjs");
+    writeFileSync(hook, `
+      import { unlinkSync, symlinkSync } from "node:fs";
+      if (process.argv[1] === ${JSON.stringify(candidate)}) {
+        unlinkSync(${JSON.stringify(alias)});
+        symlinkSync(${JSON.stringify(other)}, ${JSON.stringify(alias)});
+      }
+    `);
+    const result = run(["upgrade", "--server", candidate], {
+      env: { NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim() },
+    });
+    expect(realpathSync(alias)).toBe(other);
+    expect(refused(result)).toContain("claude: registered database path changed");
+    expect(readFileSync(config, "utf8")).toBe(before);
+    expect(opencode().command[1]).toBe(join(pkg, "dist/index.js"));
   });
 
   it("leaves settings intact if the candidate fails its startup probe", () => {
