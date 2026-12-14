@@ -19,7 +19,7 @@ function copyPackage(name: string): string {
   symlinkSync(resolve("node_modules"), join(root, "node_modules")); return root;
 }
 const run = (args: string[], options: { from?: string; with?: string; env?: NodeJS.ProcessEnv } = {}) => spawnSync(options.with ?? node, [join(options.from ?? pkg, "scripts", "cli.mjs"), ...args],
-  { env: { PATH: `${dirname(node)}:/usr/bin:/bin`, HOME: home, NODE_OPTIONS: process.env.NODE_OPTIONS, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME, ...options.env }, encoding: "utf8", timeout: 25000 });
+  { cwd: home, env: { PATH: `${dirname(node)}:/usr/bin:/bin`, HOME: home, NODE_OPTIONS: process.env.NODE_OPTIONS, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME, ...options.env }, encoding: "utf8", timeout: 25000 });
 const claude = () => (JSON.parse(readFileSync(join(home, ".claude.json"), "utf8")) as { mcpServers: { ledger: { command: string; args: string[]; env: Record<string, string> } } }).mcpServers.ledger;
 const opencode = () => (JSON.parse(readFileSync(join(home, ".config/opencode/opencode.jsonc"), "utf8")) as { mcp: { ledger: { command: string[]; environment: Record<string, string> } } }).mcp.ledger;
 const ok = (result: ReturnType<typeof run>) => { expect(result.status, result.stderr).toBe(0); return result.stdout; };
@@ -27,6 +27,39 @@ const refused = (result: ReturnType<typeof run>) => { expect(result.status, resu
 const defaultDatabase = () => join(home, ".ledger", "ledger-v20.db");
 
 describe("bug-ledger-mcp setup", () => {
+  it("keeps help, invalid database arguments and settings paths free of side effects", () => {
+    expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
+    for (const value of ["--server", "", "  "]) refused(run(["setup", "claude", "--database", value]));
+    for (const path of [".claude.json", ".codex/config.toml", ".claude.json/data.db", ".codex"]) {
+      expect(refused(run(["setup", "claude", "--database", join(home, path)]))).toContain("settings file");
+    }
+    expect(refused(run(["setup", "codex"], { env: { PATH: home } }))).toContain("codex CLI");
+    expect(readdirSync(home)).toEqual(["first"]);
+  });
+
+  it("reports disabled clients without enabling them or preventing backup and setup elsewhere", () => {
+    ok(run(["setup", "opencode"]));
+    const config = join(home, ".config/opencode/opencode.jsonc");
+    const before = JSON.stringify({ mcp: { ledger: { ...opencode(), enabled: false } } });
+    writeFileSync(config, before);
+    expect(refused(run(["setup", "opencode"]))).toContain("disabled");
+    ok(run(["setup", "claude"]));
+    for (const client of ["claude", "opencode"]) {
+      const invalid = spawnSync(node, [join(pkg, "scripts/install-mcp.mjs"), client, "--server", ""],
+        { env: { HOME: home }, encoding: "utf8", timeout: 5000 });
+      expect(refused(invalid)).toContain("--server must be an explicit absolute path");
+    }
+    const result = run(["doctor"]);
+    expect(refused(result)).toContain("disabled");
+    expect(JSON.parse(result.stdout).disabled_clients).toEqual(["opencode"]);
+    expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
+    expect(readFileSync(config, "utf8")).toBe(before);
+    const next = copyPackage("next");
+    const output = ok(run(["upgrade"], { from: next }));
+    expect(output).toContain("Restart claude and check server_info");
+    expect(readFileSync(config, "utf8")).toBe(before.replace(pkg, next));
+  });
+
   it("detects and repairs only the missing guard, then refuses a missing database", () => {
     ok(run(["setup", "claude"]));
     const config = join(home, ".claude.json"), entry = claude();
@@ -151,7 +184,9 @@ describe("bug-ledger-mcp setup", () => {
     rmSync(join(home, "old-node"), { recursive: true }); const settings = readFileSync(join(home, ".claude.json"), "utf8");
     for (const client of ["claude", "opencode"]) {
       const message = refused(run(["setup", client]));
-      expect(message).toContain(`Node at ${oldNode}, which no longer exists`); expect(message).toContain("claude mcp remove ledger --scope user"); expect(message).toContain(`bug-ledger-mcp setup claude --database ${defaultDatabase()}`);
+      expect(message).toContain(`Node at ${oldNode}, which no longer exists`);
+      expect(message).toContain("Restore Node");
+      expect(message).toContain(defaultDatabase());
     }
     expect(readFileSync(join(home, ".claude.json"), "utf8")).toBe(settings);
     writeFileSync(join(home, ".claude.json"), "{}"); ok(run(["setup", "claude"])); const second = copyPackage("second"); rmSync(join(home, "first"), { recursive: true });
@@ -165,14 +200,23 @@ describe("bug-ledger-mcp setup", () => {
     expect(refused(run(["setup", "claude"], { from: second }))).toMatch(/opencode uses server .*No database was opened/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
   });
 
-  it("lists every client to register again, since one left over would block the rest", () => {
+  it("repairs a removed release across clients without deleting registrations", () => {
     ok(run(["setup", "claude"])); ok(run(["setup", "opencode"])); const second = copyPackage("second");
+    const config = join(home, ".claude.json");
+    const before = JSON.stringify({ mcpServers: { ledger: { ...claude(), timeout: 12345 } }, other: "keep" });
+    writeFileSync(config, before);
     expect(refused(run(["setup", "claude"], { from: second }))).toContain("claude, opencode");
     rmSync(join(home, "first"), { recursive: true });
     const message = refused(run(["setup", "claude"], { from: second }));
-    expect(message).toContain("claude: run: claude mcp remove ledger --scope user"); expect(message).toContain('opencode: delete the "ledger" entry'); for (const client of ["claude", "opencode"]) expect(message).toContain(`bug-ledger-mcp setup ${client} --database ${defaultDatabase()}`);
+    expect(message).toContain("claude, opencode");
+    expect(message).toContain("rollback --server");
+    expect(message).toContain(defaultDatabase());
     expect(ok(run(["backup"], { from: second }))).toContain("Verified Ledger backup");
-    writeFileSync(join(home, ".claude.json"), "{}"); writeFileSync(join(home, ".config/opencode/opencode.jsonc"), "{}"); for (const client of ["claude", "opencode"]) ok(run(["setup", client, "--database", defaultDatabase()], { from: second })); expect(claude().args).toEqual([join(second, "dist", "index.js")]);
+    const replacement = join(second, "dist/index.js");
+    expect(ok(run(["rollback", "--server", replacement], { from: second }))).toContain("Verified Ledger backup");
+    expect(readFileSync(config, "utf8")).toBe(before.replace(pkg, second));
+    expect(opencode().command[1]).toBe(replacement);
+    expect(JSON.parse(ok(run(["doctor"], { from: second }))).database).toBe(defaultDatabase());
   });
 
   it.skipIf(process.getuid?.() === 0)("says to use sudo when helpers are built in a folder that only root can change", () => {

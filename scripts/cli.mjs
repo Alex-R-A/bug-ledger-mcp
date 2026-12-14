@@ -21,7 +21,7 @@ const usage = `Usage:
   bug-ledger-mcp setup <client> [--database /absolute/path.db]
       Create the database if it does not exist and register this server with
       <client>: ${listed.join(", ")}.
-      Use the same database for every client.
+      Omit --database to reuse the database already registered by another client.
   bug-ledger-mcp doctor [--running-commit COMMIT]
       Check saved global registrations. Supply the commit from server_info to compare.
   bug-ledger-mcp backup
@@ -50,7 +50,10 @@ function run(script, args, env = process.env) {
 async function setup(args) {
   let client, database;
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--database" && database === undefined && i + 1 < args.length) database = args[++i];
+    if (args[i] === "--database" && database === undefined) {
+      database = args[++i];
+      if (!database || database.startsWith("-")) fail("--database needs a file path.\n" + usage);
+    }
     else if (!args[i].startsWith("-") && client === undefined) client = args[i];
     else fail(`unexpected argument ${JSON.stringify(args[i])}.\n${usage}`);
   }
@@ -70,9 +73,16 @@ async function setup(args) {
       + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Build them with:\n  bug-ledger-mcp build-native");
   }
   database ??= process.env.LEDGER_DB;
+  if (database !== undefined) {
+    if (!database || database !== database.trim() || database.startsWith("-")) fail("Use a database path without surrounding whitespace or a leading dash.");
+    if (!isAbsolute(database)) database = resolve(database);
+  }
+  const { SCHEMA_VERSION, assertSafeDefaultSelection } = await import("../dist/db.js");
+  const defaultPath = join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
   // Checked before anything is created, so a refusal leaves no unused database behind.
-  const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database", server], { encoding: "utf8" });
-  if (registered.status !== 0) { process.stderr.write(registered.stderr); process.exit(2); }
+  const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database", client,
+    "--server", server, "--database", database ?? defaultPath], { encoding: "utf8" });
+  if (registered.status !== 0) fail(registered.error?.message ?? (registered.stderr?.trim().replace(/^install-mcp: /, "") || "Could not check saved settings."));
   if (registered.stdout) {
     const real = path => { try { return realpathSync.native(path); } catch { return resolve(path); } };
     if (database !== undefined && real(database) !== real(registered.stdout)) {
@@ -82,22 +92,20 @@ async function setup(args) {
     database = registered.stdout;
   }
   if (database === undefined) {
-    const { SCHEMA_VERSION, assertSafeDefaultSelection } = await import("../dist/db.js");
     try { assertSafeDefaultSelection(); } catch (error) { fail(error.message); }
-    database = join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
+    database = defaultPath;
     if (!existsSync(database) && existsSync(dirname(database)) &&
         readdirSync(dirname(database)).some(name => /\.db(?:-wal|-shm|-journal)?$/i.test(name))) {
       fail("Found other database files in ~/.ledger. Use --database with the verified current file. No database was created.");
     }
   }
-  if (!isAbsolute(database)) database = resolve(database);
   // Starting the server once creates a missing database and proves that this copy works with it.
   const existing = existsSync(database);
   if (!existing && registered.stdout) fail("The registered database disappeared. Refusing to create a replacement.");
-  if (!existing) process.stdout.write(`Creating the Ledger database at ${database}\n`);
   {
     const env = { ...process.env, LEDGER_DB: database, LEDGER_MCP_SERVER: server };
     if (!existing && env.LEDGER_REQUIRE_EXISTING_DB === "1") fail("LEDGER_REQUIRE_EXISTING_DB forbids creating a new database.");
+    if (!existing) process.stdout.write(`Creating the Ledger database at ${database}\n`);
     if (existing) env.LEDGER_REQUIRE_EXISTING_DB = "1";
     const started = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
     if (started.status !== 0 || !existsSync(database)) {
@@ -108,17 +116,17 @@ async function setup(args) {
     }
   }
   const status = run("install-mcp.mjs", ["--setup", client, "--server", server, "--database", database]);
-  if (status === 0) process.stdout.write(`Restart ${client}, then ask it to call how_to_use_this_mcp.\n`);
+  if (status === 0) process.stdout.write(`Restart ${client}, then check the database and build with server_info. Ask how_to_use_this_mcp for guidance.\n`);
   process.exit(status);
 }
 
 const [command, ...rest] = process.argv.slice(2);
 if (command === undefined) await import("../dist/index.js");
-else if (command === "setup") await setup(rest);
+else if (command === "help" || process.argv.slice(2).some(arg => arg === "--help" || arg === "-h")) process.stdout.write(usage);
+else if (command === "setup") await setup(rest).catch(error => fail(error.message));
 else if (["doctor", "backup", "upgrade", "rollback"].includes(command)) {
   process.exitCode = run("install-mcp.mjs", [command, ...rest]);
 }
 else if (command === "build-native" && rest.length === 0) process.exit(run("build-native.mjs", []));
-else if (command === "--help" || command === "-h" || command === "help") process.stdout.write(usage);
 else if (command === "--version" || command === "-v") process.stdout.write(`${JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")).version}\n`);
 else fail(`unknown command ${JSON.stringify(command)}.\n${usage}`);
