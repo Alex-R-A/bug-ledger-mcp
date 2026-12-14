@@ -390,33 +390,41 @@ bundled by `better-sqlite3` needs glibc 2.34 on Linux (Debian 12, Ubuntu 22.04,
 RHEL 9), or musl as on Alpine Linux. For glibc 2.28 to 2.33 (Debian 11, Ubuntu
 20.04, RHEL 8) the package ships the same version in
 `prebuilds/linux-<arch>/better_sqlite3.node`, compiled from that package's
-unmodified source in Red Hat's UBI 8 image, and uses it only there. The included installer supports `claude`, `codex`,
-`antigravity` (Gemini Antigravity, `agy`) and `opencode`. It also accepts
-`gemini` for the older Gemini CLI, which Antigravity replaces.
+unmodified source in Red Hat's UBI 8 image, and uses it only there.
 
-After `npm install -g bug-ledger-mcp`, run `bug-ledger-mcp setup <client>`. The
-package has no install script: it bundles its dependencies and ships prebuilt
+For a first install, close the client, run `npm install -g bug-ledger-mcp`,
+then run `bug-ledger-mcp setup claude`. Substitute `codex`, `antigravity`,
+`gemini` or `opencode` as needed. Antigravity and Gemini CLI have separate
+settings. Codex needs its CLI on PATH. For an existing installation, use
+[Updates and backups](#updates-and-backups) before replacing any files.
+
+The package bundles its dependencies and ships prebuilt
 native helpers in `prebuilds/<platform>-<arch>/` for macOS and glibc Linux on
 arm64 and x64, with checksums in `prebuilds/SHA256SUMS`. `bug-ledger-mcp
 build-native` compiles the helpers from the included C source into the
 package's `dist/`, and a helper in `dist/` is used in preference to the prebuilt
-one. Setup stops, naming that command, when neither exists for this platform. It
-uses the database already registered by other clients. On first setup it uses
+one. Setup stops if either helper is missing. It reuses the database and
+requires the same server path as other registered clients. On first setup it uses
 `--database`, then `LEDGER_DB`, then the versioned default under `~/.ledger`.
 It can create a new database. If other database files make the default
 ambiguous, select the verified current file explicitly. Repeating setup from
 the same release repairs a missing `LEDGER_REQUIRE_EXISTING_DB=1` setting.
 That flag stops future launches from replacing a missing file with an empty
-database. Setup
-refuses to run from an `npx` cache, because npm may delete that copy. The rest
-of this section describes installing from a source checkout:
+database. Setup refuses to run from an `npx` cache because npm may delete
+that copy. Before writing a new registration, setup starts the selected
+server on the chosen database and checks its build, schema and database path.
+Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
+
+### Install from source
 
 ```sh
 git clone https://github.com/Alex-R-A/bug-ledger-mcp.git
+cd bug-ledger-mcp
+npm ci
 ```
 
 If Ledger already works in another supported app, add a missing registration
-from this checkout, with its dependencies installed:
+from this checkout.
 
 ```sh
 npm run mcp:install -- claude
@@ -454,7 +462,6 @@ removing its `lock` directory or restarting the build. Preserve any recovered
 output before cleanup. A failed build does not intentionally replace `dist`.
 
 ```sh
-npm install
 npm run build
 LEDGER_DB="/absolute/path/to/shared-ledger.db" node scripts/mcp-call.mjs server_info
 ```
@@ -525,28 +532,43 @@ Develop and test in a separate checkout. Prepare a verified release, then choose
 when to update saved server paths and reconnect clients. Do not rebuild files
 that new connections may still be using.
 
-Use `bug-ledger-mcp` from a release containing the maintenance commands.
-In a built checkout use `node scripts/cli.mjs` in its place.
+The maintenance commands ship in 0.5.0. To upgrade an older npm installation,
+install the new package in a fresh directory and use its command. Keep the
+directory permanently once clients point there. This shell example leaves a
+previous global installation intact.
 
-- Run `doctor` to check the global settings, database, schema and configured
-  build. Pass `--running-commit COMMIT` with the commit reported by the
-  connected client's `server_info` to detect an old process. Compare its
-  database path too. The command cannot see per-project overrides.
-- Run `backup` to take a consistent SQLite snapshot, including committed
-  writes in the write-ahead log. The command checks schema, integrity,
-  foreign keys and ledger count before reporting the file under
-  `~/.ledger/backups/`. Keep the verified file. A partial file is incomplete.
-- For a compatible upgrade, close clients and stop writers. Keep the old
-  release installed. Run `upgrade --server /absolute/new/dist/index.js`
-  with a trusted separate installation. This makes a backup and runs
-  `server_info` on a disposable copy before changing the saved paths of
-  all registered clients together. Allow disk space for two database copies.
-  Selecting the already registered path only repairs missing safeguards.
-- Restart the clients and compare `server_info` with `doctor`. To switch
-  back, close the clients and run `rollback --server /absolute/old/dist/index.js`.
-  This checks the previous program against current data and keeps newer writes.
-  It can also reunite clients pointing at different releases of the same
-  database. It refuses conflicting database paths.
+```sh
+release="$HOME/.local/ledger/0.5.0"
+npm install --prefix "$release" bug-ledger-mcp@0.5.0
+ledger="$release/node_modules/.bin/bug-ledger-mcp"
+"$ledger" doctor
+```
+
+Continue in the same shell. For a built source checkout, substitute
+`node scripts/cli.mjs` for `"$ledger"` and give `upgrade` an explicit
+`--server /absolute/new/dist/index.js`.
+
+1. Check the database path, schema, ledger count and registered clients in
+   the doctor output. Record the old `server` path for rollback. Doctor reads
+   global settings and cannot see project overrides.
+2. Close clients and stop writers. Keep the old installation. Run
+   `"$ledger" upgrade` to select the new package for all registered clients.
+   A switch makes a verified backup and tests the new server on a disposable
+   copy before changing settings. Allow space for two database copies.
+   Selecting the current path only repairs missing database safeguards.
+3. Restart each client. Compare its `server_info` database path with doctor
+   and run `"$ledger" doctor --running-commit COMMIT` using the reported
+   commit. Restart any client still running the old build.
+4. If you must switch back, close clients and run
+   `"$ledger" rollback --server /absolute/old/dist/index.js` with the saved
+   path. Rollback checks compatibility with current data and keeps newer
+   writes. It can reunite clients using different releases of one database.
+   It refuses conflicting database paths.
+
+For a standalone backup at any time, run `"$ledger" backup`. It includes
+committed writes in the write-ahead log and checks schema, integrity, foreign
+keys and ledger count. Keep the verified file under `~/.ledger/backups/`.
+A partial file is incomplete.
 
 Settings are replaced one file at a time. On a failed switch the installer
 attempts to undo completed changes. If interrupted, check the printed recovery

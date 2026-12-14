@@ -1,7 +1,7 @@
 # Bug Ledger: One Record of Every Bug Your Agents Find
 
 Stop losing bug reports in chat transcripts. Bug Ledger gives Claude Code,
-Codex, Gemini Antigravity, opencode and other local MCP clients one shared
+Codex, Antigravity, Gemini CLI, OpenCode and other local MCP clients one shared
 place to file findings, review them, fix them and see what is left.
 
 It connects clients you already run; Bug Ledger launches no agents, needs no
@@ -73,16 +73,33 @@ idea. Ask it to read the cited evidence before recommending a change.
 
 ## Install
 
-You need Node.js 22.14 or newer on macOS or Linux.
+On macOS or Linux, use Node.js 22.14 or newer (23.6 or newer on the 23 line).
+**Already using Ledger?** Follow [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups)
+before replacing the existing installation. A release switch updates all
+registered clients together.
+
+For a first installation, close the client whose settings you want to change.
 
 ```sh
 npm install -g bug-ledger-mcp
 bug-ledger-mcp setup claude
+bug-ledger-mcp doctor
 ```
 
-The install runs no scripts and fetches nothing beyond the package itself: its
-dependencies are bundled inside it, at the versions the test suite ran on, and
-so are prebuilt native helpers for macOS and Linux (glibc) on arm64 and x64.
+Run `setup` once per client from the same installation. Choose `claude`,
+`codex`, `antigravity`, `gemini` (Gemini CLI) or `opencode`. Setup can create
+the first database under `~/.ledger`. To use an existing database, pass
+`--database /absolute/path.db` on first setup. Check the path carefully.
+A missing file can become a new, empty database. Later clients reuse the
+registered file.
+
+Restart the client and ask the agent to call `server_info`. Compare its
+database path and commit with `doctor`. If you expected existing work and
+the path or ledger count looks wrong, stop before filing anything.
+`bug-ledger-mcp backup` saves a verified copy of the registered database.
+
+The package bundles its dependencies and prebuilt native helpers for macOS
+and Linux (glibc) on arm64 and x64.
 Their checksums are in `prebuilds/SHA256SUMS`. To compile the helpers yourself
 from the included C source instead, run `bug-ledger-mcp build-native`; your
 build is then used in place of the prebuilt one. That needs a C compiler (on
@@ -90,35 +107,25 @@ macOS `xcode-select --install`; on Debian or Ubuntu `build-essential`; on Alpine
 `apk add build-base linux-headers`), and it is required on systems without a
 prebuilt helper, such as Alpine Linux.
 
-Run `setup` once for each client you use: `claude`, `codex`, `antigravity`
-(Gemini Antigravity) or `opencode`. Then restart the client. Every client shares the
-database file in `~/.ledger`; pass `--database /absolute/path.db` to
-choose another file, and use that same file for every client.
-
-Run `bug-ledger-mcp doctor` to see the saved server and database paths.
-`bug-ledger-mcp backup` makes a verified copy including recent writes.
-For an update, keep the previous installation and follow
-[Updates and backups](<docs/Technical Reference.md#updates-and-backups>)
-before replacing any files.
-
 To build from source instead, see the
-[technical reference](<docs/Technical Reference.md>). It also covers limits,
+[technical reference](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md). It also covers limits,
 retries, backups and troubleshooting.
 
 ## Uninstall
 
-Remove the registration from each client you set up, then the package:
+Close the clients. Run only the removal commands for clients you set up.
 
 ```sh
 claude mcp remove ledger --scope user
 codex mcp remove ledger
 agy mcp remove ledger
-npm uninstall -g bug-ledger-mcp
+gemini mcp remove --scope user ledger
 ```
 
-opencode has no remove command: delete the `ledger` entry under `mcp` in
-`~/.config/opencode/opencode.json` (or `opencode.jsonc`). Your bug records stay
-in the database file in `~/.ledger`; delete it only if you no longer want them.
+For OpenCode, remove the `ledger` entry under `mcp` in
+`~/.config/opencode/opencode.json` (or `opencode.jsonc`). Once all clients
+have been disconnected, remove a global install with
+`npm uninstall -g bug-ledger-mcp`. Your database stays at its original path.
 
 ## Questions and problems
 
