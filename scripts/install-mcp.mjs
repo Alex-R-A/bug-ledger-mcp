@@ -1,13 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { fileURLToPath } from "node:url";
 import {
-  accessSync, closeSync, constants, fchmodSync, fsyncSync, linkSync,
+  accessSync, closeSync, constants, copyFileSync, fchmodSync, fsyncSync, linkSync,
   lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync,
   realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
-import { createScanner, parse, parseTree, stripComments } from "jsonc-parser";
+import { createScanner, findNodeAtLocation, parse, parseTree, stripComments } from "jsonc-parser";
 
 const harnesses = ["codex", "claude", "gemini", "antigravity", "opencode"];
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
@@ -138,7 +140,9 @@ function parseConfig(saved, harness) {
   const container = unique(tree, jsonc ? "mcp" : "mcpServers");
   const ledger = unique(container, "ledger");
   for (const name of ["type", "command", "args", "env", "environment"]) unique(ledger, name);
-  unique(unique(ledger, jsonc ? "environment" : "env"), "LEDGER_DB");
+  const env = unique(ledger, jsonc ? "environment" : "env");
+  unique(env, "LEDGER_DB");
+  unique(env, "LEDGER_REQUIRE_EXISTING_DB");
   return value;
 }
 
@@ -180,15 +184,15 @@ function findCommand(command) {
   stop(`The ${command} CLI is required to inspect or install its global registration.`);
 }
 
-function codex(command, args) {
+function codex(command, args, env = process.env) {
   const cwd = mkdtempSync(join(tmpdir(), "ledger-install-codex-"));
   try {
-    return spawnSync(command, args, { cwd, encoding: "utf8", timeout: 15000, maxBuffer: 1024 * 1024 });
+    return spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 15000, maxBuffer: 1024 * 1024 });
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 }
 
-function codexEntry(command) {
-  const result = codex(command, ["mcp", "get", "ledger", "--json"]);
+function codexEntry(command, env) {
+  const result = codex(command, ["mcp", "get", "ledger", "--json"], env);
   if (!result.error && result.status === 1 && result.stdout.trim() === "" && result.stderr.trim() === missingCodex) return undefined;
   if (result.error || result.status !== 0) stop("codex: global configuration probe failed; installation refused.");
   let value;
@@ -263,7 +267,7 @@ function requirePresent(item, path, what, database, all) {
   stop(`${item.harness}: its registration uses ${what} at ${path}, which no longer exists, so Ledger cannot start there. Nothing was changed.\n${replaceHint(outdated, database)}`);
 }
 
-function savedPaths(item, all) {
+function savedPaths(item, all, backupOnly = false) {
   const entry = item.entry;
   if (!isObject(entry)) stop(`${item.harness}: existing Ledger registration cannot be verified; it was left unchanged.`);
   let server;
@@ -278,6 +282,7 @@ function savedPaths(item, all) {
     environment = entry.env;
   }
   if (!isObject(environment) || !own(environment, "LEDGER_DB")) stop(`${item.harness}: existing Ledger registration has no explicit LEDGER_DB; installation refused.`);
+  if (backupOnly) return { database: existingFile(environment.LEDGER_DB, item.harness + " registered LEDGER_DB", true) };
   requirePresent(item, registeredCommand(item).node, "Node", environment.LEDGER_DB, all);
   requirePresent(item, server, "a Ledger server", environment.LEDGER_DB, all);
   return {
@@ -411,6 +416,16 @@ function writeConfig(item, source, all) {
       if (error?.code === "EEXIST") conflict = true;
       else restoreError = error;
     }
+    // Preserve the original inode for clients that still have it open. A
+    // second name for that inode would track future edits and block retries.
+    if (restored) {
+      const independent = join(backupDirectory, "detached");
+      try {
+        if (!lstatSync(backup).isFile()) stop("Captured settings are no longer a regular file.");
+        copyFileSync(backup, independent, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+        renameSync(independent, backup);
+      } catch (error) { cleanupError = error; }
+    }
   }
   if (backupDirectory && !captured) {
     try { rmdirSync(backupDirectory); }
@@ -446,6 +461,7 @@ function writeConfig(item, source, all) {
     message = `${item.harness}: configuration write failed before this installer published its staged configuration.`;
     if (cleanupError) message += ` Temporary-file cleanup failed; the temporary file may remain at ${JSON.stringify(temporary)}.`;
     if (restored) message += " The captured settings were restored at the original path.";
+    if (restored && cleanupError) message += " The recovery copy may still share the restored file. Check it before retrying.";
     if (restoreError) message += " The captured settings could not be restored automatically.";
     message += " Inspect the selected registration before retrying.";
   }
@@ -453,8 +469,9 @@ function writeConfig(item, source, all) {
   if (captured && durabilityError) message += " The recovery copy's durability could not be confirmed.";
   if (captured) message += ` Captured settings remain at ${JSON.stringify(backup)}; compare them with the active configuration before replacing either.`;
   else if (cleanupError && backupDirectory) message += ` An empty backup directory may remain at ${JSON.stringify(backupDirectory)}.`;
-  if (errors.length === 1) throw new Error(message, { cause: errors[0] });
-  throw new AggregateError(errors, message, { cause: errors[0] });
+  const failure = errors.length === 1 ? new Error(message, { cause: errors[0] }) : new AggregateError(errors, message, { cause: errors[0] });
+  failure.published = published;
+  throw failure;
 }
 
 // Homebrew's versioned directory disappears on upgrade; its opt link always names the current one.
@@ -467,25 +484,266 @@ function nodeCommand() {
   return process.execPath;
 }
 
+
+const here = dirname(fileURLToPath(import.meta.url));
+const guardKey = "LEDGER_REQUIRE_EXISTING_DB";
+const guarded = item => (item.harness === "opencode" ? item.entry.environment : item.entry.env)?.[guardKey] === "1";
+
+function stagedCodex(command, source) {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-codex-verify-"));
+  try {
+    writeFileSync(join(dir, "config.toml"), source, { mode: 0o600, flag: "wx" });
+    return codexEntry(command, { ...process.env, CODEX_HOME: dir });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// Edit only the server argument and the existing-only flag. Refuse layouts we
+// cannot round-trip through the client's own parser without changing anything else.
+function updatedSource(item, server) {
+  const { harness, saved } = item;
+  const expected = structuredClone(item.entry);
+  const local = harness === "opencode";
+  const envName = local ? "environment" : "env";
+  const original = registeredCommand(item).server;
+  if (local) expected.command[1] = server;
+  else expected.args[0] = server;
+  expected[envName][guardKey] = "1";
+  if (isDeepStrictEqual(expected, item.entry)) return saved.source;
+  let source = saved.source;
+  if (harness === "codex") {
+    const replaceLine = (pattern, change) => {
+      const lines = [...source.matchAll(pattern)];
+      if (lines.length !== 1) stop("codex: expected a single standard Ledger setting. No automatic edit is safe.");
+      source = source.replace(pattern, change);
+    };
+    if (original !== server) {
+      const quoted = JSON.stringify(original);
+      if (source.split(quoted).length !== 2) stop("codex: cannot isolate the registered Ledger path.");
+      source = source.replace(quoted, () => JSON.stringify(server));
+    }
+    if (!guarded(item)) {
+      if (own(item.entry.env, guardKey)) {
+        replaceLine(/^([ \t]*LEDGER_REQUIRE_EXISTING_DB[ \t]*=[ \t]*)"[^"\r\n]*"/gm, (_, prefix) => prefix + '"1"');
+      } else {
+        replaceLine(/^[ \t]*\[mcp_servers\.ledger\.env\][^\r\n]*(\r?\n)/gm,
+          (line, eol) => line + guardKey + ' = "1"' + eol);
+      }
+    }
+    if (!isDeepStrictEqual(expected, stagedCodex(item.command, source))) stop("codex: staged Ledger settings did not verify.");
+  } else {
+    const bom = source.startsWith("\uFEFF") ? "\uFEFF" : "";
+    source = source.slice(bom.length);
+    const tree = configTree({ source });
+    const get = (...keys) => findNodeAtLocation(tree, [item.namespace, "ledger", ...keys]);
+    const edits = [];
+    if (original !== server) edits.push([local ? get("command", 1) : get("args", 0), JSON.stringify(server)]);
+    if (!guarded(item)) {
+      const flag = get(envName, guardKey);
+      if (flag) edits.push([flag, '"1"']);
+      else edits.push([{ offset: get(envName).offset + 1, length: 0 }, '"' + guardKey + '": "1", ']);
+    }
+    for (const [node, value] of edits.sort(([a], [b]) => b.offset - a.offset)) {
+      source = source.slice(0, node.offset) + value + source.slice(node.offset + node.length);
+    }
+    source = bom + source;
+    const parsed = parseConfig({ ...saved, source }, harness);
+    const intended = structuredClone(item.config);
+    intended[item.namespace].ledger = expected;
+    if (!isDeepStrictEqual(parsed, intended)) stop(harness + ": staged settings did not verify.");
+  }
+  return source;
+}
+
+function updateClients(all, targets, server) {
+  for (const item of targets) {
+    if (item.saved.stat.nlink !== 1 || all.some(other => other !== item && other.saved.path === item.saved.path)) {
+      stop(item.harness + ": aliased client settings cannot be safely updated.");
+    }
+  }
+  const plans = targets.map(item => ({ item, before: item.saved, source: updatedSource(item, server) }))
+    .filter(plan => plan.before.source !== plan.source);
+  const applied = [];
+  try {
+    for (const plan of plans) {
+      const { item, source } = plan;
+      let backup;
+      try { backup = writeConfig(item, source, all); }
+      catch (error) {
+        // A directory sync can fail after the new file has become visible.
+        if (error.published) {
+          applied.push(plan);
+          item.saved = snapshot(item.saved.requested, item.harness);
+        }
+        throw error;
+      }
+      applied.push(plan);
+      console.log(item.harness + ": previous settings retained at " + backup);
+      item.saved = snapshot(item.saved.requested, item.harness);
+      if (item.saved.source !== source) stop(item.harness + ": settings changed after publication.");
+    }
+    for (const item of all) assertUnchanged(item.saved);
+  } catch (error) {
+    const failures = [];
+    for (const { item, before, source } of applied.reverse()) {
+      try {
+        if (item.saved.source !== source) stop("settings changed");
+        writeConfig(item, before.source, [item]);
+      } catch { failures.push(item.harness); }
+    }
+    if (failures.length) stop(error.message + " Inspect retained settings for " + failures.join(", ") + ".");
+    if (applied.length) stop(error.message.replace("; it was not rolled back", "") + " Restored prior settings for " +
+      applied.map(plan => plan.item.harness).join(", ") + ".");
+    throw error;
+  }
+  return plans.length;
+}
+
+async function verifyLedger(database, backup) {
+  const { connectSqlite, assertCurrentSchema, SCHEMA_VERSION } = await import("../dist/db.js");
+  const { acquireDatabaseGuard } = await import("../dist/db-guard.js");
+  databaseHeader(database);
+  const guard = acquireDatabaseGuard(database);
+  let db;
+  try {
+    guard.assertPath();
+    db = connectSqlite(database, { fileMustExist: true, readonly: true });
+    guard.assertPath();
+    db.exec("BEGIN");
+    assertCurrentSchema(db, database);
+    const count = db.prepare("SELECT count(*) AS count FROM ledgers").get().count;
+    if (!backup) return { schema: SCHEMA_VERSION, ledgers: count };
+    const base = join(homedir(), ".ledger", "backups");
+    mkdirSync(base, { recursive: true, mode: 0o700 });
+    const dir = mkdtempSync(join(base, "ledger-" + Date.now() + "-"));
+    const file = join(dir, "ledger.partial");
+    writeFileSync(file, "", { flag: "wx", mode: 0o600 });
+    await db.backup(file, { progress: () => 1024 });
+    guard.assertPath();
+    const copy = connectSqlite(file, { fileMustExist: true });
+    try {
+      copy.pragma("journal_mode = DELETE");
+      assertCurrentSchema(copy, file);
+      if (copy.pragma("integrity_check", { simple: true }) !== "ok" ||
+          copy.prepare("PRAGMA foreign_key_check").get() ||
+          copy.prepare("SELECT count(*) AS count FROM ledgers").get().count !== count) {
+        stop("Backup verification failed at " + file);
+      }
+    } finally { copy.close(); }
+    const fd = openSync(file, "r");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    const verified = join(dir, "ledger.db");
+    renameSync(file, verified);
+    console.log("Verified Ledger backup: " + verified);
+    return { file: verified, schema: SCHEMA_VERSION, ledgers: count };
+  } finally {
+    try { db?.close(); } finally { guard.release(); }
+  }
+}
+
+function build(server) {
+  if (basename(server) !== "index.js" || basename(dirname(server)) !== "dist" ||
+      JSON.parse(readFileSync(join(dirname(server), "../package.json"), "utf8")).name !== "bug-ledger-mcp") {
+    stop("Expected a Ledger release at /release/dist/index.js.");
+  }
+  const info = JSON.parse(readFileSync(join(dirname(server), "build-info.json"), "utf8"));
+  if (!info.commit || !info.version) stop("Missing build identity: " + server);
+  return info;
+}
+
+async function maintenance(action, args, all, registered, shared) {
+  if (!shared) stop("No registered Ledger database. Run setup first.");
+  if (action === "doctor") {
+    if (args.length && (args.length !== 2 || args[0] !== "--running-commit" || !args[1])) stop("Expected doctor [--running-commit COMMIT].");
+    const { schema, ledgers } = await verifyLedger(shared.database, false);
+    const info = build(shared.server);
+    const nodes = Object.fromEntries(registered.map(item => [item.harness, registeredCommand(item).node]));
+    for (const node of new Set(Object.values(nodes))) {
+      if (basename(node) !== "node") stop("Cannot validate a custom launcher: " + node);
+      const runtime = spawnSync(node, ["-p", "process.versions.napi"], { timeout: 5000, encoding: "utf8" });
+      if (runtime.status !== 0 || !(Number(runtime.stdout) >= 10)) stop("Configured Node is missing or lacks Node-API 10: " + node);
+    }
+    const problems = registered.filter(item => !guarded(item)).map(item => item.harness);
+    console.log(JSON.stringify({ clients: registered.map(item => item.harness), nodes, database: shared.database, schema, ledgers,
+      server: shared.server, configured_commit: info.commit, running_commit: args[1] ?? null,
+      missing_existing_db_guard: problems }, null, 2));
+    if (problems.length) stop("Repair the missing database guard with upgrade --server " + JSON.stringify(shared.server));
+    if (args[1] && args[1] !== info.commit) stop("Running build differs from saved build. Restart the client and recheck server_info.");
+    if (!args[1]) console.log("Running build unverified. Compare server_info or pass --running-commit.");
+    return;
+  }
+  if (action === "backup") {
+    if (args.length) stop("backup takes no arguments. It uses the registered database.");
+    await verifyLedger(shared.database, true);
+    return;
+  }
+  if ((args.length || action === "rollback") && (args.length !== 2 || args[0] !== "--server")) {
+    stop(action + " expects --server /absolute/path/to/dist/index.js");
+  }
+  const target = existingFile(args[1] ?? join(here, "../dist/index.js"), "Release");
+  if (target.split(/[\\/]/).includes("_npx")) stop("Choose a lasting release outside the npx cache.");
+  const info = build(target);
+  if (registered.every(item => existingFile(registeredCommand(item).server, "Server") === target)) {
+    await verifyLedger(shared.database, false);
+    const missing = registered.filter(item => !guarded(item));
+    if (!missing.length) console.log("Already configured for this release. No settings changed.");
+    else {
+      updateClients(all, missing, target);
+      console.log("Repaired the existing database guard. Restart clients to apply it.");
+    }
+    return;
+  }
+  if (!args.length && optionalStat(join(here, "../src"))) stop("From a source checkout, select a separate built release with upgrade --server /release/dist/index.js.");
+  const original = statSync(shared.database);
+  const { file, schema } = await verifyLedger(shared.database, true);
+  const trial = mkdtempSync(join(dirname(file), "probe-"));
+  try {
+    const path = join(trial, "test.db");
+    copyFileSync(file, path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+    for (const node of new Set(registered.map(item => registeredCommand(item).node))) {
+      if (basename(node) !== "node") stop("Cannot validate a custom launcher. No clients changed.");
+      const probe = spawnSync(node, [join(here, "mcp-call.mjs"), "server_info", "{}", "--probe-server", target], {
+        encoding: "utf8", timeout: 30000, env: { ...process.env, LEDGER_DB: path, [guardKey]: "1" },
+      });
+      if (probe.status !== 0) stop("Release failed to open the backup copy. No clients changed. " + (probe.error?.message ?? probe.stderr.slice(0, 500)));
+      const actual = JSON.parse(probe.stdout);
+      if (actual.name !== "ledger" || actual.schema_version !== schema || actual.commit !== info.commit ||
+          actual.db_path !== realpathSync.native(path)) stop("Release identity or database mismatch. No clients changed.");
+    }
+  } finally { rmSync(trial, { recursive: true, force: true }); }
+  const current = statSync(shared.database);
+  if (current.dev !== original.dev || current.ino !== original.ino) stop("Database replaced during upgrade. No clients changed.");
+  const changed = updateClients(all, registered, target);
+  console.log("Updated " + changed + " clients to " + info.commit + ". Restart them and verify server_info.");
+  if (action === "upgrade") console.log("Previous server for rollback --server: " + shared.server);
+}
+
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
     process.stdout.write("Usage: npm run mcp:install -- <codex|claude|gemini|antigravity|opencode> [--server ABS] [--database ABS]\n");
     return;
   }
   // Used by "bug-ledger-mcp setup" to default to the database other clients already share.
-  const query = process.argv.length === 3 && process.argv[2] === "--registered-database";
-  const request = query ? {} : requestFrom(process.argv.slice(2));
+  const query = process.argv.length === 4 && process.argv[2] === "--registered-database";
+  const action = process.argv[2];
+  const manage = ["doctor", "backup", "upgrade", "rollback"].includes(action);
+  const request = query || manage ? {} : requestFrom(process.argv.slice(action === "--setup" ? 3 : 2));
   if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node 22.14 or newer is required.");
   const all = await inventory();
   let shared;
   for (const item of all) {
     if (!own(item, "entry")) continue;
-    const paths = savedPaths(item, all);
-    if (shared && (paths.database !== shared.database || paths.server !== shared.server)) stop(`Existing global Ledger registrations disagree on their database or server path; nothing was changed.\n${[shared, { ...paths, harness: item.harness }].map(known => `${known.harness}: server ${known.server}, database ${known.database}`).join("\n")}`);
+    const paths = savedPaths(item, all, action === "backup");
+    if (shared && (paths.database !== shared.database || (action !== "rollback" && paths.server !== shared.server))) stop(`Existing global Ledger registrations disagree on their database or server path; nothing was changed.\n${[shared, { ...paths, harness: item.harness }].map(known => `${known.harness}: server ${known.server}, database ${known.database}`).join("\n")}`);
     shared = { ...paths, harness: item.harness };
   }
   const registered = all.filter(item => own(item, "entry"));
+  if (manage) return maintenance(action, process.argv.slice(3), all, registered, shared);
   if (query) {
+    if (shared && existingFile(process.argv[3], "Setup server") !== shared.server) {
+      stop(shared.harness + " uses server " + shared.server + ". This copy is " + process.argv[3] +
+        ". Use bug-ledger-mcp upgrade --server " + JSON.stringify(process.argv[3]) +
+        " to switch all registered clients (" + registered.map(item => item.harness).join(", ") + ") together. No database was opened.");
+    }
     if (shared) process.stdout.write(shared.database);
     return;
   }
@@ -493,7 +751,12 @@ async function main() {
   if (own(selected, "entry")) {
     const wanted = request.server === undefined ? shared.server : existingFile(request.server, "--server");
     if (wanted !== shared.server) stop(`${request.harness}: Ledger is already registered, but from another copy: ${shared.server}\nThis copy is ${wanted}. Nothing was changed.\n${replaceHint(registered, shared.database)}`);
-    process.stdout.write(`${request.harness}: Ledger is already installed; existing registration unchanged.\n`);
+    if (action === "--setup" && !guarded(selected)) {
+      updateClients(all, [selected], registeredCommand(selected).server);
+      console.log(request.harness + ": repaired the existing database safeguard.");
+    } else {
+      process.stdout.write(`${request.harness}: Ledger is already installed; existing registration unchanged.\n`);
+    }
     return;
   }
   for (const item of all) {

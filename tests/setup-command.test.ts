@@ -27,6 +27,105 @@ const refused = (result: ReturnType<typeof run>) => { expect(result.status, resu
 const defaultDatabase = () => join(home, ".ledger", "ledger-v20.db");
 
 describe("bug-ledger-mcp setup", () => {
+  it("detects and repairs only the missing guard, then refuses a missing database", () => {
+    ok(run(["setup", "claude"]));
+    const config = join(home, ".claude.json"), entry = claude();
+    delete entry.env.LEDGER_REQUIRE_EXISTING_DB;
+    const before = JSON.stringify({ mcpServers: { ledger: entry }, other: "keep" });
+    writeFileSync(config, before);
+    expect(refused(run(["doctor"]))).toContain("guard");
+    expect(readFileSync(config, "utf8")).toBe(before);
+    expect(ok(run(["setup", "claude"]))).toContain("repaired");
+    expect(claude().env.LEDGER_REQUIRE_EXISTING_DB).toBe("1");
+    expect(JSON.parse(readFileSync(config, "utf8")).other).toBe("keep");
+    expect(refused(run(["doctor", "--running-commit", "different"]))).toContain("Restart");
+    rmSync(defaultDatabase());
+    const result = spawnSync(node, claude().args, { input: "", encoding: "utf8", timeout: 5000,
+      env: { HOME: home, ...claude().env, NODE_OPTIONS: process.env.NODE_OPTIONS, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME } });
+    expect(result.stderr).toContain("does not exist");
+    expect(existsSync(defaultDatabase())).toBe(false);
+  });
+
+  it("backs up committed WAL rows and switches both ways without undoing later writes", () => {
+    ok(run(["setup", "claude"])); ok(run(["setup", "opencode"]));
+    const other = copyPackage("next"), db = openDb(defaultDatabase());
+    try {
+      db.exec("CREATE TABLE example(id INTEGER); INSERT INTO example VALUES(7)");
+      expect(existsSync(defaultDatabase() + "-wal")).toBe(true);
+      const path = ok(run(["backup"])).trim().split("Verified Ledger backup: ")[1];
+      const copy = new Database(path, { fileMustExist: true, readonly: true });
+      try { expect(copy.prepare("SELECT id FROM example").pluck().get()).toBe(7); }
+      finally { copy.close(); }
+      ok(run(["upgrade"], { from: other }));
+      expect(opencode().command[1]).toBe(join(other, "dist/index.js"));
+      expect(claude().args[0]).toBe(opencode().command[1]);
+      db.exec("INSERT INTO example VALUES(9)");
+      ok(run(["rollback", "--server", join(pkg, "dist/index.js")], { from: other }));
+      expect(claude().args[0]).toBe(join(pkg, "dist/index.js"));
+      expect(opencode().command[1]).toBe(claude().args[0]);
+      expect(claude().env.LEDGER_DB).toBe(defaultDatabase());
+      expect(db.prepare("SELECT id FROM example ORDER BY id").pluck().all()).toEqual([7,9]);
+    } finally { db.close(); }
+  });
+
+  it("leaves settings intact if the candidate fails its startup probe", () => {
+    ok(run(["setup", "claude"]));
+    const other = copyPackage("bad"), before = claude();
+    writeFileSync(join(other, "dist/index.js"), "process.exit(1)");
+    expect(refused(run(["upgrade", "--server", join(other, "dist/index.js")]))).toContain("No clients changed");
+    expect(claude()).toEqual(before);
+  });
+
+  it("restores the first client when publishing the second fails, and recovers a split rollout", () => {
+    ok(run(["setup", "claude"])); ok(run(["setup", "opencode"]));
+    const old = claude(), next = copyPackage("next");
+    const hook = join(home, "fail-second.mjs");
+    writeFileSync(hook, `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const link = fs.linkSync, sync = fs.fsyncSync;
+      let published = false, failed = false;
+      fs.linkSync = (source, dest) => {
+        if (source.includes(".ledger-install-") && dest.endsWith("opencode.jsonc")) {
+          if (!process.env.AFTER_PUBLICATION) throw Error("simulated full disk");
+          published = true;
+        }
+        return link(source, dest);
+      };
+      fs.fsyncSync = fd => {
+        if (published && !failed) { failed = true; throw Error("simulated directory sync failure"); }
+        return sync(fd);
+      };
+      syncBuiltinESMExports();
+    `);
+    expect(refused(run(["upgrade"], { from: next, env: {
+      NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim(),
+    } }))).toContain("opencode: configuration write failed");
+    expect(claude()).toEqual(old);
+    expect(opencode().command[1]).toBe(old.args[0]);
+    expect(refused(run(["upgrade"], { from: next, env: {
+      NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim(), AFTER_PUBLICATION: "1",
+    } }))).toContain("Restored prior settings for opencode, claude");
+    expect(claude()).toEqual(old);
+    expect(opencode().command[1]).toBe(old.args[0]);
+    const config = join(home, ".claude.json");
+    writeFileSync(config, readFileSync(config, "utf8").replace(old.args[0], join(next, "dist/index.js")));
+    expect(refused(run(["doctor"]))).toContain("disagree");
+    ok(run(["rollback", "--server", old.args[0]]));
+    expect(claude()).toEqual(old);
+    expect(opencode().command[1]).toBe(old.args[0]);
+  });
+
+  it("does not silently create a default alongside a dated database when registrations are gone", () => {
+    const dated = join(home, ".ledger/ledger-v20-current-20261120.db");
+    mkdirSync(dirname(dated));
+    openDb(dated).close();
+    expect(refused(run(["setup", "claude"]))).toContain("--database");
+    expect(existsSync(defaultDatabase())).toBe(false);
+    ok(run(["setup", "claude", "--database", dated]));
+    expect(claude().env.LEDGER_DB).toBe(dated);
+  });
+
   it("creates one database and shares it between clients", () => {
     expect(ok(run(["setup", "claude"]))).toContain(`Creating the Ledger database at ${defaultDatabase()}`);
     expect(ok(run(["setup", "opencode"]))).not.toContain("Creating");
@@ -61,16 +160,18 @@ describe("bug-ledger-mcp setup", () => {
 
   it("says when a client still uses another installed copy instead of calling it installed", () => {
     ok(run(["setup", "opencode"])); const second = copyPackage("second"), message = refused(run(["setup", "opencode"], { from: second }));
-    expect(message).toContain(join(pkg, "dist", "index.js")); expect(message).toContain(join(second, "dist", "index.js")); expect(message).toContain(`delete the "ledger" entry under "mcp" in ${join(home, ".config/opencode/opencode.jsonc")}`);
-    expect(refused(run(["setup", "claude"], { from: second }))).toMatch(/opencode uses server .*To replace this registration:/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    expect(message).toContain(join(pkg, "dist", "index.js")); expect(message).toContain(join(second, "dist", "index.js"));
+    expect(message).toContain("upgrade --server"); expect(message).not.toContain("delete");
+    expect(refused(run(["setup", "claude"], { from: second }))).toMatch(/opencode uses server .*No database was opened/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
   });
 
   it("lists every client to register again, since one left over would block the rest", () => {
     ok(run(["setup", "claude"])); ok(run(["setup", "opencode"])); const second = copyPackage("second");
-    for (const prepare of [() => undefined, () => rmSync(join(home, "first"), { recursive: true })]) {
-      prepare(); const message = refused(run(["setup", "claude"], { from: second }));
-      expect(message).toContain("claude: run: claude mcp remove ledger --scope user"); expect(message).toContain('opencode: delete the "ledger" entry'); for (const client of ["claude", "opencode"]) expect(message).toContain(`bug-ledger-mcp setup ${client} --database ${defaultDatabase()}`);
-    }
+    expect(refused(run(["setup", "claude"], { from: second }))).toContain("claude, opencode");
+    rmSync(join(home, "first"), { recursive: true });
+    const message = refused(run(["setup", "claude"], { from: second }));
+    expect(message).toContain("claude: run: claude mcp remove ledger --scope user"); expect(message).toContain('opencode: delete the "ledger" entry'); for (const client of ["claude", "opencode"]) expect(message).toContain(`bug-ledger-mcp setup ${client} --database ${defaultDatabase()}`);
+    expect(ok(run(["backup"], { from: second }))).toContain("Verified Ledger backup");
     writeFileSync(join(home, ".claude.json"), "{}"); writeFileSync(join(home, ".config/opencode/opencode.jsonc"), "{}"); for (const client of ["claude", "opencode"]) ok(run(["setup", client, "--database", defaultDatabase()], { from: second })); expect(claude().args).toEqual([join(second, "dist", "index.js")]);
   });
 

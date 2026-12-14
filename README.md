@@ -95,6 +95,12 @@ Run `setup` once for each client you use: `claude`, `codex`, `antigravity`
 database file in `~/.ledger`; pass `--database /absolute/path.db` to
 choose another file, and use that same file for every client.
 
+Run `bug-ledger-mcp doctor` to see the saved server and database paths.
+`bug-ledger-mcp backup` makes a verified copy including recent writes.
+For an update, keep the previous installation and follow
+[Updates and backups](<docs/Technical Reference.md#updates-and-backups>)
+before replacing any files.
+
 To build from source instead, see the
 [technical reference](<docs/Technical Reference.md>). It also covers limits,
 retries, backups and troubleshooting.

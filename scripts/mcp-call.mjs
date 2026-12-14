@@ -55,7 +55,9 @@ let serverPath = join(root, "dist/index.js");
 try {
   if (!tool) throw new Error("usage: mcp-call.mjs <tool> '<json-args>'");
   toolArgs = argsJson ? JSON.parse(argsJson) : {};
-  if (flags.length > 0) {
+  if (tool === "server_info" && flags.length === 2 && flags[0] === "--probe-server") {
+    serverPath = explicitFile(flags[1], "--probe-server");
+  } else if (flags.length > 0) {
     const options = parseArgs({ args: flags, options: { "content-file": { type: "string" }, "expect-bytes": { type: "string" }, "expect-sha256": { type: "string" } } }).values;
     if (tool !== "add_attachment" || !options["content-file"]) throw new Error("File upload requires add_attachment and --content-file <path>.");
     if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs) || Object.hasOwn(toolArgs, "content")
