@@ -185,8 +185,9 @@ describe("cross-process move serialization", () => {
     const item = addListItem(db, { list_id: source, actor_id: "fixture", content: "completed transfer", data: { programme: "retained payload" }, tags: ["pipeline", "api"] }).item_id;
     setListItemsDone(db, { item_ids: [item], actor_id: "finisher", resolution: { retained: true } });
     assignLists(db, { list_ids: [targetB, targetC], assigned_to: "coordinator", actor_id: "fixture" });
-    const before = getListItem(db, { item_id: item }).item;
     const attachment = addAttachment(db, { ledger_id: a, item_id: item, actor_id: "fixture", name: "task evidence", content: "task attachment" });
+    const before = getListItem(db, { item_id: item }).item;
+    expect(before).toMatchObject({ attachment_count: 1, note_count: 0 });
     expect(revision(source)).toBe(3); expect(revision(targetB)).toBe(2); expect(revision(targetC)).toBe(2);
     // A successful destination also reaches revision 3, matching the stale
     // source revision. The source-list identity, not its numeric value, fences it.

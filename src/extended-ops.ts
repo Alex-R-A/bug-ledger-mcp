@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText } from "./ops.js";
+import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText, taskAttachmentCounts, TASK_NOTE_ROLE } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -239,8 +239,8 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
     revision(owner.revision, args.expected_list_revision, "expected_list_revision");
     if (row.kind !== "task") fail("Only tasks can be edited, and this item is a nested list.", "ITEM_NOT_TASK", "item_id");
     const stored = db.prepare("SELECT content,data_json,status FROM list_items WHERE id=?").get(row.id) as { content: string; data_json: string | null; status: string | null };
-    if (stored.status === "done") throw new LedgerError("This task is done. Reopen it with reopen_list_items before editing, so its completion stays tied to the text that was completed.", {
-      code: "TASK_DONE", field: "item_id", retry: "manual_decision", extra: { suggested_tools: ["reopen_list_items"] },
+    if (stored.status === "done") throw new LedgerError("Use append_task_note to add context to a completed task. To edit its instructions, reopen it with reopen_list_items first.", {
+      code: "TASK_DONE", field: "item_id", retry: "manual_decision", extra: { suggested_tools: ["append_task_note", "reopen_list_items"] },
     });
     const identity = { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.id };
     const previous = stored.data_json === null ? null : parseStoredJson(stored.data_json, "data", identity);
@@ -261,9 +261,11 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
 }
 
 type TaskSearchArgs = { ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
+  search_notes?: boolean;
   data_filter?: { path: string[]; equals: string | number | boolean | null };
   created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
 type TaskSearchRecord = { item_id: string; list_id: string; list_revision?: number; ledger_id: string; content: string; status: "pending" | "done"; tags: string[];
+  note_count?: number; attachment_count?: number; matching_note_id?: string;
   assigned_to: string | null; created_by: string; created_at: string; completed_by: string | null; completed_at: string | null; resolution?: unknown; data?: unknown };
 type TaskSearchStub = Pick<TaskSearchRecord, "item_id" | "list_id" | "ledger_id" | "list_revision"> & { truncated: true };
 type TaskSearchResult = { total: number; returned: number; next_cursor: string | null; tasks: TaskSearchRecord[] };
@@ -294,9 +296,12 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
   const completedSince = args.completed_since === undefined ? undefined : queryTimestamp(args.completed_since, "completed_since");
   if (completedSince && status === "pending") fail("completed_since selects currently completed tasks and conflicts with status=pending.", "INVALID_FILTER", "completed_since");
+  const searchNotes = args.query !== undefined && args.search_notes !== false;
+  if (searchNotes) registerTextContains(db);
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids);
     const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized,
+      ...(searchNotes && { search_notes: true }),
       ...(filter && { data_filter: createHash("sha256").update(JSON.stringify([filter.path, filter.equals])).digest("hex") }),
       assigned_to: args.assigned_to === undefined ? { omitted: true } : args.assigned_to, created_since: createdSince ?? null, completed_since: completedSince ?? null });
     const after = cursor(args.cursor, scope);
@@ -333,12 +338,20 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     // page plus a continuation marker. Content is read only for text filtering;
     // JavaScript case folding preserves the existing Unicode search behavior.
     type TaskKey = { id: string; created_at: string; list_id: string; ledger_id: string; list_revision?: number };
-    const query = args.query?.toLowerCase(), matchesQuery = query === undefined ? undefined : textMatcher(query), pageKeys: TaskKey[] = [], hash = createHash("sha256");
+    const query = args.query?.toLowerCase(), pageKeys: TaskKey[] = [], hash = createHash("sha256");
+    const matchesContent = !searchNotes && query !== undefined ? textMatcher(query) : undefined;
+    // Use the attachment owner index within the same statement. A content hit
+    // skips the note lookup, a note hit cites one ID, and a miss returns NULL.
+    const matchColumn = searchNotes ? `,CASE WHEN ledger_text_contains(i.content,?) THEN 1 ELSE
+      (SELECT a.id FROM attachments a WHERE a.ledger_id=l.ledger_id AND a.subject_kind='item' AND a.subject_id=i.id
+        AND CASE WHEN ${TASK_NOTE_ROLE} THEN ledger_text_contains(a.content,?) END=1 LIMIT 1) END AS hit`
+      : matchesContent ? ",i.content" : "";
+    const matches = new Map<string, string>();
     let total = 0, anchorFound = after === undefined;
-    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${query === undefined ? "" : ",i.content"}${filter ? ",i.data_json" : ""} ${from} ORDER BY i.created_at,i.id`)
-      .iterate(...params) as Iterable<TaskKey & { content?: string; data_json?: string | null }>;
+    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${matchColumn}${filter ? ",i.data_json" : ""} ${from} ORDER BY i.created_at,i.id`)
+      .iterate(...(searchNotes ? [query, query] : []), ...params) as Iterable<TaskKey & { content?: string; hit?: 1 | string | null; data_json?: string | null }>;
     for (const row of candidates) {
-      if (matchesQuery !== undefined && !matchesQuery(row.content!)) continue;
+      if (row.hit === null || (matchesContent && !matchesContent(row.content!))) continue;
       if (filter) {
         if (row.data_json == null) continue;
         let value = parseStoredJson(row.data_json, "data", { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.id }, true);
@@ -359,7 +372,10 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
         if (row.created_at === after[0] && row.id === after[1]) anchorFound = true;
         continue;
       }
-      if (pageKeys.length <= pageLimit) pageKeys.push({ id: row.id, created_at: row.created_at, list_id: row.list_id, ledger_id: row.ledger_id, list_revision: row.list_revision });
+      if (pageKeys.length <= pageLimit) {
+        if (typeof row.hit === "string") matches.set(row.id, row.hit);
+        pageKeys.push({ id: row.id, created_at: row.created_at, list_id: row.list_id, ledger_id: row.ledger_id, list_revision: row.list_revision });
+      }
     }
     const fingerprint = hash.digest("hex");
     cursor(args.cursor, scope, fingerprint);
@@ -368,6 +384,8 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     const project = ({ tags: encoded, data_json, resolution_json, ...row }: Row): TaskSearchRecord => {
       const identity = { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.item_id };
       return { ...row, tags: storedTags(encoded, identity),
+        ...taskAttachmentCounts(db, row.ledger_id, row.item_id),
+        ...(matches.has(row.item_id) ? { matching_note_id: matches.get(row.item_id) } : {}),
         ...(args.include_resolution === false ? {} : { resolution: resolution_json === null ? null : parseStoredJson(resolution_json!, "resolution", identity) }),
         ...(args.include_data === true ? { data: data_json === null || data_json === undefined ? null : parseStoredJson(data_json, "data", identity) } : {}) };
     };

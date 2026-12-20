@@ -126,14 +126,14 @@ try {
     "mark_list_items_done", "reopen_list_items", "list_items", "project_summary", "remaining_work",
     "create_project", "find_projects", "get_project", "update_project", "append_project_note", "list_project_notes",
     "link_project_ledger", "unlink_project_ledger", "link_child_project", "unlink_child_project", "list_project_ledgers",
-    "report_mcp_feedback", "list_mcp_feedback", "get_mcp_feedback", "triage_mcp_feedback",
+    "report_mcp_feedback", "list_mcp_feedback", "get_mcp_feedback", "triage_mcp_feedback", "append_mcp_feedback_note",
     "assign_list_items", "assign_lists", "list_lists", "get_list_tree", "list_work_history",
-    "get_list_item", "read_list_item_field",
+    "get_list_item", "read_list_item_field", "append_task_note",
     "add_attachment", "list_attachments", "read_attachment", "set_bug_work", "list_bug_changes",
     "summarize_ledgers", "search_bugs", "find_cross_ledger_duplicates", "find_similar_to_bug", "find_similar_to_draft", "search_attachments",
     "move_bug", "move_item_across_ledgers", "add_bug_reference", "list_bug_references", "remove_bug_reference", "add_related_link", "list_related_links", "remove_related_link",
     "append_ledger_note", "list_ledger_notes", "set_item_tags", "edit_task", "search_tasks", "search_prior_work", "tag_cloud",
-    "create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item", "list_queue_items", "find_queue_items", "get_queue_item",
+    "create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item", "list_queue_items", "find_queue_items", "get_queue_item", "append_queue_item_note",
   ];
   if (attachmentDirectory !== undefined) expectedTools.push("add_attachment_from_file");
   check("exact intent tool set listed",

@@ -16,6 +16,7 @@ import { encodeBoundedCursor } from "./cursors.js";
 import { multiTextMatcher, textMatcher } from "./text-search.js";
 import { normalizeAttachmentContext, normalizeAttachmentMetadata, readAttachmentMetadata, requireAttachmentReferences, type AttachmentContext, type AttachmentMetadataInput } from "./attachment-metadata.js";
 import { ensureLedgerProject } from "./projects.js";
+import { invalidNoteAnchor, notePage, NOTE_CHARS, NOTE_PAGE, type NoteInput, type NotePageArgs } from "./record-notes.js";
 import { executeWriteWithReceipt, lookupWriteReceipt, prepareWriteRequest, type WriteRequest } from "./write-receipts.js";
 
 export const BATCH_CAP = 100;
@@ -2848,15 +2849,45 @@ function itemRecord(row: WorkItemRow, includeData = true, includeResolution = tr
   return record;
 }
 
-export function getListItem(db: Db, args: { item_id: string; include_data?: boolean }) {
+const TASK_ATTACHMENT = "ledger_id=? AND subject_kind='item' AND subject_id=?";
+export const TASK_NOTE_ROLE = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.role') END='note'";
+
+export function taskAttachmentCounts(db: Db, ledgerId: string, itemId: string) {
+  const counts = db.prepare(`SELECT COUNT(*) AS attachment_count, COUNT(*) FILTER (WHERE ${TASK_NOTE_ROLE}) AS note_count
+    FROM attachments WHERE ${TASK_ATTACHMENT}`).get(ledgerId, itemId) as { attachment_count: number; note_count: number };
+  return counts.attachment_count ? counts : {};
+}
+
+function taskNotes(db: Db, ledgerId: string, itemId: string, before?: string) {
+  const where = `${TASK_ATTACHMENT} AND ${TASK_NOTE_ROLE}`;
+  const params = [ledgerId, itemId];
+  if (before !== undefined) {
+    const at = db.prepare(`SELECT created_at FROM attachments WHERE ${where} AND id=?`).pluck().get(...params, before);
+    if (typeof at !== "string") invalidNoteAnchor();
+    params.push(at, before);
+  }
+  const ids = db.prepare(`SELECT id FROM attachments WHERE ${where} ${before === undefined ? "" : "AND (created_at,id)<(?,?)"}
+    ORDER BY created_at DESC,id DESC LIMIT ?`).pluck().all(...params, NOTE_PAGE + 1) as string[];
+  if (!ids.length && before === undefined) return {};
+  const page = notePage(ids.map(note_id => ({ note_id })));
+  return { ...page, notes: page.notes.map(({ note_id }) => {
+    const note = readAttachment(db, { attachment_id: note_id, max_chars: NOTE_CHARS });
+    return { note_id, actor_id: note.created_by, created_at: note.created_at, text: note.value,
+      ...(note.next_offset === null ? {} : { next_offset: note.next_offset }) };
+  }) };
+}
+
+export function getListItem(db: Db, args: NotePageArgs & { item_id: string; include_data?: boolean }) {
   return readSnapshot(db, () => {
     const includeData = args.include_data !== false;
     const row = getWorkItem(db, args.item_id, includeData);
     return {
       ledger_id: row.ledger_id,
       list_revision: getList(db, row.list_id, false).revision,
+      ...taskNotes(db, row.ledger_id, row.id, args.before_note_id),
       item: {
         ...itemRecord(row, includeData),
+        ...taskAttachmentCounts(db, row.ledger_id, row.id),
         done: row.kind === "task" ? row.status === "done" : null,
         child_counts: row.child_list_id !== null ? taskCounts(db, row.child_list_id) : null,
       },
@@ -3654,6 +3685,7 @@ export function getListTree(db: Db, args: { ledger_id: string; root_list_id?: st
           depth: itemDepth,
           item: {
             ...itemRecord(item, includeData),
+            ...taskAttachmentCounts(db, list.ledger_id, item.id),
             done: item.kind === "task" ? item.status === "done" : null,
             child_counts: item.child_list_id !== null ? countsFor(item.child_list_id) : null,
           },
@@ -3727,7 +3759,7 @@ export function listItems(db: Db, args: { list_id: string; status?: string; limi
   const rows=db.prepare(`SELECT ${workItemColumns(includeData, includeResolution)} FROM list_items i WHERE i.list_id=?${statusSql}${after} ORDER BY i.position,i.id LIMIT ?`).all(...pageParams) as WorkItemRow[];
   const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
   return {list:listSnapshot(list,includeData),total,returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,revision:list.revision,after:stringifyJsonValue([last.position,last.id],"cursor")!}):null,
-    counts,items:page.map(r=>({...itemRecord(r,includeData,includeResolution),done:r.kind==="task"?r.status==="done":null,
+    counts,items:page.map(r=>({...itemRecord(r,includeData,includeResolution),...taskAttachmentCounts(db,list.ledger_id,r.id),done:r.kind==="task"?r.status==="done":null,
       child_counts:r.child_list_id !== null ? taskCounts(db,r.child_list_id):null}))};});
 }
 
@@ -3903,6 +3935,23 @@ function storageReadLimit(value: number | undefined): number {
     throw new LedgerError(`limit must be a safe integer between 1 and ${LIST_LIMIT_MAX}.`, { code: "INVALID_LIMIT", field: "limit" });
   }
   return limit;
+}
+
+export function appendTaskNote(db: Db, args: NoteInput & { ledger_id: string; item_id: string }) {
+  if (typeof args.text !== "string" || !args.text.trim() || args.text.length > NOTE_CHARS) {
+    throw new LedgerError(`Use nonblank note text up to ${NOTE_CHARS} characters.`, { code: "INVALID_TEXT", field: "text" });
+  }
+  requireRawText(args, ["text", "item_id"]);
+  const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "append_task_note", actor_id: args.actor_id,
+    request_id: args.request_id, payload: { item_id: args.item_id, text: args.text } });
+  if (!request) throw new LedgerError("Supply a unique request_id for this note.", { code: "INVALID_TEXT", field: "request_id" });
+  return executeWriteWithReceipt(db, request, () => {
+    const task = getWorkItem(db, args.item_id, false);
+    if (task.kind !== "task") throw new LedgerError("Use a task item_id, not a nested list.", { code: "ITEM_NOT_TASK", field: "item_id" });
+    const saved = addAttachment(db, { ledger_id: args.ledger_id, item_id: task.id, actor_id: args.actor_id,
+      name: "Task note", content: args.text, metadata: { role: "note" } });
+    return { ledger_id: saved.ledger_id, item_id: task.id, note_id: saved.attachment_id, created_at: saved.created_at };
+  });
 }
 
 export function addAttachment(db: Db, args: AttachmentOwnerArgs & {

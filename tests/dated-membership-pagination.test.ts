@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
 import {
-  addListItem, assignListItems, createLedger, createList, getListItem, listItems, listLists,
+  addListItem, appendTaskNote, assignListItems, createLedger, createList, getListItem, listItems, listLists,
   removeList, removeListItem, reopenListItems, setListItemsDone,
 } from "../src/ops.js";
 import { appendLedgerNote, listLedgerNotes, moveTask, searchTasks, setItemTags } from "../src/extended-ops.js";
@@ -146,9 +146,29 @@ describe.each(kinds)("%s dated membership pagination", (kind) => {
     const metadata = prepare.mock.calls.map(([sql]) => sql).filter(sql => kind === "lists" || kind === "notes"
       ? sql.startsWith("SELECT created_at,id FROM ") : sql.startsWith("SELECT i.id,i.created_at"));
     expect(metadata).toHaveLength(1);
-    expect(metadata[0]).not.toMatch(/data_json|resolution_json|attachments|old_value_json|new_value_json/);
-    if (kind !== "task-query") expect(metadata[0]).not.toMatch(/i\.content/);
+    expect(metadata[0]).not.toMatch(/\bdata_json|resolution_json|old_value_json|new_value_json/);
+    if (kind !== "task-query") expect(metadata[0]).not.toMatch(/i\.content|attachments/);
+    else {
+      expect(metadata[0]).toContain("SELECT a.id FROM attachments");
+      expect(metadata[0]).toContain("END='note' THEN ledger_text_contains(a.content");
+    }
   });
+});
+
+it("invalidates a task search when a new note brings in an earlier match, keeping content-only pages independent", () => {
+  const f = fixture("task-query"), query = "\u00e9tudes";
+  const item_id = addListItem(writer, { list_id: f.container!, content: "different", actor_id: "fixture" }).item_id;
+  writer.prepare("UPDATE list_items SET created_at=? WHERE id=?").run("2026-10-25T12:00:00.000Z", item_id);
+  const args = { ledger_ids: [ledgerId], query, limit: 1, search_notes: false };
+  const prepare = vi.spyOn(db, "prepare"), page = searchTasks(db, args);
+  const keys = prepare.mock.calls.map(([sql]) => sql).filter(sql => sql.startsWith("SELECT i.id,i.created_at"));
+  expect(keys).toHaveLength(1);
+  expect(keys[0]).not.toMatch(/data_json|resolution_json|attachments|old_value_json|new_value_json/);
+  expect(() => searchTasks(db, { ...args, cursor: f.cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+  const note = appendTaskNote(writer, { ledger_id: ledgerId, item_id, actor_id: "reviewer", request_id: "update", text: query });
+  stale(() => f.read(f.cursor));
+  expect(searchTasks(db, { ...args, cursor: page.next_cursor! }).tasks[0].item_id).toBe(f.last);
+  expect(searchTasks(db, { ...args, search_notes: true })).toMatchObject({ total: 3, tasks: [{ item_id, matching_note_id: note.note_id }] });
 });
 
 describe.each([undefined, "\u00e9tudes"])("task membership changes with query %s", (query) => {

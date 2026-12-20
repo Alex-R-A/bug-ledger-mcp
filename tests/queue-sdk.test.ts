@@ -49,6 +49,150 @@ function reservation(result: Taken) {
   return { queue_id: result.queue_id, item_id: result.item.item_id, actor_id: result.claim.actor_id, reservation_token: result.claim.reservation_token };
 }
 
+describe("append-only follow-ups across two MCP sessions", () => {
+  type Receipt = { note_id: string; created_at: string };
+  type Page = { notes: { note_id: string; text: string }[]; next_before_note_id: string | null };
+  const note = { actor_id: "reviewer", request_id: "review-1", text: "Retry with staged input" };
+  async function retry(name: string, args: Record<string, unknown>) {
+    const [saved, replay] = await Promise.all(clients.map(client => call<Receipt>(client, name, args)));
+    expect(replay).toEqual(saved);
+    expect(saved.note_id).toBeTruthy();
+    expect(error(await clients[1].callTool({ name, arguments: { ...args, text: "different" } })).code).toBe("REQUEST_ID_CONFLICT");
+    return saved;
+  }
+
+  it("finds completed task notes through ordinary reads and searches without rewriting the completion", async () => {
+    const [writer, reader] = clients, actor_id = "worker", ledger_id = ledger;
+    await reader.listTools();
+    const { list_id } = createList(db, { ledger_id, name: "Tasks", actor_id });
+    const { item_id } = addListItem(db, { list_id, content: "Verify import", actor_id });
+    const target = { ledger_id, item_id };
+    await call(writer, "add_attachment", { ...target, actor_id, name: "trace", content: "private trace" });
+    await call(writer, "add_attachment", { ...target, actor_id, name: "legacy", content: "old follow-up", metadata: { role: "note" } });
+    await call(writer, "mark_list_items_done", { item_ids: [item_id], actor_id, resolution: { passed: true } });
+    const before = await call<{ list_revision: number }>(reader, "get_list_item", { item_id });
+    const history = await call(reader, "list_work_history", target);
+    const args = { ...target, ...note };
+    const saved = await retry("append_task_note", args);
+    const count = { item_id, note_count: 2, attachment_count: 3 };
+    const detail = await call<Page>(reader, "get_list_item", { item_id });
+    expect(detail).toMatchObject({ list_revision: before.list_revision, item: { ...count, status: "done", resolution: { passed: true } } });
+    expect(detail.notes).toHaveLength(2);
+    expect(detail.notes).toContainEqual({ note_id: saved.note_id, created_at: saved.created_at, actor_id: note.actor_id, text: note.text });
+    expect(await call(reader, "list_items", { list_id })).toMatchObject({ items: [count] });
+    expect(await call(reader, "get_list_tree", { ledger_id })).toMatchObject({ entries: [{ entry_kind: "list" }, { item: count }] });
+    expect(await call(reader, "list_work_history", target)).toEqual(history);
+    const query = { query: "STAGED INPUT", status: "done", max_bytes: 1000 };
+    expect(await call(reader, "search_tasks", query)).toMatchObject({ total: 1, tasks: [{ ...count, matching_note_id: saved.note_id }] });
+    expect(await call(reader, "search_tasks", { ...query, search_notes: false })).toMatchObject({ total: 0 });
+    expect(await call(reader, "search_tasks", { query: "private trace" })).toMatchObject({ total: 0 });
+    expect(await call(reader, "search_tasks", { query: "old follow-up" })).toMatchObject({ total: 1 });
+    expect(await call(reader, "read_attachment", { attachment_id: saved.note_id })).toMatchObject({ value: note.text });
+    await call(writer, "close_ledger", { ledger_id });
+    expect(await call(reader, "append_task_note", args)).toEqual(saved);
+    expect(error(await writer.callTool({ name: "append_task_note", arguments: { ...args, request_id: "new" } })).code).toBe("LEDGER_CLOSED");
+    expect(await call(reader, "get_list_item", { item_id })).toEqual(detail);
+  });
+
+  it("pages task notes across moves, including existing long attachments, and replays only in the original ledger", async () => {
+    const [writer, reader] = clients, actor_id = "worker";
+    await reader.listTools();
+    const target = createLedger(db, { project_key: "queue-sdk", repo_path: join(work, "project"), name: "target" }).ledger_id;
+    const list_id = createList(db, { ledger_id: ledger, name: "Source", actor_id }).list_id;
+    const target_list_id = createList(db, { ledger_id: target, name: "Target", actor_id }).list_id;
+    const { item_id } = addListItem(db, { list_id, content: "Test move", actor_id });
+    const owner = { ledger_id: ledger, item_id }, args = { ...owner, ...note };
+    const saved = await call<Receipt>(writer, "append_task_note", args);
+    for (let i = 0; i < 9; i++) await call(writer, "append_task_note", { ...args, request_id: "more-" + i });
+    const long = await call<{ attachment_id: string }>(writer, "add_attachment", {
+      ...owner, actor_id, metadata: { role: "note" }, name: "Long", content: "x".repeat(4096) + "tail",
+    });
+    const page = await call<Page>(reader, "get_list_item", { item_id });
+    expect(page.notes).toHaveLength(10);
+    expect(page.notes).toContainEqual(expect.objectContaining({ note_id: long.attachment_id, next_offset: 4096 }));
+    expect(await call(reader, "read_attachment", { attachment_id: long.attachment_id, offset: 4096 })).toMatchObject({ value: "tail" });
+    await call(writer, "move_item_across_ledgers", { item_id, source_list_id: list_id, target_list_id,
+      expected_source_revision: 2, expected_target_revision: 1, actor_id });
+    const last = await call<Page>(reader, "get_list_item", { item_id, before_note_id: page.next_before_note_id });
+    expect(last).toMatchObject({ ledger_id: target, next_before_note_id: null, item: { note_count: 11 } });
+    const ids = [...page.notes, ...last.notes].map(n => n.note_id);
+    expect(ids).toHaveLength(11);
+    expect(new Set(ids).size).toBe(11);
+    expect(ids).toContain(saved.note_id);
+    expect(await call(reader, "append_task_note", args)).toEqual(saved);
+    expect(error(await reader.callTool({ name: "append_task_note", arguments: { ...args, request_id: "wrong-owner" } })).code).toBe("ATTACHMENT_OWNER_MISMATCH");
+    expect(await call(reader, "search_tasks", { ledger_ids: [ledger], query: note.text })).toMatchObject({ total: 0 });
+    expect(await call(reader, "search_tasks", { ledger_ids: [target], query: note.text })).toMatchObject({ total: 1, tasks: [{ item_id, note_count: 11 }] });
+  });
+
+  it("keeps a finished queue result while exposing corrections and invalidating previous listings once", async () => {
+    const [writer, reader] = clients, actor_id = "worker", ledger_id = ledger;
+    await reader.listTools();
+    const { queue_id } = createQueue(db, { ledger_id, name: "Check", mode: "fifo", actor_id }).queue;
+    const add = (request_id: string) => enqueueQueueItem(db, { queue_id, request_id, actor_id, content: request_id }).item.item_id;
+    const item_id = add("first"), other = add("second");
+    const take = (request_id: string) => call<Taken>(writer, "take_queue_item", { queue_id, actor_id, request_id });
+    const held = reservation(await take("claim"));
+    const result = { verdict: "passed" };
+    await call(writer, "finish_queue_item", { ...held, result });
+    const listing = await call<{ next_cursor: string; queue: { revision: number } }>(reader, "list_queue_items", { queue_id, limit: 1 });
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name='ledger_record_notes'").get()).toBeUndefined();
+    const args = { queue_id, item_id, ...note };
+    const saved = await retry("append_queue_item_note", args);
+    expect(error(await reader.callTool({ name: "list_queue_items", arguments: { queue_id, cursor: listing.next_cursor } })).code).toBe("CURSOR_STALE");
+    expect(await call(reader, "get_queue_item", { queue_id, item_id })).toMatchObject({
+      queue: { revision: listing.queue.revision + 1 }, item: { result, state: "done", note_count: 1 },
+      notes: [{ note_id: saved.note_id, actor_id: note.actor_id, text: note.text }],
+    });
+    expect(await call(reader, "list_queue_items", { queue_id, state: "done" })).toMatchObject({ items: [{ item_id, note_count: 1, result }] });
+    expect(await call(reader, "find_queue_items", { state: "done" })).toMatchObject({ items: [{ item_id, note_count: 1 }] });
+    expect(error(await writer.callTool({ name: "finish_queue_item", arguments: { ...held, result: "changed" } })).code).toBe("RESULT_ALREADY_FINAL");
+    expect(error(await reader.callTool({ name: "get_queue_item", arguments: { queue_id, item_id: other, before_note_id: saved.note_id } })).code).toBe("INVALID_CURSOR");
+    const second = reservation(await take("claim2"));
+    await call(reader, "append_queue_item_note", { ...args, item_id: other });
+    await call(writer, "finish_queue_item", second);
+    await call(writer, "close_ledger", { ledger_id });
+    expect(await call(reader, "append_queue_item_note", args)).toEqual(saved);
+    expect(error(await writer.callTool({ name: "append_queue_item_note", arguments: { ...args, request_id: "new" } })).code).toBe("LEDGER_CLOSED");
+    expect(await call(reader, "get_queue_item", { queue_id, sequence: 1 })).toMatchObject({ item: { note_count: 1, result } });
+  });
+
+  it("answers needs_info without triage, pages older replies and preserves attribution and original history", async () => {
+    const [writer, reader] = clients;
+    await reader.listTools();
+    const author = { actor_id: "reporter", model: "test/model" };
+    const report = { ...author, kind: "feature", title: "Improve tool", description: "Original", request_id: "submit" };
+    const { feedback_id } = await call<{ feedback_id: string }>(writer, "report_mcp_feedback", report);
+    const triage = { feedback_id, status: "needs_info", actor_id: "maintainer", model: "test/other", expected_revision: 1, reason: "Which input?" };
+    await call(reader, "triage_mcp_feedback", triage);
+    const before = await call<{ history: unknown }>(reader, "get_mcp_feedback", { feedback_id });
+    const name = "append_mcp_feedback_note", args = { feedback_id, ...note, ...author };
+    expect(error(await writer.callTool({ name, arguments: { ...args, feedback_id: "missing" } })).code).toBe("FEEDBACK_NOT_FOUND");
+    await call(writer, "report_mcp_feedback", { ...report, request_id: "second" });
+    const listing = await call<{ next_cursor: string }>(reader, "list_mcp_feedback", { limit: 1 });
+    for (const text of [" ", null, "x".repeat(4097)]) {
+      expect((await writer.callTool({ name, arguments: { ...args, text } })).isError).toBe(true);
+    }
+    const saved = await retry(name, args);
+    expect(await call(reader, "get_mcp_feedback", { feedback_id })).toMatchObject({
+      description: "Original", status: "needs_info", revision: 2, history: before.history, note_count: 1,
+      notes: [{ ...author, text: note.text, note_id: saved.note_id }], next_before_note_id: null,
+    });
+    expect(error(await reader.callTool({ name: "list_mcp_feedback", arguments: { cursor: listing.next_cursor } })).code).toBe("CURSOR_STALE");
+    expect(await call(reader, "list_mcp_feedback", { status: "needs_info" })).toMatchObject({ feedback: [{ feedback_id, note_count: 1 }] });
+    for (let i = 0; i < 10; i++) await call(writer, name, { ...args, request_id: "reply" + i, text: "detail " + i });
+    const first = await call<Page>(reader, "get_mcp_feedback", { feedback_id });
+    expect(first.notes.map(n => n.text)).toEqual(Array.from({ length: 10 }, (_, i) => "detail " + (9 - i)));
+    await call(writer, name, { ...args, request_id: "later", text: "x".repeat(4096) });
+    expect(await call(reader, "get_mcp_feedback", { feedback_id, before_note_id: first.next_before_note_id })).toMatchObject({
+      history: before.history, notes: [{ note_id: saved.note_id }], next_before_note_id: null,
+    });
+    await call(reader, "triage_mcp_feedback", { ...triage, expected_revision: 2, status: "accepted", reason: "Confirmed" });
+    expect(await call(writer, name, args)).toEqual(saved);
+    expect(await call(reader, "get_mcp_feedback", { feedback_id })).toMatchObject({ status: "accepted", revision: 3, note_count: 12 });
+  });
+});
+
 describe("compiled queue MCP tools", () => {
   it("bounds task titles on links, legacy retries and queue reads while preserving full task content", async () => {
     const client = clients[0], actor_id = "dispatcher", ledger_id = ledger;

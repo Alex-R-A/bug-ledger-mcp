@@ -81,8 +81,8 @@ are normalized so variants of the same label match. Tag counts cover bugs and
 tasks. Assignments and blocker fields help coordination, but do not reserve work
 or prevent another agent from changing it.
 
-Task searches cover task text and tags. Structured task data and attachment
-contents are not included in text searches.
+Task searches cover instructions and task notes. Use tag filters or
+`data_filter` for structured values. Other attachment bodies are excluded.
 
 Queues are separate from task lists and their totals. Entries stay visible as
 waiting, reserved, parked or finished. Park waiting work with a reason to exclude
@@ -124,8 +124,12 @@ Use `report_mcp_feedback` only when an agent chooses to report a problem or requ
 with Ledger itself. It requires the caller's actor and model labels and a request
 ID; these are declarations, not authenticated identity. The inbox records the
 server build and schema, not private database paths or automatic argument dumps.
-`list_mcp_feedback` returns metadata; `get_mcp_feedback` returns the report and
-paged status history. Triage records a reason and requires the latest revision.
+`list_mcp_feedback` shows metadata and the reply count when present.
+`get_mcp_feedback` returns the report, replies and paged status history.
+To answer `needs_info`, call `append_mcp_feedback_note` with the
+`feedback_id` and your model label. The reply leaves the original report,
+status and revision unchanged. Triage requires the current revision and a
+reason. Repeating a status saves nothing.
 A feedback item labelled bug is a report, not an independently confirmed defect.
 
 MCP enum inputs accept case, surrounding whitespace and word separator variants,
@@ -372,7 +376,10 @@ establish an edit conflict. A bare legacy bug number in prose is ambiguous.
 The search covers task instructions, current resolution text, bug prose,
 judgments and bug notes across all states. It includes refuted findings
 and duplicates. Check the canonical pointer and the report's own evidence.
-The `query` argument of `search_tasks` searches content alone. To search task
+For task notes use `search_tasks`. Its `query` matches task instructions
+or note text by default. Set `search_notes` to false for instructions alone.
+If only a note matched, pass `matching_note_id` as `attachment_id` to
+`read_attachment`. Each task appears once. To search task
 data without knowing its shape, repeat `search_prior_work` without a cursor
 and with `data_mode` set to `values`. This also
 searches nested strings on previously unmatched tasks. Matches inside
@@ -430,6 +437,34 @@ and `limit:1`. Use `include_text:false` for IDs, authors and timestamps only.
 Use `query` to find a case-insensitive literal substring in ledger note text,
 including when text is omitted from the result. The default is oldest first
 with text. Keep the order and query unchanged when paging.
+
+### Add context without changing completed work
+
+Use `append_task_note` with `ledger_id` and `item_id` for a pending or
+completed task. Notes follow the task across moves. They leave the list
+revision, completion and work history intact. Task reads and search results
+show `attachment_count` when positive and `note_count` for the subset with
+`metadata.role` equal to `note`. This includes existing attachments with that
+role. Use `list_attachments` for other evidence. For a long existing note,
+continue with `read_attachment` using `note_id` as `attachment_id` and
+`next_offset` as `offset`.
+
+Use `append_queue_item_note` with `queue_id` and the queue entry's own
+`item_id` to add a correction in any state. It preserves the original result,
+reservation and linked work. A new note advances the queue revision. Refresh
+stale queue pages. Task and queue notes require an open owning ledger.
+
+All three note tools for tasks, queue entries and feedback require
+`actor_id`, `text` (up to 4096 UTF-16 units) and a unique `request_id`
+(up to 128 units). Use the same arguments to recover a lost reply. Task
+keys are scoped to the original ledger, queue keys to the entry and feedback
+keys to the ticket. Different text or attribution under the same key in that
+scope returns `REQUEST_ID_CONFLICT`.
+
+`get_list_item`, `get_queue_item` and `get_mcp_feedback` include up to ten
+recent notes, newest first. For older notes pass `next_before_note_id`
+as `before_note_id` on the same record. Stop when the continuation is null
+or absent. Feedback status history pages independently.
 
 To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
@@ -793,8 +828,10 @@ match that file, and unless the build is stamped with a clean commit
 `npm run db:empty` is a destructive maintenance reset. It requires an absolute
 database path and explicit confirmation, and also rebuilds this checkout first.
 It leaves optional scan fingerprint history in `ledger_scan_fingerprints`,
-including paths, actors, timestamps and hashes. It does not securely erase
-storage. Do not use it on data you intend to keep.
+including paths, actors, timestamps and hashes. Queue and feedback notes
+in `ledger_record_notes` also remain after their parent records are reset.
+Task notes share the existing attachment reset behavior. The reset does
+not securely erase storage. Do not use it on data you intend to keep.
 If the reset commits but its WAL checkpoint fails, the JSON result reports
 `status: "empty"`, deletion counts and `checkpoint: "pending"`, and the command
 exits with an error. Follow its checkpoint recovery instruction; do not repeat

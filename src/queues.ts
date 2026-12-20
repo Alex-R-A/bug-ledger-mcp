@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef } from "./identity.js";
+import { appendRecordNote, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
 import { getLedger, isActionableBug, makeCanonicalResolver, requireOpenLedger } from "./ops.js";
 import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, formatBugId, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
 
@@ -38,6 +39,7 @@ export const queueItemOutput = z.strictObject({
   reservation: z.strictObject({ reservation_token: z.string(), actor_id: z.string(), reserved_at: z.string() }).nullable(),
   completed_by: z.string().nullable(), completed_at: z.string().nullable(), data: z.unknown().optional(),
   result: z.unknown().optional().describe("What the worker saved when finishing. Absent when nothing was saved."),
+  note_count: z.number().int().positive().optional().describe("Follow-ups available through get_queue_item."),
   parked_reason: z.string().nullable(), parked_by: z.string().nullable(), parked_at: z.string().nullable(),
 });
 
@@ -141,6 +143,7 @@ function itemView(db: Db, row: ItemRow, includeData = true, includeBugResolution
     ? db.prepare("SELECT id,actor_id,reserved_at FROM queue_claims WHERE id=?").get(row.active_claim_id) as Pick<ClaimRow, "id" | "actor_id" | "reserved_at"> | undefined : undefined;
   const outcome = row.state === "done" ? storedResult(db, row.id) : undefined;
   const result = { item_id: row.id, queue_id: row.queue_id, sequence: row.seq, content: row.content, state: row.state,
+    ...recordNoteCount(db, "queue", row.id),
     reference: referenceView(db, row, includeBugResolution, resolveCanonical), enqueued_by: row.enqueued_by, created_at: row.created_at,
     reservation: active ? { reservation_token: active.id, actor_id: active.actor_id, reserved_at: active.reserved_at } : null,
     completed_by: row.completed_by, completed_at: row.completed_at,
@@ -358,7 +361,7 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
     if (claim.state === desired) {
       const saved = encoded === undefined ? undefined : storedResult(db, current.id);
       if (encoded !== undefined && (saved === undefined || canonicalData(saved) !== canonicalData(encoded))) {
-        fail("This entry is already finished, so its result cannot be added or changed. Read it with list_queue_items; record a correction with append_ledger_note.", "RESULT_ALREADY_FINAL", "result");
+        fail("This entry is finished. Read the original result with get_queue_item. Record a correction with append_queue_item_note.", "RESULT_ALREADY_FINAL", "result");
       }
       return { queue_id: owner.id, item: itemView(db, current), claim: claimView(claim), changed: false };
     }
@@ -501,6 +504,7 @@ export function findQueueItems(db: Db, args: {
       const value = { ledger_id: row.ledger_id, queue_id: row.queue_id, queue_name: row.queue_name,
         queue_revision: row.queue_revision, item_id: row.id, sequence: row.sequence, state: row.state,
         reserved_by: row.reserved_by, reserved_at: row.reserved_at, parked_reason: row.parked_reason,
+        ...recordNoteCount(db, "queue", row.id),
         reference: referenceView(db, row, true, canonical) };
       const length = JSON.stringify(value).length;
       if (items.length && chars + length > budget) { full = true; continue; }
@@ -514,7 +518,26 @@ export function findQueueItems(db: Db, args: {
   }).deferred();
 }
 
-export function getQueueItem(db: Db, args: { queue_id: string; item_id?: string; sequence?: number; include_data?: boolean; include_bug_resolution?: boolean }) {
+export function appendQueueItemNote(db: Db, args: NoteInput & { queue_id: string; item_id: string }) {
+  text(args.queue_id, "queue_id");
+  text(args.item_id, "item_id", MAX_FIELD_CHARS, true);
+  text(args.request_id, "request_id", 128);
+  text(args.actor_id, "actor_id", 128);
+  text(args.text, "text", NOTE_CHARS);
+  return db.transaction(() => {
+    const owner = queue(db, args.queue_id);
+    if (!db.prepare("SELECT 1 FROM queue_items WHERE queue_id=? AND id=?").get(owner.id, args.item_id)) {
+      fail("Copy item_id from list_queue_items for this queue.", "QUEUE_ITEM_NOT_FOUND", "item_id");
+    }
+    const receipt = appendRecordNote(db, "queue", args.item_id, args, () => {
+      requireOpenLedger(db, owner.ledger_id, {});
+      bump(db, owner);
+    });
+    return { queue_id: owner.id, item_id: args.item_id, ...receipt };
+  }).immediate();
+}
+
+export function getQueueItem(db: Db, args: NotePageArgs & { queue_id: string; item_id?: string; sequence?: number; include_data?: boolean; include_bug_resolution?: boolean }) {
   text(args.queue_id, "queue_id");
   if ((args.item_id === undefined) === (args.sequence === undefined)) {
     fail("Supply exactly one of item_id and sequence.", "INVALID_FILTER", "item_id");
@@ -527,7 +550,8 @@ export function getQueueItem(db: Db, args: { queue_id: string; item_id?: string;
     const row = db.prepare(`SELECT ${ITEM_COLUMNS}${includeData ? ",data_json" : ""} FROM queue_items WHERE queue_id=? AND ${key}=?`)
       .get(owner.id, args.sequence ?? args.item_id) as ItemRow | undefined;
     if (!row) fail("No such entry in this queue. Check list_queue_items.", "QUEUE_ITEM_NOT_FOUND", args.sequence === undefined ? "item_id" : "sequence");
-    return { queue: queueView(owner), item: itemView(db, row, includeData, args.include_bug_resolution === true) };
+    return { queue: queueView(owner), item: itemView(db, row, includeData, args.include_bug_resolution === true),
+      ...recordNotes(db, "queue", row.id, args.before_note_id) };
   }).deferred();
 }
 
