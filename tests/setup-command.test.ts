@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
+import { createLedger, addAttachment } from "../src/ops.js";
 
 // Runs the published command against a private home, as after npm install -g.
 let home: string, pkg: string;
@@ -78,6 +79,31 @@ describe("bug-ledger-mcp setup", () => {
       env: { HOME: home, ...claude().env, NODE_OPTIONS: process.env.NODE_OPTIONS, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME } });
     expect(result.stderr).toContain("does not exist");
     expect(existsSync(defaultDatabase())).toBe(false);
+  });
+
+  it("checks attachment bytes on the backup only when requested and retains a failing snapshot", () => {
+    ok(run(["setup", "claude"]));
+    const db = openDb(defaultDatabase());
+    try {
+      const { ledger_id } = createLedger(db, { project_key: "backup", name: "sample", repo_path: home });
+      const { attachment_id } = addAttachment(db, { ledger_id, actor_id: "tester", name: "trace", content: "trace-1" });
+      const deep = run(["backup", "--deep"]);
+      expect(ok(deep)).toContain("Verified Ledger backup");
+      expect(deep.stderr).toContain("Verified attachment contents: 1");
+      db.prepare("UPDATE attachments SET content='trace-2' WHERE id=?").run(attachment_id);
+      expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
+      const bad = run(["backup", "--deep"]);
+      const message = refused(bad);
+      expect(message).toContain(attachment_id);
+      expect(message).not.toContain("trace-2");
+      expect(bad.stdout).not.toContain("Verified Ledger backup");
+      const partial = message.trim().split("Incomplete snapshot at ")[1];
+      expect(partial).toMatch(/ledger\.partial$/);
+      expect(existsSync(partial)).toBe(true);
+      expect(existsSync(join(dirname(partial), "ledger.db"))).toBe(false);
+      expect(db.prepare("SELECT content FROM attachments WHERE id=?").pluck().get(attachment_id)).toBe("trace-2");
+      refused(run(["backup", "--deep", "--deep"]));
+    } finally { db.close(); }
   });
 
   it("backs up committed WAL rows and switches both ways without undoing later writes", () => {

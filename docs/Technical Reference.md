@@ -11,8 +11,8 @@ at `7de45cb` has 97 default tools. The 102 default tools at `a8fc925` also
 include `get_queue_item`, `find_queue_items`, `append_task_note`,
 `append_queue_item_note` and
 `append_mcp_feedback_note`. The [tool index](#tool-index) covers the current
-source, with 103 default tools including `assign_files`. This source also
-adds `note_query` for queues and feedback and includes task notes in
+source, with 104 default tools including `assign_files` and `read_follow_up_note`.
+This source also adds note filters for queues and feedback and includes task notes in
 `search_prior_work`. All three builds offer one additional tool,
 [`add_attachment_from_file`](#upload-evidence-from-a-file), when configured.
 
@@ -224,6 +224,9 @@ whether the verifier and reporter labels match. Follow a duplicate's
 canonical link for any remaining bug work. Queue entries have their own
 work state. `remaining_work` and
 `ledger_summary` separately count unfinished queue entries that block sealing.
+Use `remaining_work` with `assigned_to:null` to find unassigned bugs and
+pending tasks. Omit the filter to see all assignees. The separate queue count
+always covers the whole ledger or project.
 
 To monitor changes, take a cursor from `summarize_ledgers` and poll
 `list_bug_changes`. Its `triage_changes` stream shows duplicate and refutation
@@ -300,14 +303,18 @@ For an attachment, hash the full raw UTF-8 text instead. Offsets refer to
 returned text and never split a surrogate pair.
 
 For small bug reads, use `get_compact_bugs` or `search_bugs` with `view="compact"`.
-Search requires that view whenever you pass `fields` or `max_bytes`. In either
-tool, pass `fields=[]` for identity and revision alone. Omit `fields` for defaults.
+Passing `fields` or `max_bytes` selects compact output automatically. Explicit
+`view="summary"` conflicts with either option. Pass `fields=[]` for identity
+and revision alone. Omit `fields` for defaults.
 Both tools return selected metadata under a strict budget, defaulting to 16 KiB of
 serialized result data. That includes continuation and lookup results, but not
 the surrounding MCP message. Large records become explicit stubs; full evidence
 remains available through the full readers. Exact compact reads retain input
 positions and never read current files. Compact file and directory searches
 still resolve filesystem aliases, without reading or hashing file contents.
+Use an absolute path or file URL for `file` and `dir` across ledgers.
+With one entry in `ledger_ids`, you can also use a path relative to that
+ledger's repository root.
 Use `actionable_only:true` in searches to exclude refuted and duplicate reports.
 Whole-word search distinguishes currency from concurrency but does not stem
 words or judge meaning. Location-based similarity compares physical paths;
@@ -346,6 +353,20 @@ request `include_list_revision:true` in `search_tasks`. Copy each task's
 assignment, completion or reopening. Truncated records include these keys
 too. Read any omitted fields needed for the decision before acting.
 
+For `mark_list_items_done`, include `note_count` and `attachment_count` in
+each expectation to guard a review against new evidence. Copy the counts
+from the item in `get_list_item`, using zero for absent counts. Attachments
+include notes. A mismatch on a pending task cancels the batch with
+`EVIDENCE_CHANGED`. Review the evidence before retrying.
+
+`remaining_work` and `list_items` return full text by default. Set `max_bytes`
+(1 to 1048576) for first-line previews up to 240 UTF-16 units. The budget
+covers the entire successful result data, including the cursor, in UTF-8.
+Look for `title_truncated` or `content_truncated`. Fetch the full task with
+`get_list_item`. In this mode `list_items` omits data and resolutions unless
+you set `include_data` or `include_resolution` to true. Keep preview mode
+when paging. Increase the budget on `BUDGET_TOO_SMALL`.
+
 To find a specific task metadata value, pass `data_filter` to `search_tasks`.
 For example, `{"path":["priority"],"equals":"P1"}` tests the top-level priority
 inside `data`. Use literal keys and zero-based array indices as strings, such
@@ -377,6 +398,14 @@ and already completed files separately and lists unknown paths in
 `not_tracked`. Reuse the same `request_id` and arguments for an uncertain
 write. Completion preserves the label unless you supply `assigned_to`.
 
+To guard completion, use `list_files` with `check_files:true` before reviewing
+the files. Save each `path` and `current_file_sha256`. Pass `mark_files_done`
+the reviewed worker in `expected_assigned_to` (null for unassigned) and an
+`expected_hashes` array with one `{path,sha256}` per distinct path. This
+enables hash capture. A changed assignment, changed file or unreadable
+pending file cancels the batch. File reads precede the write transaction.
+Ledger cannot prevent edits after the hash is read.
+
 ### Checking file coverage after edits
 
 Set `capture_hashes:true` on `mark_files_done` to save a SHA-256 fingerprint
@@ -395,9 +424,12 @@ The first fingerprinted completion creates an optional table in the Ledger
 database. Earlier completions are never backfilled.
 
 To schedule a rescan, call `reset_files` on the completed paths. It clears
-their completion and assignee. Use a fresh request ID when marking the new
-scan done. Pending files do not prevent `close_ledger`. Unfinished queue
-entries, including parked ones, do.
+their completion and assignee. To guard against a later completion, copy
+`path`, `done_at` and `done_by` for each distinct path into `expected_completions`.
+A missing, pending or different completion cancels the batch. Two completions
+by the same actor in the same millisecond are indistinguishable. Use fresh
+request IDs for the reset and new scan. Pending files do not block
+`close_ledger`. Unfinished queue entries, including parked ones, do.
 
 ### Find prior decisions before assigning work
 
@@ -427,9 +459,9 @@ refuted findings and duplicates. Check the canonical pointer and the
 report's own evidence. Set `search_task_notes:false` to skip only task notes.
 
 For tasks alone, `search_tasks` matches instructions or note text with
-`query`. Set `search_notes:false` for instructions alone. If only a note
-matched, pass `matching_note_id` as `attachment_id` to `read_attachment`.
-Each task appears once.
+`query`. Set `search_notes:false` for instructions alone. When only notes match,
+`matching_note_id` identifies the newest matching note. Pass it as
+`attachment_id` to `read_attachment`. Each task appears once.
 
 To search nested task data, repeat `search_prior_work` without a cursor
 and set `data_mode` to `values`. This checks nested strings even on tasks
@@ -498,12 +530,16 @@ with text. Keep the order and query unchanged when paging.
 | Task | `append_task_note` | `get_list_item` | `search_tasks` or `search_prior_work` |
 | Queue entry | `append_queue_item_note` | `get_queue_item` | `find_queue_items` with `note_query` |
 | Ledger | `append_ledger_note` | `list_ledger_notes` | `list_ledger_notes` with `query` |
-| Project | `append_project_note` | `list_project_notes` | Page through notes |
+| Project | `append_project_note` | `list_project_notes` | `list_project_notes` with `query` |
 | Feedback ticket | `append_mcp_feedback_note` | `get_mcp_feedback` | `list_mcp_feedback` with `note_query` |
 
 New bug, task, queue and ledger notes require an open owning ledger.
-Project notes advance the project revision and have no retry key.
-Check for the note before repeating an uncertain project write.
+Project notes advance the project revision. Use an optional `request_id` of up
+to 128 UTF-16 units, unique per project. The first keyed write creates the
+optional `ledger_project_note_receipts` table. Identical retries return the
+original note and revision. Changing the text or attribution under the same
+key returns `REQUEST_ID_CONFLICT`. Without a key, repeating a write appends
+another note. The `query` filter matches a literal substring, ignoring case.
 
 Use `append_task_note` with `ledger_id` and `item_id` for a pending or
 completed task. Notes follow the task across moves. They leave the list
@@ -534,9 +570,20 @@ or absent. Feedback status history pages independently.
 On queue entries and feedback tickets, `note_query` matches a literal
 substring in any note, ignoring case. Use up to 256 UTF-16 units.
 All supplied filters must match. Each record appears once with the newest
-`matching_note_id`. To read it, page through the record's notes until
-`note_id` matches. A truncated ticket returns only its ID and the truncation
-flag. Increase `max_bytes` to retrieve the match ID.
+`matching_note_id`. Pass that ID as `note_id` to `read_follow_up_note` with
+the queue entry's `queue_id` and `item_id`, or the ticket's `feedback_id`.
+Increase `max_bytes` if a truncated ticket omits the match ID.
+
+Use `noted_since` on `find_queue_items`, `list_mcp_feedback` or `search_tasks`
+to catch up on notes. Supply an inclusive ISO timestamp with seconds and a
+timezone. Any `note_query` (or task `query`) must match a note at or after
+that time. For tasks this requires notes and conflicts with `search_notes:false`.
+
+Before finishing a queue entry or changing ticket status, read the current
+entry or ticket. Pass its `note_count` (zero if absent) as `expected_note_count`
+to `finish_queue_item` or `triage_mcp_feedback`. On `EVIDENCE_CHANGED`,
+read the new replies before deciding again. The queue reservation remains
+active. Ticket triage still requires `expected_revision`.
 
 To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
@@ -804,7 +851,11 @@ Continue in the same shell. For a built source checkout, substitute
 For a standalone backup at any time, run `"$ledger" backup`. It includes
 committed writes in the write-ahead log and checks schema, integrity, foreign
 keys and ledger count. Keep the verified file under `~/.ledger/backups/`.
-A partial file is incomplete.
+To also check the stored length and hash of every attachment, including
+task notes, run `"$ledger" backup --deep`. This reads the attachment bodies
+from the snapshot and takes extra time for large collections. A mismatch
+reports the attachment ID and leaves the incomplete `ledger.partial` file
+in place. Only a verified snapshot becomes `ledger.db`.
 
 Settings are replaced one file at a time. On a failed switch the installer
 attempts to undo completed changes. If interrupted, check the printed recovery
@@ -913,6 +964,7 @@ connected server.
 | Track tasks | `search_tasks`, `edit_task`, `assign_list_items`, `set_item_tags`, `mark_list_items_done`, `reopen_list_items`, `append_task_note`, `list_work_history` |
 | Store and inspect evidence | `add_attachment`, `add_attachment_from_file` (optional), `list_attachments`, `search_attachments`, `read_attachment` |
 | Inspect queues | `list_queues`, `list_queue_items`, `get_queue_item`, `find_queue_items` |
+| Read a matching queue note or feedback reply | `read_follow_up_note` |
 | Dispatch and finish work | `create_queue`, `enqueue_queue_item`, `take_queue_item`, `release_queue_item`, `park_queue_item`, `resume_queue_item`, `finish_queue_item`, `append_queue_item_note` |
 | Report and triage Ledger feedback | `report_mcp_feedback`, `list_mcp_feedback`, `get_mcp_feedback`, `append_mcp_feedback_note`, `triage_mcp_feedback` |
 
@@ -938,6 +990,8 @@ database path and explicit confirmation, and also rebuilds this checkout first.
 It leaves optional scan fingerprint history in `ledger_scan_fingerprints`,
 including paths, actors, timestamps and hashes. Queue and feedback notes
 in `ledger_record_notes` also remain after their parent records are reset.
+Project note receipt IDs, request keys and revisions in
+`ledger_project_note_receipts` also survive the reset.
 Task notes share the existing attachment reset behavior. The reset does
 not securely erase storage. Do not use it on data you intend to keep.
 If the reset commits but its WAL checkpoint fails, the JSON result reports

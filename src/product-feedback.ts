@@ -5,7 +5,7 @@ import { timestampMillis } from "./timestamps.js";
 import { assertWellFormedText, LedgerError, nowIso, parseEnum, parseStoredJson } from "./util.js";
 import { writeRequestFingerprint } from "./write-receipts.js";
 import { registerTextContains } from "./text-search.js";
-import { appendRecordNote, hasRecordNotes, matchingNoteColumn, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
+import { appendRecordNote, hasRecordNotes, matchingNoteColumn, noteSince, requireNoteCount, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
 
 export const MCP_FEEDBACK_KINDS = ["bug", "feature"] as const;
 export const MCP_FEEDBACK_STATUSES = ["new", "needs_info", "accepted", "deferred", "resolved", "declined"] as const;
@@ -25,11 +25,11 @@ export interface ReportMcpFeedbackArgs {
 }
 export interface ListMcpFeedbackArgs {
   kind?: McpFeedbackKind; status?: McpFeedbackStatus; model?: string; tool_name?: string; query?: string;
-  note_query?: string; limit?: number; cursor?: string; max_bytes?: number;
+  note_query?: string; noted_since?: string; limit?: number; cursor?: string; max_bytes?: number;
 }
 export interface GetMcpFeedbackArgs extends NotePageArgs { feedback_id: string; history_limit?: number; history_cursor?: string }
 export interface TriageMcpFeedbackArgs {
-  feedback_id: string; status: McpFeedbackStatus; reason: string; expected_revision: number; actor_id: string; model: string;
+  feedback_id: string; status: McpFeedbackStatus; reason: string; expected_revision: number; expected_note_count?: number; actor_id: string; model: string;
 }
 export interface McpFeedbackMetadata {
   note_count?: number;
@@ -271,7 +271,7 @@ function tooSmall(): never { return fail("max_bytes is too small to return even 
 /** List summaries never select or parse report bodies, steps, context, or history. */
 export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeedbackPage {
   safeInput(args);
-  const input = object(args, "filters", ["kind", "status", "model", "tool_name", "query", "note_query", "limit", "cursor", "max_bytes"]);
+  const input = object(args, "filters", ["kind", "status", "model", "tool_name", "query", "note_query", "noted_since", "limit", "cursor", "max_bytes"]);
   const filters: Record<string, string> = {};
   if (input.kind !== undefined) filters.kind = enumeration(input.kind, MCP_FEEDBACK_KINDS, "kind", true);
   if (input.status !== undefined) filters.status = enumeration(input.status, MCP_FEEDBACK_STATUSES, "status", true);
@@ -279,6 +279,7 @@ export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeed
     if (input[field] !== undefined) filters[field] = text(input[field], field, field === "query" || field === "note_query" ? 256 : 128);
   }
   const limit = integer(input.limit === undefined ? 50 : input.limit, "limit", 1, 100), maxBytes = resultBudget(input.max_bytes);
+  if (input.noted_since !== undefined) filters.noted_since = noteSince(input.noted_since)!;
   if (filters.query !== undefined || filters.note_query !== undefined) registerTextContains(db);
   const scope = writeRequestFingerprint({ tool: "list_mcp_feedback", filters }), continuation = readCursor(input.cursor, scope, "cursor", true);
   return db.transaction(() => {
@@ -296,10 +297,9 @@ export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeed
     let columns = hasNotes
       ? METADATA_COLUMNS + ",(SELECT COUNT(*) FROM ledger_record_notes WHERE kind='feedback' AND subject_id=mcp_feedback.id) AS note_count"
       : METADATA_COLUMNS;
-    if (filters.note_query !== undefined) {
+    if (filters.note_query !== undefined || filters.noted_since !== undefined) {
       if (hasNotes) {
-        columns += matchingNoteColumn("feedback");
-        parameters.unshift(filters.note_query);
+        columns += matchingNoteColumn("feedback", filters.note_query, filters.noted_since, parameters);
         conditions.push("matching_note_id IS NOT NULL");
       } else conditions.push("0");
     }
@@ -460,7 +460,7 @@ export function appendMcpFeedbackNote(db: Db, args: NoteInput & { feedback_id: s
 /** A triage status is a manual label and never updates bugs, queues, or work state. */
 export function triageMcpFeedback(db: Db, args: TriageMcpFeedbackArgs): McpFeedbackMetadata & { changed: boolean } {
   safeInput(args);
-  const input = object(args, "triage", ["feedback_id", "status", "reason", "expected_revision", "actor_id", "model"]);
+  const input = object(args, "triage", ["feedback_id", "status", "reason", "expected_revision", "expected_note_count", "actor_id", "model"]);
   const feedbackId = text(input.feedback_id, "feedback_id"), actorId = text(input.actor_id, "actor_id"), model = text(input.model, "model");
   const status = enumeration(input.status, MCP_FEEDBACK_STATUSES, "status", true), reason = text(input.reason, "reason", 2048);
   const expected = integer(input.expected_revision, "expected_revision");
@@ -473,6 +473,7 @@ export function triageMcpFeedback(db: Db, args: TriageMcpFeedbackArgs): McpFeedb
     if (before.status !== status && before.revision === Number.MAX_SAFE_INTEGER) fail("Feedback revision is exhausted.", "REVISION_EXHAUSTED", "revision");
     requireCompleteHistory(db, feedbackId, before.revision, before.status);
     if (before.status === status) return { ...before, changed: false };
+    requireNoteCount(db, "feedback", feedbackId, args.expected_note_count);
     const revision = before.revision + 1, at = nowIso();
     const result = db.prepare("UPDATE mcp_feedback SET status=?,revision=?,updated_at=? WHERE id=? AND revision=?")
       .run(status, revision, at, feedbackId, expected);

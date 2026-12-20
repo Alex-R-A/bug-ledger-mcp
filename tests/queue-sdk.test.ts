@@ -49,6 +49,53 @@ function reservation(result: Taken) {
   return { queue_id: result.queue_id, item_id: result.item.item_id, actor_id: result.claim.actor_id, reservation_token: result.claim.reservation_token };
 }
 
+it("pages UTF-8 work previews without skipping entries and keeps unbounded reads intact", async () => {
+  const [reader] = clients, ledger_id = ledger, actor_id = "writer";
+  await reader.listTools();
+  const { list_id } = createList(db, { ledger_id, name: "List", actor_id });
+  const title = "\u754c".repeat(200), content = title + "\n" + "x".repeat(9000);
+  const ids = Array.from({ length: 7 }, (_, index) => addListItem(db, {
+    list_id, actor_id, content, data: { index }, assigned_to: index ? undefined : "worker",
+  }).item_id);
+  expect(await call(reader, "remaining_work", { ledger_id, assigned_to: null })).toMatchObject({ total: 6, filters: { unassigned: true } });
+  const all = await call<{ records: { title: string }[] }>(reader, "remaining_work", { ledger_id });
+  expect(all.records.map(r => r.title)).toEqual(ids.map(() => content));
+  const direct = await call<{ items: unknown[] }>(reader, "list_items", { list_id });
+  expect(direct.items[0]).toMatchObject({ content, data: { index: 0 }, resolution: null });
+  for (const [name, scope, key, id] of [
+    ["remaining_work", { ledger_id }, "records", "record_id"],
+    ["list_items", { list_id }, "items", "item_id"],
+  ] as const) {
+    type WorkPage = { items: Record<string, string>[]; records: Record<string, string>[]; next_cursor: string | null };
+    expect(error(await reader.callTool({ name, arguments: { ...scope, max_bytes: 1 } })).code).toBe("BUDGET_TOO_SMALL");
+    const seen: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const max_bytes = cursor ? 3300 : 2600;
+      const page: WorkPage = await call<WorkPage>(reader, name, { ...scope, max_bytes, ...(cursor && { cursor }) });
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(max_bytes);
+      expect(page).toMatchObject({ total: ids.length, max_bytes, budget_scope: "result_data" });
+      expect(page[key].length).toBeGreaterThan(0);
+      if (!seen.length) {
+        expect(page.next_cursor).toBeTruthy();
+        expect(error(await reader.callTool({ name, arguments: { ...scope, cursor: page.next_cursor } })).code).toBe("CURSOR_MISMATCH");
+      }
+      for (const entry of page[key]) {
+        expect(entry).toMatchObject(key === "items" ? { content: title, content_truncated: true } : { title, title_truncated: true });
+        expect(entry).not.toHaveProperty("data");
+        expect(entry).not.toHaveProperty("resolution");
+        seen.push(entry[id]);
+      }
+      expect(seen.length).toBeLessThanOrEqual(ids.length);
+      cursor = page.next_cursor;
+    } while (cursor);
+    expect(seen.sort()).toEqual([...ids].sort());
+  }
+  await call(reader, "mark_list_items_done", { item_ids: [ids[0]], actor_id, resolution: "ok" });
+  expect(await call(reader, "list_items", { list_id, status: "done", max_bytes: 4096, include_data: true, include_resolution: true }))
+    .toMatchObject({ items: [{ content: title, data: { index: 0 }, resolution: "ok" }] });
+});
+
 it("lets only one coordinator conditionally assign an unassigned scan", async () => {
   const ledger_id = ledger, paths = ["file.ts"];
   writeFileSync(join(work, "project", paths[0]), "test");
@@ -70,6 +117,71 @@ it("lets only one coordinator conditionally assign an unassigned scan", async ()
   }
 });
 
+it("rejects stale reviews and resets atomically and replays only the original scan", async () => {
+  const [worker, lead] = clients, ledger_id = ledger, actor_id = "worker", paths = ["one.ts", "two.ts"];
+  await worker.listTools();
+  for (const path of paths) writeFileSync(join(work, "project", path), "original");
+  const target = { ledger_id, paths, actor_id };
+  await call(lead, "add_files", target);
+  type File = { path: string; current_file_sha256: string; done_at: string; done_by: string };
+  const files = async (status: string) => (await call<{ files: File[] }>(worker, "list_files", { ledger_id, status, check_files: true })).files;
+  const expected_hashes = (await files("pending")).map(({ path, current_file_sha256 }) => ({ path, sha256: current_file_sha256 }));
+  const args = { ...target, expected_hashes, expected_assigned_to: null, request_id: "finish" };
+  const reject = async (changes: object) => error(await worker.callTool({ name: "mark_files_done", arguments: { ...args, ...changes } })).code;
+  expect(await reject({ expected_hashes: expected_hashes.slice(1) })).toBe("INVALID_EXPECTATION");
+  expect(await reject({ capture_hashes: false })).toBe("INVALID_FILTER");
+  await call(lead, "assign_files", { ...target, paths: paths.slice(1), assigned_to: "other" });
+  expect(await reject({})).toBe("ASSIGNMENT_CONFLICT");
+  expect(await files("pending")).toHaveLength(2);
+  await call(lead, "assign_files", { ...target, assigned_to: null });
+  const path = join(work, "project", paths[1]);
+  writeFileSync(path, "changed");
+  expect(await reject({})).toBe("FILE_CHANGED");
+  expect(await files("pending")).toHaveLength(2);
+  writeFileSync(path, "original");
+  const saved = await call(worker, "mark_files_done", args);
+  expect(saved).toMatchObject({ marked_done: 2 });
+  const completed = await files("done");
+  expect(completed).toMatchObject([{ file_changed: false }, { file_changed: false }]);
+  const expected_completions = completed.map(({ path, done_at, done_by }) => ({ path, done_at, done_by }));
+  const reset = { ...target, expected_completions };
+  const last = { ...target, paths: paths.slice(1), expected_completions: expected_completions.slice(1), request_id: "reset" };
+  expect(await call(lead, "reset_files", last)).toMatchObject({ reset: 1 });
+  expect(await call(worker, "mark_files_done", args)).toEqual(saved);
+  expect(await files("pending")).toHaveLength(1);
+  await call(lead, "mark_files_done", { ledger_id, paths: paths.slice(1), actor_id: "other" });
+  expect(error(await worker.callTool({ name: "reset_files", arguments: reset })).code).toBe("COMPLETION_CHANGED");
+  await call(lead, "reset_files", last);
+  expect(await files("done")).toMatchObject([{ done_by: actor_id }, { done_by: "other" }]);
+});
+
+it("replays one project note across clients after later edits and scopes literal searches to the query", async () => {
+  const [one, two] = clients, actor_id = "owner";
+  await one.listTools();
+  const { project_id } = await call<{ project_id: string }>(one, "create_project", { project_key: "notes", actor_id, name: "Project" });
+  const append = "append_project_note", list = "list_project_notes";
+  const args = { actor_id, project_id, text: "alpha %_", request_id: "one" };
+  const table = () => db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ledger_project_note_receipts'").get();
+  await call(one, append, { actor_id, project_id, text: "unrelated" });
+  expect(table()).toBeUndefined();
+  const [saved, replay] = await Promise.all(clients.map(client => call(client, append, args)));
+  expect(saved).toMatchObject({ revision: 3 });
+  expect(replay).toEqual(saved);
+  expect(table()).toBeDefined();
+  await call(two, append, { ...args, text: "alpha %_ again", request_id: "two" });
+  expect(await call(two, append, args)).toEqual(saved);
+  expect(error(await one.callTool({ name: append, arguments: { ...args, actor_id: "other" } })).code).toBe("REQUEST_ID_CONFLICT");
+  expect(await call(one, list, { project_id })).toMatchObject({ total: 3 });
+  const search = { project_id, query: "ALPHA %_", limit: 1 };
+  const page = await call<{ next_cursor: string }>(two, list, search);
+  expect(page).toMatchObject({ total: 2, returned: 1 });
+  const cursor = page.next_cursor;
+  expect(await call(one, list, { ...search, cursor })).toMatchObject({ returned: 1, next_cursor: null });
+  expect(error(await one.callTool({ name: list, arguments: { ...search, query: "alpha", cursor } })).code).toBe("CURSOR_MISMATCH");
+  const again = openDb(join(work, "ledger.db"));
+  try { expect(again.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION); } finally { again.close(); }
+});
+
 describe("append-only follow-ups across two MCP sessions", () => {
   type Receipt = { note_id: string; created_at: string };
   type Page = { notes: { note_id: string; text: string }[]; next_before_note_id: string | null };
@@ -81,6 +193,71 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(error(await clients[1].callTool({ name, arguments: { ...args, text: "different" } })).code).toBe("REQUEST_ID_CONFLICT");
     return saved;
   }
+
+  it("checks late task evidence across the whole batch and finds the newest qualifying note", async () => {
+    const [worker, reviewer] = clients, actor_id = "worker", ledger_id = ledger;
+    await worker.listTools();
+    const { list_id } = createList(db, { ledger_id, name: "Review", actor_id });
+    const item_ids = ["First", "older instruction"].map(content => addListItem(db, { list_id, content, actor_id }).item_id);
+    const item_id = item_ids[1], target = { ledger_id, item_id };
+    const { list_revision } = await call<{ list_revision: number }>(worker, "get_list_item", { item_id });
+    const expected_items = item_ids.map(item_id => ({ item_id, list_id, list_revision, note_count: 0, attachment_count: 0 }));
+    const args = { item_ids, actor_id, expected_items }, name = "mark_list_items_done";
+    const first = await call<Receipt>(reviewer, "append_task_note", { ...target, ...note, text: "Older match" });
+    db.prepare("UPDATE attachments SET created_at=? WHERE id=?").run("2020-01-01T00:00:00.000Z", first.note_id);
+    const last = await call<Receipt>(reviewer, "append_task_note", { ...target, ...note, text: "Newer match", request_id: "review-2" });
+    const search = { ledger_ids: [ledger_id], query: "MATCH" };
+    for (const filter of [search, { ...search, noted_since: last.created_at }, { noted_since: last.created_at }]) {
+      expect(await call(worker, "search_tasks", filter)).toMatchObject({ total: 1, tasks: [{ matching_note_id: last.note_id }] });
+    }
+    expect(await call(worker, "search_tasks", { query: "older", noted_since: last.created_at })).toMatchObject({ total: 0 });
+    expect(error(await worker.callTool({ name: "search_tasks", arguments: { search_notes: false, noted_since: last.created_at } })).code).toBe("INVALID_FILTER");
+    expected_items[1].attachment_count = 2;
+    expect(error(await worker.callTool({ name, arguments: args })).code).toBe("EVIDENCE_CHANGED");
+    expected_items[1].note_count = 2;
+    await call(reviewer, "add_attachment", { ...target, name: "log", actor_id, content: "Trace" });
+    expect(error(await worker.callTool({ name, arguments: args })).code).toBe("EVIDENCE_CHANGED");
+    expect(await call(worker, "list_items", { list_id, status: "pending" })).toMatchObject({ total: 2 });
+    expected_items[1].attachment_count = 3;
+    expect(await call(worker, name, args)).toMatchObject({ marked_done: 2 });
+  });
+
+  it("reads a match by owner, filters the same reply by time and guards queue completion and triage", async () => {
+    const [worker, other] = clients, actor_id = "worker", model = "test/model";
+    await worker.listTools();
+    const { queue_id } = createQueue(db, { ledger_id: ledger, actor_id, mode: "fifo", name: "Review" }).queue;
+    const { item_id } = enqueueQueueItem(db, { queue_id, request_id: "add", actor_id, content: "Check" }).item;
+    const queue = { queue_id, item_id };
+    const held = reservation(await call<Taken>(worker, "take_queue_item", { queue_id, actor_id, request_id: "take" }));
+    const { feedback_id } = await call<{ feedback_id: string }>(worker, "report_mcp_feedback",
+      { actor_id, model, title: "Check", description: "Original", kind: "feature", request_id: "report" });
+    const ticket = { feedback_id }, read = "read_follow_up_note";
+    const finish = "finish_queue_item", triage = "triage_mcp_feedback";
+    const decision = { ...ticket, status: "accepted", actor_id, model, expected_revision: 1, reason: "Reviewed" };
+    for (const [append, search, owner, scope, key] of [
+      ["append_queue_item_note", "find_queue_items", queue, { reserved_by: actor_id }, "items"],
+      ["append_mcp_feedback_note", "list_mcp_feedback", { ...ticket, model }, { kind: "feature" }, "feedback"],
+    ] as const) {
+      const parent = key === "items" ? queue : ticket;
+      const old = await call<Receipt>(other, append, { ...owner, ...note, text: "older" });
+      db.prepare("UPDATE ledger_record_notes SET created_at=? WHERE id=?").run("2020-01-01T00:00:00.000Z", old.note_id);
+      const { note_id, created_at } = await call<Receipt>(other, append, { ...owner, ...note, request_id: "latest" });
+      const recent = { ...scope, noted_since: created_at };
+      expect(await call(worker, search, recent)).toMatchObject({ [key]: [{ ...parent, matching_note_id: note_id }] });
+      expect(await call(worker, search, { ...recent, note_query: "OLDER" })).toMatchObject({ [key]: [] });
+      expect(await call(worker, search, { ...recent, note_query: "staged" })).toMatchObject({ [key]: [{ matching_note_id: note_id }] });
+      expect(await call(worker, read, { ...parent, note_id })).toMatchObject({ text: note.text, note_id, created_at, ...(key === "feedback" && { model }) });
+      const wrong = key === "items" ? { ...queue, queue_id: "different" } : queue;
+      expect(error(await worker.callTool({ name: read, arguments: { ...wrong, note_id } })).code).toBe("NOTE_NOT_FOUND");
+      expect(error(await worker.callTool({ name: read, arguments: { ...ticket, ...queue, note_id } })).code).toBe("INVALID_FILTER");
+    }
+    expect(error(await worker.callTool({ name: finish, arguments: { ...held, expected_note_count: 0 } })).code).toBe("EVIDENCE_CHANGED");
+    expect(error(await worker.callTool({ name: triage, arguments: { ...decision, expected_note_count: 1 } })).code).toBe("EVIDENCE_CHANGED");
+    expect(await call(worker, finish, { ...held, expected_note_count: 2 })).toMatchObject({ changed: true });
+    expect(await call(worker, triage, { ...decision, expected_note_count: 2 })).toMatchObject({ changed: true, revision: 2 });
+    await call(other, "append_queue_item_note", { ...queue, ...note, request_id: "correction" });
+    expect(await call(worker, finish, { ...held, expected_note_count: 2 })).toMatchObject({ changed: false });
+  });
 
   it("finds completed task notes through ordinary reads and searches without rewriting the completion", async () => {
     const [writer, reader] = clients, actor_id = "worker", ledger_id = ledger;

@@ -5,7 +5,7 @@ import { captureTreeState, trackedFiles } from "./git.js";
 import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
 import {
   CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
-  assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
+  assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
 } from "./util.js";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -686,9 +686,32 @@ export function projectSummary(db: Db, args: { project_key: string }) {
   });
 }
 
+// Cursor lengths can shrink between rows, especially on the final page.
+// Count each entry once, then check the actual cursor for each viable prefix.
+function workPage<T, R extends object>(rows: T[], entries: readonly unknown[], maxBytes: number | undefined,
+  cursor: (row: T) => string, render: (count: number, next_cursor: string | null) => R) {
+  const next = (count: number) => count && count < rows.length ? cursor(rows[count - 1]) : null;
+  if (maxBytes === undefined) return render(entries.length, next(entries.length));
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 1_048_576) {
+    throw new LedgerError("Use max_bytes between 1 and 1048576.", { code: "INVALID_MAX_BYTES", field: "max_bytes" });
+  }
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  const empty = render(0, null);
+  if (!entries.length && bytes(empty) <= maxBytes) return empty;
+  let fixed = bytes(empty) - bytes({ returned: 0, next_cursor: null });
+  let fit = 0;
+  for (let i = 0; i < entries.length; i++) {
+    fixed += bytes(entries[i]) + (i ? 1 : 0);
+    if (fixed > maxBytes) break;
+    if (fixed + bytes({ returned: i + 1, next_cursor: next(i + 1) }) <= maxBytes) fit = i + 1;
+  }
+  if (!fit) throw new LedgerError("Increase max_bytes to return a work page.", { code: "BUDGET_TOO_SMALL", field: "max_bytes" });
+  return render(fit, next(fit));
+}
+
 export function remainingWork(db: Db, args: {
-  ledger_id?: string; project_key?: string; kind?: string; created_by?: string; assigned_to?: string;
-  limit?: number; cursor?: string;
+  ledger_id?: string; project_key?: string; kind?: string; created_by?: string; assigned_to?: string | null;
+  limit?: number; cursor?: string; max_bytes?: number;
 }) {
   return readSnapshot(db, () => {
     if ((args.ledger_id === undefined) === (args.project_key === undefined)) {
@@ -702,7 +725,8 @@ export function remainingWork(db: Db, args: {
     const kind = args.kind === undefined ? undefined : parseEnum(args.kind,["bug","task"],"kind");
     if (kind !== "task") requireKnownResolutions(db, args.ledger_id === undefined ? { project_key: key } : { ledger_id: args.ledger_id });
     const scope = JSON.stringify({ledger_id:args.ledger_id??null,project_key:key??null,kind:kind??null,
-      created_by:args.created_by??null,assigned_to:args.assigned_to??null});
+      created_by:args.created_by??null,assigned_to:args.assigned_to??null, ...(args.assigned_to === null && { unassigned: true }),
+      ...(args.max_bytes !== undefined && { compact: true }) });
     let after: [string,string,string] | undefined;
     let previousFingerprint: string | undefined;
     if (args.cursor !== undefined) {
@@ -723,7 +747,8 @@ export function remainingWork(db: Db, args: {
     if(args.ledger_id){where.push("ledger_id=?");params.push(args.ledger_id);}else{where.push("project_key COLLATE BINARY=?");params.push(key);}
     if(kind){where.push("kind=?");params.push(kind);}
     if(args.created_by){where.push("created_by=?");params.push(args.created_by);}
-    if(args.assigned_to){
+    if (args.assigned_to === null) where.push("assigned_to IS NULL");
+    else if (args.assigned_to) {
       const trimmed = args.assigned_to.trim();
       where.push(trimmed === args.assigned_to ? "assigned_to=?" : "(assigned_to=? OR assigned_to=?)");
       params.push(args.assigned_to); if (trimmed !== args.assigned_to) params.push(trimmed);
@@ -753,11 +778,18 @@ export function remainingWork(db: Db, args: {
         kind:"bug"|"task";ledger_id:string;sort_id:string;record_id:string;title:string;created_by:string;
         assigned_to:string|null;revision:number|null;list_id:string|null;ledger_name:string;project_key:string;repo_path:string;
       }>;
-    const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
-    return {scope:{ledger_id:args.ledger_id??null,project_key:key??null},filters:{kind:kind??null,created_by:args.created_by??null,assigned_to:args.assigned_to??null},
-      total,pending_queue_items:pendingQueueItems(db, args.ledger_id === undefined ? { project_key: key! } : { ledger_id: args.ledger_id }),
-      returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:JSON.stringify([last.ledger_id,last.kind,last.sort_id]),fingerprint}):null,
-      records:page.map(({sort_id:_,...row})=>row)};
+    const compact = args.max_bytes !== undefined;
+    const records = rows.slice(0, limit).map(({ sort_id: _, ...row }) => compact ? { ...row, ...itemTitle(row.title) } : row);
+    const pending_queue_items = pendingQueueItems(db, args.ledger_id === undefined ? { project_key: key! } : { ledger_id: args.ledger_id });
+    return workPage(rows, records, args.max_bytes,
+      last => encodeWorkCursor({ version: 1, scope, after: JSON.stringify([last.ledger_id, last.kind, last.sort_id]), fingerprint }),
+      (returned, next_cursor) => ({
+        scope: { ledger_id: args.ledger_id ?? null, project_key: key ?? null },
+        filters: { kind: kind ?? null, created_by: args.created_by ?? null, assigned_to: args.assigned_to ?? null,
+          ...(args.assigned_to === null && { unassigned: true }) },
+        total, pending_queue_items, returned, next_cursor, records: records.slice(0, returned),
+        ...(compact && { max_bytes: args.max_bytes, budget_scope: "result_data" as const }),
+      }));
   });
 }
 
@@ -2559,17 +2591,34 @@ export function assignFiles(db: Db, args: {
   }));
 }
 
+function scanExpectations<T extends { path: string }>(paths: string[], entries: T[] | undefined, field: string) {
+  if (entries === undefined) return undefined;
+  const byPath = new Map(entries.map(entry => [entry.path, entry]));
+  if (byPath.size !== entries.length || byPath.size !== paths.length || paths.some(path => !byPath.has(path))) {
+    throw new LedgerError("Copy one expectation per distinct path from list_files.", { code: "INVALID_EXPECTATION", field });
+  }
+  return byPath;
+}
+
 export function markFilesScanned(db: Db, args: {
   ledger_id: string; paths: string[]; actor_id: string; assigned_to?: string; request_id?: string; capture_hashes?: boolean;
+  expected_assigned_to?: string | null; expected_hashes?: { path: string; sha256: string }[];
 }) {
   requireNonEmptyPaths(args.paths);
   requireWorkActor(args.actor_id);
-  requireRawText(args, ["assigned_to"]);
+  requireRawText(args, ["assigned_to", "expected_assigned_to"]);
+  if (args.expected_assigned_to != null && !args.expected_assigned_to.trim()) {
+    throw new LedgerError("Supply the current worker label or null.", { code: "INVALID_TEXT", field: "expected_assigned_to" });
+  }
+  if (args.expected_hashes !== undefined && args.capture_hashes === false) {
+    throw new LedgerError("expected_hashes requires hash capture. Omit capture_hashes or set it to true.", { code: "INVALID_FILTER", field: "capture_hashes" });
+  }
   if (args.assigned_to !== undefined && !args.assigned_to.trim()) {
     throw new LedgerError("assigned_to must be non-empty when provided.");
   }
   const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "mark_files_done", actor_id: args.actor_id,
-    request_id: args.request_id, payload: { paths: args.paths, assigned_to: args.assigned_to, capture_hashes: args.capture_hashes || undefined } });
+    request_id: args.request_id, payload: { paths: args.paths, assigned_to: args.assigned_to, capture_hashes: args.capture_hashes || undefined,
+      expected_assigned_to: args.expected_assigned_to, expected_hashes: args.expected_hashes } });
   const previous = lookupWriteReceipt<{ marked_done: number; already_done: number; remaining: number; not_tracked: string[] }>(db, request);
   if (previous !== undefined) return previous;
   const ledger = requireOpenLedger(db, args.ledger_id, {});
@@ -2577,7 +2626,8 @@ export function markFilesScanned(db: Db, args: {
   // Capture only tracked, pending paths before taking the write lock. Recheck
   // the selected keys in the transaction, including exact-path alias precedence.
   const hashes = new Map<string, string>();
-  if (args.capture_hashes) {
+  const capture = args.capture_hashes || args.expected_hashes !== undefined;
+  if (capture) {
     const pending = db.prepare("SELECT 1 FROM scan_targets WHERE ledger_id=? AND path=? AND done_at IS NULL");
     for (const rel of selectScanPaths(db, ledger.id, paths)) {
       if (!pending.get(ledger.id, rel)) continue;
@@ -2592,7 +2642,8 @@ export function markFilesScanned(db: Db, args: {
     const notTracked: string[] = [];
     requireOpenLedger(db, args.ledger_id, {});
     const rels = selectScanPaths(db, ledger.id, paths);
-    const cur = db.prepare("SELECT done_at FROM scan_targets WHERE ledger_id = ? AND path = ?");
+    const expected = scanExpectations(rels, args.expected_hashes, "expected_hashes");
+    const cur = db.prepare("SELECT done_at,assigned_to FROM scan_targets WHERE ledger_id = ? AND path = ?");
     let saveHash: Statement | undefined;
     if (hashes.size || hasScanFingerprints(db)) {
       if (hashes.size) db.exec(`CREATE TABLE IF NOT EXISTS ledger_scan_fingerprints (
@@ -2614,16 +2665,26 @@ export function markFilesScanned(db: Db, args: {
       "UPDATE scan_targets SET done_at = ?, done_by = ?, assigned_to = COALESCE(?, assigned_to) WHERE ledger_id = ? AND path = ?",
     );
     for (const rel of rels) {
-      const row = cur.get(ledger.id, rel) as { done_at: string | null } | undefined;
+      const row = cur.get(ledger.id, rel) as { done_at: string | null; assigned_to: string | null } | undefined;
       if (!row) { notTracked.push(rel); continue; }
       // An already-done file is a no-op: preserve the first completion's done_at, done_by,
       // and assigned_to instead of overwriting attribution on a retry. To re-dispatch a
       // file (e.g. after an agent fails), reset_files clears it first, then mark again.
       if (row.done_at != null) { alreadyDone += 1; continue; }
+      if (args.expected_assigned_to !== undefined && args.expected_assigned_to !== row.assigned_to) {
+        throw new LedgerError("The assignee changed. Refresh list_files before completing the batch.", {
+          code: "ASSIGNMENT_CONFLICT", field: "expected_assigned_to", retry: "after_refresh", extra: { path: rel, assigned_to: row.assigned_to },
+        });
+      }
       const hash = hashes.get(rel) ?? null;
-      if (args.capture_hashes && !hash) {
+      if (capture && !hash) {
         throw new LedgerError("Cannot fingerprint this pending file. Check the tracked path and file size, then retry. No files were marked done.",
           { code: "FILE_HASH_UNAVAILABLE", field: "paths", retry: "after_refresh", extra: { path: rel } });
+      }
+      if (expected && expected.get(rel)!.sha256.toLowerCase() !== hash) {
+        throw new LedgerError("File content changed. Review the new bytes before completing this batch.", {
+          code: "FILE_CHANGED", field: "expected_hashes", retry: "after_refresh", extra: { path: rel, current_file_sha256: hash },
+        });
       }
       markedDone += 1;
       upd.run(at, args.actor_id, assignedTo, ledger.id, rel);
@@ -2633,11 +2694,14 @@ export function markFilesScanned(db: Db, args: {
   }));
 }
 
-export function resetScanFiles(db: Db, args: { ledger_id: string; paths: string[]; actor_id?: string; request_id?: string }) {
+export function resetScanFiles(db: Db, args: {
+  ledger_id: string; paths: string[]; actor_id?: string; request_id?: string;
+  expected_completions?: { path: string; done_at: string; done_by: string }[];
+}) {
   requireNonEmptyPaths(args.paths);
   if (args.request_id !== undefined) requireWorkActor(args.actor_id ?? "");
   const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "reset_files", actor_id: args.actor_id ?? "",
-    request_id: args.request_id, payload: { paths: args.paths } });
+    request_id: args.request_id, payload: { paths: args.paths, expected_completions: args.expected_completions } });
   const previous = lookupWriteReceipt<{ reset: number; remaining: number }>(db, request);
   if (previous !== undefined) return previous;
   const ledger = requireOpenLedger(db, args.ledger_id, {});
@@ -2651,7 +2715,20 @@ export function resetScanFiles(db: Db, args: { ledger_id: string; paths: string[
     const stmt = db.prepare(
       "UPDATE scan_targets SET done_at = NULL, done_by = NULL, assigned_to = NULL WHERE ledger_id = ? AND path = ? AND done_at IS NOT NULL",
     );
-    for (const rel of rels) reset += stmt.run(ledger.id, rel).changes;
+    const expected = scanExpectations(rels, args.expected_completions, "expected_completions");
+    const read = expected && db.prepare("SELECT done_at,done_by FROM scan_targets WHERE ledger_id=? AND path=?");
+    for (const rel of rels) {
+      if (read) {
+        const current = read.get(ledger.id, rel) as { done_at: string | null; done_by: string | null } | undefined;
+        const original = expected!.get(rel)!;
+        if (!current || current.done_at !== original.done_at || current.done_by !== original.done_by) {
+          throw new LedgerError("The scan completion changed. Refresh list_files before resetting the batch.", {
+            code: "COMPLETION_CHANGED", field: "expected_completions", retry: "after_refresh", extra: { path: rel },
+          });
+        }
+      }
+      reset += stmt.run(ledger.id, rel).changes;
+    }
     return { reset, remaining: pendingScanCount(db, ledger.id) };
   }));
 }
@@ -2836,12 +2913,12 @@ function validateItemOwner(value: ItemOwnerExpectation): void {
   }
 }
 
-function expectedItems(ids: string[], values?: ItemExpectation[]): Map<string, ItemOwnerExpectation> | undefined {
+function expectedItems<T extends ItemExpectation>(ids: string[], values?: T[]): Map<string, T> | undefined {
   if (values === undefined) return undefined;
   if (!Array.isArray(values) || values.length !== ids.length) {
     throw new LedgerError("expected_items must identify every distinct item exactly once.", { code: "INVALID_EXPECTATION", field: "expected_items" });
   }
-  const result = new Map<string, ItemOwnerExpectation>();
+  const result = new Map<string, T>();
   const requested = new Set(ids);
   for (const value of values) {
     if (!value || typeof value.item_id !== "string" || result.has(value.item_id) || !requested.has(value.item_id)) {
@@ -2895,7 +2972,7 @@ function itemRecord(row: WorkItemRow, includeData = true, includeResolution = tr
 const TASK_ATTACHMENT = "ledger_id=? AND subject_kind='item' AND subject_id=?";
 export const TASK_NOTE_ROLE = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.role') END='note'";
 
-export function taskAttachmentCounts(db: Db, ledgerId: string, itemId: string) {
+export function taskAttachmentCounts(db: Db, ledgerId: string, itemId: string): { attachment_count?: number; note_count?: number } {
   const counts = db.prepare(`SELECT COUNT(*) AS attachment_count, COUNT(*) FILTER (WHERE ${TASK_NOTE_ROLE}) AS note_count
     FROM attachments WHERE ${TASK_ATTACHMENT}`).get(ledgerId, itemId) as { attachment_count: number; note_count: number };
   return counts.attachment_count ? counts : {};
@@ -3461,7 +3538,7 @@ export function removeList(db: Db,args:{list_id:string;actor_id:string;expected_
   return {removed:true};
 }
 
-export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: string; resolution?: unknown; expected_items?: ItemExpectation[] }) {
+export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: string; resolution?: unknown; expected_items?: (ItemExpectation & { note_count?: number; attachment_count?: number })[] }) {
   requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.item_ids,"item_ids");
   const expectations = expectedItems(ids, args.expected_items);
   const resolution = jsonText(args.resolution, "resolution"); let marked = 0; let already = 0;
@@ -3470,6 +3547,16 @@ export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: s
     const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
     if (item.kind !== "task") throw new LedgerError("Only task items can be completed.", { code:"ITEM_NOT_TASK",field:"item_ids" });
     if (item.status === "done") { already++; continue; }
+    const expected = expectations?.get(id);
+    if (expected && (expected.note_count !== undefined || expected.attachment_count !== undefined)) {
+      const counts = taskAttachmentCounts(db, item.ledger_id, id);
+      if ((expected.note_count !== undefined && expected.note_count !== (counts.note_count ?? 0))
+        || (expected.attachment_count !== undefined && expected.attachment_count !== (counts.attachment_count ?? 0))) {
+        throw new LedgerError("Task evidence changed. Review get_list_item and list_attachments before completing this batch.", {
+          code: "EVIDENCE_CHANGED", field: "expected_items", retry: "after_refresh", extra: { item_id: id, ...counts },
+        });
+      }
+    }
     const at = nowIso();
     db.prepare("UPDATE list_items SET status='done',resolution_json=?,completed_by=?,completed_at=? WHERE id=?").run(resolution,args.actor_id,at,id);
     recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,
@@ -3758,18 +3845,19 @@ export function getListTree(db: Db, args: { ledger_id: string; root_list_id?: st
   });
 }
 
-export function listItems(db: Db, args: { list_id: string; status?: string; limit?:number; cursor?:string; include_data?:boolean; include_resolution?: boolean }) {
+export function listItems(db: Db, args: { list_id: string; status?: string; limit?:number; cursor?:string; include_data?:boolean; include_resolution?: boolean; max_bytes?: number }) {
   return readSnapshot(db,()=>{
-  const includeData = args.include_data !== false, includeResolution = args.include_resolution !== false;
+  const compact = args.max_bytes !== undefined;
+  const includeData = args.include_data ?? !compact, includeResolution = args.include_resolution ?? !compact;
   const list = getList(db,args.list_id,includeData); const status = args.status ?? "all";
   if (!["pending","done","all"].includes(status)) throw new LedgerError("status must be pending, done, or all.");
-  const scope=JSON.stringify({list_id:list.id,status,...(status==="pending"?{unfinished:"non-done"}:{})});let afterPos:number|undefined,afterId:string|undefined;
+  const scope=JSON.stringify({list_id:list.id,status,...(compact && {compact:true}),...(status==="pending"?{unfinished:"non-done"}:{})});let afterPos:number|undefined,afterId:string|undefined;
   if(args.cursor!==undefined){const c=decodeWorkCursor(args.cursor,"list_items");
     if(c.scope!==scope){
       // Old pending cursors are safe only when the expanded filter includes no
       // legacy statuses that the old server omitted.
       const legacyScope=JSON.stringify({list_id:list.id,status});
-      const legacySafe=status==="pending" && c.scope===legacyScope && !db.prepare(`SELECT 1 FROM list_items
+      const legacySafe=!compact && status==="pending" && c.scope===legacyScope && !db.prepare(`SELECT 1 FROM list_items
         WHERE list_id=? AND kind='task' AND (status IS NULL OR status COLLATE BINARY NOT IN ('pending','done')) LIMIT 1`).get(list.id);
       if(!legacySafe)throw new LedgerError("The list_items cursor does not match this list and filter. Restart without a cursor.",
         {code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
@@ -3800,10 +3888,19 @@ export function listItems(db: Db, args: { list_id: string; status?: string; limi
   const pageParams=[...baseParams];let after="";if(afterId!==undefined){after=" AND (i.position,i.id)>((SELECT position FROM list_items WHERE id=?),?)";pageParams.push(afterId,afterId);}
   const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);pageParams.push(limit+1);
   const rows=db.prepare(`SELECT ${workItemColumns(includeData, includeResolution)} FROM list_items i WHERE i.list_id=?${statusSql}${after} ORDER BY i.position,i.id LIMIT ?`).all(...pageParams) as WorkItemRow[];
-  const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
-  return {list:listSnapshot(list,includeData),total,returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,revision:list.revision,after:stringifyJsonValue([last.position,last.id],"cursor")!}):null,
-    counts,items:page.map(r=>({...itemRecord(r,includeData,includeResolution),...taskAttachmentCounts(db,list.ledger_id,r.id),done:r.kind==="task"?r.status==="done":null,
-      child_counts:r.child_list_id !== null ? taskCounts(db,r.child_list_id):null}))};});
+  const parent = listSnapshot(list, includeData);
+  const items = rows.slice(0, limit).map(r => {
+    const preview = compact ? itemTitle(r.content) : undefined;
+    return { ...itemRecord(r, includeData, includeResolution),
+      ...(preview?.title_truncated && { content: preview.title, content_truncated: true as const }),
+      ...taskAttachmentCounts(db, list.ledger_id, r.id), done: r.kind === "task" ? r.status === "done" : null,
+      child_counts: r.child_list_id !== null ? taskCounts(db, r.child_list_id) : null };
+  });
+  return workPage(rows, items, args.max_bytes,
+    last => encodeWorkCursor({ version: 1, scope, revision: list.revision, after: stringifyJsonValue([last.position, last.id], "cursor")! }),
+    (returned, next_cursor) => ({ list: parent, total, returned, next_cursor, counts, items: items.slice(0, returned),
+      ...(compact && { max_bytes: args.max_bytes, budget_scope: "result_data" as const }) }));
+  });
 }
 
 export function listWorkHistory(db: Db, args: {
@@ -4703,7 +4800,7 @@ function evidenceAfterResolution(db: Db, selected: string[] | null, project: str
   return found;
 }
 
-export function normalizeBugSearch(args: BugSearchArgs) {
+export function normalizeBugSearch(args: BugSearchArgs, db?: Db) {
   const limit = storageReadLimit(args.limit);
   const status = args.status === undefined ? "all" : args.status;
   if (!["open", "closed", "all"].includes(status)) {
@@ -4759,10 +4856,22 @@ export function normalizeBugSearch(args: BugSearchArgs) {
   const queries = args.queries?.map(term => term.trim());
   const exactId = args.bug_id === undefined ? undefined : canonicalReference(args.bug_id);
   const tags = canonicalTags(args.tags ?? []);
-  const file = args.file === undefined ? undefined : absoluteQueryPath(args.file, "file");
-  const rawFile = args.file === undefined ? undefined : /^file:/i.test(args.file) ? fileURLToPath(args.file) : args.file;
+  function scopedPath(input: string | undefined, field: "file" | "dir") {
+    if (input === undefined || isAbsolute(input) || /^file:/i.test(input)) return input;
+    if (!db || args.ledger_ids?.length !== 1 || !input.trim() || /^[a-z][a-z0-9+.-]*:/i.test(input)) {
+      throw new LedgerError("Use one ledger_ids entry for a relative path, or pass an absolute path or file:// URL.", { code: "INVALID_PATH", field });
+    }
+    const root = getLedger(db, args.ledger_ids[0]).repo_path;
+    // Check containment before resolving. Preserve the original spelling for
+    // recorded paths that now point to a different in-repository symlink target.
+    toProjectRelative(root, input, { allowProjectRoot: field === "dir" });
+    return `${root}${sep}${input}`;
+  }
+  const inputFile = scopedPath(args.file, "file"), inputDir = scopedPath(args.dir, "dir");
+  const file = inputFile === undefined ? undefined : absoluteQueryPath(inputFile, "file");
+  const rawFile = inputFile === undefined ? undefined : /^file:/i.test(inputFile) ? fileURLToPath(inputFile) : inputFile;
   const fileExact = rawFile === undefined || rawFile.split(sep).includes("..") ? undefined : resolve(rawFile);
-  const dir = args.dir === undefined ? undefined : absoluteQueryPath(args.dir, "dir");
+  const dir = inputDir === undefined ? undefined : absoluteQueryPath(inputDir, "dir");
   const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
   const resolvedSince = args.resolved_since === undefined ? undefined : queryTimestamp(args.resolved_since, "resolved_since");
   const changedSince = args.changed_since === undefined ? undefined : queryTimestamp(args.changed_since, "changed_since");
@@ -4962,7 +5071,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
 }
 
 export function searchBugs(db: Db, args: BugSearchArgs) {
-  const normalized = normalizeBugSearch(args);
+  const normalized = normalizeBugSearch(args, db);
   const { limit } = normalized;
   return readSnapshot(db, () => {
     const { scope, rows, queryTotals } = bugSearchMatches(db, normalized, true);

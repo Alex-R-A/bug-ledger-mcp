@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef } from "./identity.js";
-import { appendRecordNote, hasRecordNotes, matchingNoteColumn, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
+import { appendRecordNote, hasRecordNotes, matchingNoteColumn, noteSince, requireNoteCount, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
 import { registerTextContains } from "./text-search.js";
 import { getLedger, isActionableBug, makeCanonicalResolver, requireOpenLedger } from "./ops.js";
 import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, formatBugId, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
@@ -323,7 +323,7 @@ export function takeQueueItem(db: Db, args: { queue_id: string; request_id: stri
   }).immediate();
 }
 
-type ReservationArgs = { queue_id: string; item_id: string; reservation_token: string; actor_id: string; result?: unknown };
+type ReservationArgs = { queue_id: string; item_id: string; reservation_token: string; actor_id: string; result?: unknown; expected_note_count?: number };
 
 // Results live beside the schema rather than in it: older builds ignore the
 // table, and it exists only once a result has been saved. It has no foreign key,
@@ -370,6 +370,7 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
     if (claim.state === "released") fail("This reservation was released. Take the item with a new request ID before finishing it.", "CLAIM_RELEASED", "reservation_token");
     if (claim.state === "done") fail("This reservation is finished and cannot be released.", "CLAIM_FINISHED", "reservation_token");
     if (current.state !== "reserved" || current.active_claim_id !== claim.id) fail("This reservation is no longer current. Read list_queue_items before deciding again.", "CLAIM_STALE", "reservation_token");
+    if (!release) requireNoteCount(db, "queue", current.id, args.expected_note_count);
     bump(db, owner);
     const at = nowIso();
     db.prepare("UPDATE queue_claims SET state=?,finished_at=?,finished_by=? WHERE id=?").run(desired, at, args.actor_id, claim.id);
@@ -450,9 +451,10 @@ export function listQueues(db: Db, args: { ledger_id: string; limit?: number; cu
 
 export function findQueueItems(db: Db, args: {
   reference?: QueueReference; ledger_ids?: string[]; state?: string; reserved_by?: string; unfinished_with_resolved_bug?: boolean;
-  note_query?: string; limit?: number; cursor?: string; max_chars?: number;
+  note_query?: string; noted_since?: string; limit?: number; cursor?: string; max_chars?: number;
 }) {
   const state = parseEnum(args.state ?? "all", ["waiting", "reserved", "parked", "done", "all"], "state");
+  const since = noteSince(args.noted_since);
   if (args.note_query !== undefined) {
     text(args.note_query, "note_query", 256);
     registerTextContains(db);
@@ -487,15 +489,14 @@ export function findQueueItems(db: Db, args: {
         (SELECT 1 FROM bugs b WHERE b.uid=i.reference_id AND b.resolution!='open')`);
     }
     let noteColumn = "";
-    if (args.note_query !== undefined) {
+    if (args.note_query !== undefined || since !== undefined) {
       if (hasRecordNotes(db)) {
-        noteColumn = matchingNoteColumn("queue");
-        params.unshift(args.note_query);
+        noteColumn = matchingNoteColumn("queue", args.note_query, since, params);
         where.push("matching_note_id IS NOT NULL");
       } else where.push("0");
     }
     const scope = digest(JSON.stringify(["find_queue_items", owners, target?.kind, target?.id, state, args.reserved_by,
-      !!args.unfinished_with_resolved_bug, ...(args.note_query === undefined ? [] : [args.note_query])]));
+      !!args.unfinished_with_resolved_bug, ...(since ? [{ noted_since: since }] : []), ...(args.note_query === undefined ? [] : [args.note_query])]));
     const cursor = decode(args.cursor, scope), start = (cursor?.after ?? 0) as number;
     if (cursor && (!Number.isSafeInteger(cursor.after) || start < 1 || typeof cursor.fingerprint !== "string")) {
       fail("Invalid queue search cursor.", "INVALID_CURSOR", "cursor");

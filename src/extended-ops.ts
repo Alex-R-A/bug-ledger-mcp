@@ -261,7 +261,7 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
 }
 
 type TaskSearchArgs = { ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
-  search_notes?: boolean;
+  search_notes?: boolean; noted_since?: string;
   data_filter?: { path: string[]; equals: string | number | boolean | null };
   created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
 type TaskSearchRecord = { item_id: string; list_id: string; list_revision?: number; ledger_id: string; content: string; status: "pending" | "done"; tags: string[];
@@ -296,12 +296,15 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
   const completedSince = args.completed_since === undefined ? undefined : queryTimestamp(args.completed_since, "completed_since");
   if (completedSince && status === "pending") fail("completed_since selects currently completed tasks and conflicts with status=pending.", "INVALID_FILTER", "completed_since");
+  const notedSince = args.noted_since === undefined ? undefined : queryTimestamp(args.noted_since, "noted_since");
+  if (notedSince && args.search_notes === false) fail("noted_since requires task notes. Omit search_notes=false.", "INVALID_FILTER", "search_notes");
   const searchNotes = args.query !== undefined && args.search_notes !== false;
   if (searchNotes) registerTextContains(db);
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids);
     const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized,
       ...(searchNotes && { search_notes: true }),
+      ...(notedSince && { noted_since: notedSince }),
       ...(filter && { data_filter: createHash("sha256").update(JSON.stringify([filter.path, filter.equals])).digest("hex") }),
       assigned_to: args.assigned_to === undefined ? { omitted: true } : args.assigned_to, created_since: createdSince ?? null, completed_since: completedSince ?? null });
     const after = cursor(args.cursor, scope);
@@ -340,16 +343,23 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     type TaskKey = { id: string; created_at: string; list_id: string; ledger_id: string; list_revision?: number };
     const query = args.query?.toLowerCase(), pageKeys: TaskKey[] = [], hash = createHash("sha256");
     const matchesContent = !searchNotes && query !== undefined ? textMatcher(query) : undefined;
-    // Use the attachment owner index within the same statement. A content hit
-    // skips the note lookup, a note hit cites one ID, and a miss returns NULL.
-    const matchColumn = searchNotes ? `,CASE WHEN ledger_text_contains(i.content,?) THEN 1 ELSE
-      (SELECT a.id FROM attachments a WHERE a.ledger_id=l.ledger_id AND a.subject_kind='item' AND a.subject_id=i.id
-        AND CASE WHEN ${TASK_NOTE_ROLE} THEN ledger_text_contains(a.content,?) END=1 LIMIT 1) END AS hit`
+    // With a cutoff, the same note must meet both the time and text filters.
+    // Otherwise preserve the instruction-first shortcut.
+    const noteConditions = [
+      notedSince && "ledger_timestamp_millis(a.created_at,'created_at',a.ledger_id,a.id)>=?",
+      searchNotes && "ledger_text_contains(a.content,?)",
+    ].filter(Boolean).join(" AND ");
+    const noteMatch = `(SELECT a.id FROM attachments a WHERE a.ledger_id=l.ledger_id AND a.subject_kind='item' AND a.subject_id=i.id
+      AND CASE WHEN ${TASK_NOTE_ROLE} THEN ${noteConditions} END=1
+      ORDER BY a.created_at DESC,a.id DESC LIMIT 1)`;
+    const matchColumn = notedSince ? `,${noteMatch} AS hit`
+      : searchNotes ? `,CASE WHEN ledger_text_contains(i.content,?) THEN 1 ELSE ${noteMatch} END AS hit`
       : matchesContent ? ",i.content" : "";
+    const matchParams = notedSince ? [Date.parse(notedSince), ...(searchNotes ? [query] : [])] : searchNotes ? [query, query] : [];
     const matches = new Map<string, string>();
     let total = 0, anchorFound = after === undefined;
     const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${matchColumn}${filter ? ",i.data_json" : ""} ${from} ORDER BY i.created_at,i.id`)
-      .iterate(...(searchNotes ? [query, query] : []), ...params) as Iterable<TaskKey & { content?: string; hit?: 1 | string | null; data_json?: string | null }>;
+      .iterate(...matchParams, ...params) as Iterable<TaskKey & { content?: string; hit?: 1 | string | null; data_json?: string | null }>;
     for (const row of candidates) {
       if (row.hit === null || (matchesContent && !matchesContent(row.content!))) continue;
       if (filter) {
@@ -367,7 +377,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
         if (value !== filter.equals) continue;
       }
       total++;
-      hash.update(JSON.stringify([row.created_at, row.id])).update("\n");
+      hash.update(JSON.stringify([row.created_at, row.id, ...(typeof row.hit === "string" ? [row.hit] : [])])).update("\n");
       if (after && !anchorFound) {
         if (row.created_at === after[0] && row.id === after[1]) anchorFound = true;
         continue;

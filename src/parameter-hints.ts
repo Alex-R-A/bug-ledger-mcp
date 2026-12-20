@@ -2,6 +2,7 @@ import { z } from "zod";
 
 // Names callers used in practice that share no word with the real parameter.
 const ALIASES: Record<string, string[]> = {
+  reply_query: ["note_query"], previous_assigned_to: ["expected_assigned_to"], expected_invariant: ["invariant"],
   refs: ["references"], fields: ["selections"], sections: ["selections"], contents: ["content"],
   query: ["name_fragment", "title_fragment"], name_contains: ["name_fragment"], title_fragment: ["query"],
   max_bytes: ["max_chars"], max_chars: ["max_bytes"], resolution: ["status"], file: ["path", "location"],
@@ -24,12 +25,11 @@ function shapeOf(schema: unknown): Shape | undefined {
 const words = (name: string): string[] => name.toLowerCase().split("_").map(word => word.replace(/s$/, ""));
 
 function closest(unknown: string, names: readonly string[]): string | undefined {
-  const alias = ALIASES[unknown]?.find(name => names.includes(name));
-  if (alias !== undefined) return alias;
-  // ledger_id -> ledger_ids, expected_invariant -> invariant, locations -> location.
-  const wanted = words(unknown).join("_");
-  return names.find(name => words(name).join("_") === wanted)
-    ?? names.find(name => { const own = words(name); return own.length < words(unknown).length && words(unknown).join("_").endsWith(`_${own.join("_")}`); });
+  const alias = Object.hasOwn(ALIASES, unknown) && ALIASES[unknown].find(name => names.includes(name));
+  if (alias) return alias;
+  // Dropping arbitrary prefixes can turn a precondition into a write.
+  const wanted = words(unknown.replace(/^the_/, "")).join("_");
+  return names.find(name => words(name).join("_") === wanted);
 }
 
 /** Explains rejected parameter names by naming the accepted ones. */

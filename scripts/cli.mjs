@@ -24,8 +24,8 @@ const usage = `Usage:
       Omit --database to reuse the database already registered by another client.
   bug-ledger-mcp doctor [--running-commit COMMIT]
       Check saved global registrations. Supply the commit from server_info to compare.
-  bug-ledger-mcp backup
-      Save and verify a standalone SQLite snapshot of the registered database.
+  bug-ledger-mcp backup [--deep]
+      Verify a standalone snapshot. --deep also checks every attachment's content and length.
   bug-ledger-mcp upgrade [--server /absolute/path/dist/index.js]
   bug-ledger-mcp rollback --server /previous/release/dist/index.js
       Switch all registered clients between compatible releases. Keep the current data.

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
 import { LedgerError, nowIso } from "./util.js";
+import { timestampMillis } from "./timestamps.js";
 
 export const NOTE_CHARS = 4096;
 export const NOTE_PAGE = 10;
@@ -15,12 +16,39 @@ export function hasRecordNotes(db: Db): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_record_notes'").get();
 }
 
-// Bind the note query before the outer WHERE parameters. A scalar lookup keeps
-// one result per owner even if several notes match.
-export function matchingNoteColumn(kind: Kind): string {
+export function noteSince(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  const instant = timestampMillis(value);
+  if (instant === undefined) throw new LedgerError("Use a timestamp with a timezone.", { code: "INVALID_TIMESTAMP", field: "noted_since" });
+  return new Date(instant).toISOString();
+}
+
+// Queue and feedback notes always store UTC timestamps from nowIso. Apply both
+// conditions to the same note. These bindings precede the outer WHERE clause.
+export function matchingNoteColumn(kind: Kind, query: string | undefined, since: string | undefined,
+  params: (string | number | bigint)[]): string {
   const owner = kind === "queue" ? "i.id" : "mcp_feedback.id";
+  if (query !== undefined) params.unshift(query);
+  if (since !== undefined) params.unshift(since);
   return `,(SELECT id FROM ledger_record_notes WHERE kind='${kind}' AND subject_id=${owner}
-    AND ledger_text_contains(text,?)=1 ORDER BY seq DESC LIMIT 1) AS matching_note_id`;
+    ${since === undefined ? "" : "AND created_at>=?"} ${query === undefined ? "" : "AND ledger_text_contains(text,?)=1"}
+    ORDER BY seq DESC LIMIT 1) AS matching_note_id`;
+}
+
+export function readFollowUpNote(db: Db, args: { note_id: string; queue_id?: string; item_id?: string; feedback_id?: string }) {
+  const { note_id, queue_id, item_id, feedback_id } = args;
+  const feedback = feedback_id !== undefined;
+  if (feedback ? queue_id !== undefined || item_id !== undefined : queue_id === undefined || item_id === undefined) {
+    throw new LedgerError("Supply feedback_id or both queue_id and item_id.", { code: "INVALID_FILTER", field: "note_id" });
+  }
+  const note = hasRecordNotes(db) && db.prepare(`SELECT id AS note_id,actor_id,created_at,text${feedback ? ",model" : ""}
+    FROM ledger_record_notes WHERE id=? AND kind=? AND subject_id=?
+    AND EXISTS (SELECT 1 FROM ${feedback ? "mcp_feedback" : "queue_items"} WHERE id=ledger_record_notes.subject_id${feedback ? "" : " AND queue_id=?"})`)
+    .get(note_id, feedback ? "feedback" : "queue", feedback_id ?? item_id, ...(feedback ? [] : [queue_id])) as Note | undefined;
+  if (!note) throw new LedgerError("No such note on this record. Copy its matching_note_id and owner IDs.", {
+    code: "NOTE_NOT_FOUND", field: "note_id", retry: "after_refresh",
+  });
+  return note;
 }
 
 export function appendRecordNote(db: Db, kind: Kind, subject: string, input: NoteInput & { model?: string },
@@ -55,6 +83,14 @@ export function recordNoteCount(db: Db, kind: Kind, subject: string) {
   const count = db.prepare("SELECT COUNT(*) FROM ledger_record_notes WHERE kind=? AND subject_id=?")
     .pluck().get(kind, subject) as number;
   return count ? { note_count: count } : {};
+}
+
+export function requireNoteCount(db: Db, kind: Kind, subject: string, expected: number | undefined) {
+  if (expected === undefined) return;
+  const current = recordNoteCount(db, kind, subject).note_count ?? 0;
+  if (expected !== current) throw new LedgerError("Follow-up notes changed. Review this record before deciding again.", {
+    code: "EVIDENCE_CHANGED", field: "expected_note_count", retry: "after_refresh", extra: { note_count: current },
+  });
 }
 
 export function invalidNoteAnchor(): never {

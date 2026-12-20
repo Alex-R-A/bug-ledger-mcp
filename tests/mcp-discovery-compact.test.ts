@@ -187,7 +187,9 @@ describe("discovery and compact tool contracts through the real SDK", () => {
   });
   it("rejects invalid SDK shapes and compact-only arguments in the summary view", async () => {
     await connect();
-    for (const args of [{ ledger_ids: [a], fields: [] }, { ledger_ids: [a], view: "summary", max_bytes: 500 },
+    expect(await call("search_bugs", { ledger_ids: [a], fields: [] })).toEqual(
+      await call("search_bugs", { ledger_ids: [a], view: "compact", fields: [] }));
+    for (const args of [{ ledger_ids: [a], view: "summary", fields: [] }, { ledger_ids: [a], view: "summary", max_bytes: 500 },
       { ledger_ids: [a], view: "compact", fields: ["evidence"] }, { ledger_ids: [a], view: "compact", max_bytes: 0 }]) await error("search_bugs", args);
     for (const args of [{ references: [ref(a)], max_bytes: 1048577 }, { references: [ref(a)], fields: ["notes"] },
       { references: [ref(a), ref("L-missing", "B-0")] }, { references: Array.from({ length: 101 }, () => ref(a)) }]) await error("get_compact_bugs", args);

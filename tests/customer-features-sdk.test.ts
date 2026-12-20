@@ -877,8 +877,8 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     for (const field of ["verdict", "verdict_rationale", "counter_evidence"]) expect(filing).toContain(field);
     expect(filing).toContain("all three together"); expect(filing).toContain("pending"); expect(filing).toContain("request_id");
     expect(input("correct_bug").properties!.changes.description).toContain("When verdict is omitted or pending, omit both");
-    expect(input("search_bugs").properties!.fields.description).toContain("Requires view=compact");
-    expect(input("search_bugs").properties!.max_bytes.description).toContain("Requires view=compact");
+    expect(input("search_bugs").properties!.fields.description).toContain("Implies view=compact");
+    expect(input("search_bugs").properties!.max_bytes.description).toContain("Implies view=compact");
     for (const name of ["add_attachment", "append_bug_note", "append_ledger_note", "report_bug"]) {
       expect(input(name).properties!.request_id).toMatchObject({ maxLength: 128 });
       expect(input(name).properties!.request_id.description).toContain("128");
@@ -890,7 +890,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(tool("add_attachment").description).toContain("128");
     expect(filing).toContain("find_similar_to_draft");
     expect(filing).toContain("concurrency");
-    expect(tool("search_bugs").description).toContain('view="compact" whenever you pass fields or max_bytes');
+    expect(tool("search_bugs").description).toContain("fields or max_bytes implies compact output");
     expect(tool("search_bugs").description).toContain("absolute path");
     expect(tool("search_prior_work").description).toContain("exact IDs from find_ledgers");
     expect(tool("get_compact_bugs").description).toContain("fields=[]");
@@ -924,7 +924,8 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const wrongList = await client!.callTool({ name: "list_items", arguments: { list_id: ledger } });
     expect(wrongList.isError).toBe(true);
     expect(JSON.stringify(wrongList.content)).toContain("LIST_NOT_FOUND"); expect(JSON.stringify(wrongList.content)).toContain("list_lists");
-    await failure("search_bugs", { ledger_ids: [ledger], max_bytes: 4096 }, "max_bytes requires view=compact");
+    expect(await call("search_bugs", { ledger_ids: [ledger], max_bytes: 4096 })).toMatchObject({ view: "compact", max_bytes: 4096 });
+    await failure("search_bugs", { ledger_ids: [ledger], view: "summary", max_bytes: 4096 }, "max_bytes requires view=compact");
     const guide = (await call<{ guide: string }>("how_to_use_this_mcp", {})).guide;
     expect(guide).toContain("bug_ids array, even for one bug");
     expect(guide).toContain("include_resolution=false"); expect(guide).toContain("without a mode gate");

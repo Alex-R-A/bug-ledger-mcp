@@ -13,7 +13,7 @@ export interface CompactSearchArgs extends BugSearchArgs { fields?: CompactBugFi
 
 export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
   // Path-filter canonicalization deliberately retains the normal search behavior.
-  const normalized = normalizeBugSearch(args);
+  const normalized = normalizeBugSearch(args, db);
   const fields = validateCompactFields(args.fields), maxBytes = compactMaxBytes(args.max_bytes);
   // Default search results gain triage cues; explicit projections stay exact.
   const outputFields: CompactBugField[] = args.fields === undefined ? [...fields, "actionable", "self_verified"] : fields;

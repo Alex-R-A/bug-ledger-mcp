@@ -154,13 +154,35 @@ export function updateProject(db: Db, args: ProjectMutation & { name?: string; d
   });
 }
 
-export function appendProjectNote(db: Db, args: { project_id: string; text: string; actor_id: string; model?: string }) {
+export function appendProjectNote(db: Db, args: { project_id: string; text: string; actor_id: string; model?: string; request_id?: string }) {
   actor(args); model(args.model); text(args.text, "text");
+  if (args.request_id !== undefined) {
+    text(args.request_id, "request_id");
+    if (args.request_id.length > 128) throw new LedgerError("Use a request_id of up to 128 characters.", { code: "INVALID_TEXT", field: "request_id" });
+  }
   return immediate(db, () => {
-    const row = projectRow(db, args.project_id), noteId = id("N"), at = nowIso();
+    const row = projectRow(db, args.project_id);
+    if (args.request_id !== undefined) {
+      db.exec(`CREATE TABLE IF NOT EXISTS ledger_project_note_receipts (
+        project_id TEXT NOT NULL, request_id TEXT NOT NULL, note_id TEXT NOT NULL, revision INTEGER NOT NULL,
+        PRIMARY KEY(project_id,request_id))`);
+      const prior = db.prepare(`SELECT r.note_id,r.revision,n.actor_id,n.model,n.text,n.created_at
+        FROM ledger_project_note_receipts r LEFT JOIN project_notes n ON n.id=r.note_id AND n.project_id=r.project_id
+        WHERE r.project_id=? AND r.request_id=?`).get(row.id, args.request_id) as
+        (Omit<ProjectNoteRow, "id" | "project_id"> & { note_id: string; revision: number }) | undefined;
+      if (prior) {
+        if (prior.text !== args.text || prior.actor_id !== args.actor_id || prior.model !== (args.model ?? null)) {
+          throw new LedgerError("This request_id already identifies a different project note.", { code: "REQUEST_ID_CONFLICT", field: "request_id" });
+        }
+        return { ...prior, project_id: row.id };
+      }
+    }
+    const noteId = id("N"), at = nowIso();
     bump(db, [row.id], at);
     db.prepare("INSERT INTO project_notes(id,project_id,actor_id,model,text,created_at) VALUES (?,?,?,?,?,?)")
       .run(noteId, row.id, args.actor_id, args.model ?? null, args.text, at);
+    if (args.request_id !== undefined) db.prepare(`INSERT INTO ledger_project_note_receipts(project_id,request_id,note_id,revision)
+      VALUES (?,?,?,?)`).run(row.id, args.request_id, noteId, row.revision + 1);
     return { note_id: noteId, project_id: row.id, actor_id: args.actor_id, model: args.model ?? null, text: args.text, created_at: at, revision: row.revision + 1 };
   });
 }
@@ -296,14 +318,20 @@ export function findProjects(db: Db, args: PageArgs & { project_key?: string; na
   });
 }
 
-export function listProjectNotes(db: Db, args: PageArgs & { project_id: string }) {
+export function listProjectNotes(db: Db, args: PageArgs & { project_id: string; query?: string }) {
   const options = pageOptions(args);
   registerTimestampSortKey(db);
+  const { query } = args;
+  if (query !== undefined) { text(query, "query"); registerTextContains(db); }
   return snapshot(db, () => {
-    const project = projectRow(db, args.project_id), scope = JSON.stringify(["project_notes", project.id, "instant"]), previous = cursor(args.cursor, scope);
+    const project = projectRow(db, args.project_id);
+    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query])]);
+    const previous = cursor(args.cursor, scope);
+    const where = "project_id=?" + (query === undefined ? "" : " AND ledger_text_contains(text,?)=1");
+    let after = "", params: unknown[] = query === undefined ? [project.id] : [project.id, query];
     const order = `${CREATED_AT_INSTANT},${CREATED_AT_FALLBACK},id`;
-    const info = fingerprint(db.prepare(`SELECT id,created_at FROM project_notes WHERE project_id=? ORDER BY ${order}`).raw().iterate(project.id) as Iterable<unknown[]>); stale(previous, info.fingerprint);
-    let after = "", params: unknown[] = [project.id];
+    const info = fingerprint(db.prepare(`SELECT id,created_at FROM project_notes WHERE ${where} ORDER BY ${order}`).raw().iterate(...params) as Iterable<unknown[]>);
+    stale(previous, info.fingerprint);
     if (previous !== undefined) {
       let pair: unknown; try { pair = JSON.parse(previous.after); } catch { pair = null; }
       if (!Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== "string")) throw new LedgerError("Invalid project notes cursor.", { code: "INVALID_CURSOR", field: "cursor" });
@@ -314,7 +342,7 @@ export function listProjectNotes(db: Db, args: PageArgs & { project_id: string }
     // Sort keys only: sorting a projection containing text would materialize
     // every candidate body inside SQLite before the iterator could yield one.
     const keys = db.prepare(`SELECT id FROM project_notes
-      WHERE project_id=?${after} ORDER BY ${order} LIMIT ?`).iterate(...params, options.limit + 1) as Iterable<{ id: string }>;
+      WHERE ${where}${after} ORDER BY ${order} LIMIT ?`).iterate(...params, options.limit + 1) as Iterable<{ id: string }>;
     const detail = db.prepare("SELECT id,project_id,actor_id,model,text,created_at FROM project_notes WHERE project_id=? AND id=?");
     const projected = (function* () {
       for (const { id } of keys) {

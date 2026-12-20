@@ -94,7 +94,14 @@ describe("new features through a running server", () => {
     expect(await ok("search_bugs", { ledger_ids: [ledger], changed_since: "2100-01-01T00:00:00Z" })).toMatchObject({ total: 0 });
     expect(await refused("search_bugs", { query: "a", queries: ["b"] })).toContain("Pass either query or queries, not both.");
     expect(await refused("search_bugs", { whole_word: true })).toContain("whole_word=true requires query or queries.");
-    expect(await refused("search_bugs", { max_bytes: 5000 })).toContain("max_bytes requires view=compact.");
+    expect(await ok("search_bugs", { ledger_ids: [ledger], file: "src/a.ts", query: "zebra", fields: [] }))
+      .toMatchObject({ view: "compact", total: 1, bugs: [{ bug_id: first }] });
+    expect(await ok("search_bugs", { ledger_ids: [ledger], dir: "src", query: "zebra" })).toMatchObject({ total: 1 });
+    expect(await refused("search_bugs", { file: "src/a.ts" })).toContain("absolute path");
+    await refused("search_bugs", { ledger_ids: [ledger, "another"], dir: "src" });
+    await refused("search_bugs", { ledger_ids: [ledger], file: "../outside.ts" });
+    expect(await refused("search_bugs", { view: "summary", fields: [] })).toContain("fields requires view=compact.");
+    expect(await refused("search_bugs", { view: "summary", max_bytes: 5000 })).toContain("max_bytes requires view=compact.");
     await refused("search_bugs", { queries: [] }); await refused("search_bugs", { queries: Array.from({ length: 51 }, (_, index) => `t${index}`) });
     await refused("search_bugs", { changed_since: "yesterday" });
   });
@@ -143,6 +150,13 @@ describe("argument checks that only the server makes", () => {
   it("names the right parameter when a wrong one is sent", async () => {
     expect(await refused("search_bugs", { ledger_id: ledger })).toContain('"ledger_id": use ledger_ids.');
     expect(await refused("report_bug", { ...report(), observed: "o" })).toContain("belongs inside reproduction.");
+    expect(await refused("list_mcp_feedback", { reply_query: "follow-up" })).toContain("use note_query.");
+    expect(await refused("mark_files_done", { ledger_id: ledger, paths: ["src/a.ts"], actor_id: "worker", previous_assigned_to: "worker" }))
+      .toContain("use expected_assigned_to.");
+    const hint = await refused("remaining_work", { ledger_id: ledger, expected_assigned_to: "other", constructor: "wrong" });
+    expect(hint).toContain('"expected_assigned_to" is not accepted.');
+    expect(hint).not.toContain("use assigned_to.");
+    expect(hint).toContain('"constructor" is not accepted.');
   });
 });
 

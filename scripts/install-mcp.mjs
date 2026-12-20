@@ -587,7 +587,7 @@ function updateClients(all, targets, server) {
   return plans.length;
 }
 
-async function verifyLedger(database, backup) {
+async function verifyLedger(database, backup, deep = false) {
   const { connectSqlite, assertCurrentSchema, SCHEMA_VERSION } = await import("../dist/db.js");
   const { acquireDatabaseGuard } = await import("../dist/db-guard.js");
   databaseHeader(database);
@@ -616,6 +616,20 @@ async function verifyLedger(database, backup) {
           copy.prepare("PRAGMA foreign_key_check").get() ||
           copy.prepare("SELECT count(*) AS count FROM ledgers").get().count !== count) {
         stop("Backup verification failed at " + file);
+      }
+      if (deep) {
+        const { verifiedAttachmentBody } = await import("../dist/ops.js");
+        const encoding = copy.pragma("encoding", { simple: true });
+        let checked = 0;
+        for (const entry of copy.prepare("SELECT id AS attachment_id,content_hash AS hash,char_length,byte_length FROM attachments").iterate()) {
+          try { verifiedAttachmentBody(copy, entry, encoding); }
+          catch (error) {
+            if (error.code !== "ATTACHMENT_INTEGRITY_ERROR") throw error;
+            stop("Backup verification failed for attachment " + entry.attachment_id + ". Incomplete snapshot at " + file);
+          }
+          checked++;
+        }
+        console.error("Verified attachment contents: " + checked);
       }
     } finally { copy.close(); }
     const fd = openSync(file, "r");
@@ -664,8 +678,8 @@ async function maintenance(action, args, all, registered, shared) {
     return;
   }
   if (action === "backup") {
-    if (args.length) stop("backup takes no arguments. It uses the registered database.");
-    await verifyLedger(shared.database, true);
+    if (args.length && (args.length !== 1 || args[0] !== "--deep")) stop("Expected backup [--deep]. It uses the registered database.");
+    await verifyLedger(shared.database, true, args.length === 1);
     return;
   }
   if ((args.length || action === "rollback") && (args.length !== 2 || args[0] !== "--server")) {
