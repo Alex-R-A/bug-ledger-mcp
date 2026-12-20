@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -50 860 860" width="860" height="860" role="img" aria-labelledby="title description">
+  <title id="title">Ledger capabilities shared by bugs, tasks and queue entries</title>
+  <desc id="description">All three support reading by ID, retry keys on creation and notes after completion in an open ledger. Bugs and tasks share note search, tags, attachments and reopening. Bugs have a blocking reason and queue entries have a parking reason. Tasks and queue entries accept JSON data and results. Only queue entries support reservations.</desc>
+  <style>
+    text { font: 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1c2938; text-anchor: middle }
+    .name { font-size: 28px; font-weight: 700 }
+    .emphasis { font-weight: 650 }
+    .bug { fill: #2058a0 }
+    .task { fill: #176954 }
+    .queue { fill: #85450d }
+  </style>
+  <rect y="-50" width="860" height="860" rx="16" fill="#fafbfc"/>
+  <text class="name" x="430" y="-1">What each record supports</text>
+  <g stroke-width="2" fill-opacity=".15">
+    <circle cx="300" cy="269" r="246" fill="#559ff0" stroke="#407ac2"/>
+    <circle cx="560" cy="269" r="246" fill="#48bf95" stroke="#269673"/>
+    <circle cx="430" cy="494" r="246" fill="#f6af42" stroke="#c97c29"/>
+  </g>
+  <g>
+    <text class="name bug" x="203" y="173">Bugs</text>
+    <text x="203" y="211">Source checks</text>
+    <text x="203" y="240">Review verdicts</text>
+    <text x="203" y="269">Duplicate detection</text>
+    <text x="203" y="298">Fix commits</text>
+  </g>
+  <g>
+    <text class="name task" x="657" y="173">Tasks</text>
+    <text x="657" y="211">Nested work lists</text>
+    <text x="657" y="240">Manual ordering</text>
+    <text x="657" y="269">Batch assignment</text>
+    <text x="657" y="298">JSON path filters</text>
+  </g>
+  <g>
+    <text class="emphasis" x="430" y="133">Search notes</text>
+    <text x="430" y="161">Attach evidence</text>
+    <text x="430" y="189">Tag and assign</text>
+    <text x="430" y="217">Reopen work</text>
+  </g>
+  <g>
+    <text class="emphasis" x="430" y="310">Add notes after</text>
+    <text class="emphasis" x="430" y="335">completion</text>
+    <text x="430" y="370">Read by ID</text>
+    <text x="430" y="399">Retry keys</text>
+  </g>
+  <g>
+    <text x="276" y="395">Reason for</text>
+    <text x="276" y="421">blocking</text>
+    <text x="276" y="447">or parking</text>
+    <text x="584" y="407">JSON data</text>
+    <text x="584" y="434">and results</text>
+  </g>
+  <g>
+    <text class="name queue" x="430" y="565">Queue entries</text>
+    <text x="430" y="604">FIFO or LIFO order</text>
+    <text x="430" y="633">Reserve and release</text>
+    <text x="430" y="662">Park and resume</text>
+  </g>
+  <text x="430" y="780">Adding a note to any of these records requires an open ledger.</text>
+</svg>

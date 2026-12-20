@@ -4,10 +4,27 @@ Ledger gives LLMs one shared place to record code-audit findings, tasks and
 supporting evidence. It is a local MCP server: your LLM app connects to it and
 uses its tools to file, review, search and track work.
 
+## Which build are you using?
+
+Check the commit in `server_info`. The [npm 0.5.0 release](https://github.com/Alex-R-A/bug-ledger-mcp/blob/7de45cb63adf54b75ba74dcbe23c49cc1e2ca111/docs/Technical%20Reference.md)
+at `7de45cb` has 97 tools by default. The [tool index](#tool-index) covers
+the 102 default tools available at `a8fc925`, also labelled 0.5.0.
+The five additions are `get_queue_item`, `find_queue_items`,
+`append_task_note`, `append_queue_item_note` and `append_mcp_feedback_note`.
+Both builds offer one additional tool, [`add_attachment_from_file`](#upload-evidence-from-a-file),
+when configured.
+
+Existing tools also gained options, including file fingerprints, task data
+filters and commit history search. For the exact options on your server,
+inspect its tool inputs and call `how_to_use_this_mcp` with `section:"index"`.
+
 ## What Ledger checks
 
-A new bug report must point to an existing source file and a valid line range or
-matching code snippet. It must describe the failure, the expected behavior,
+Every `report_bug` must point to an existing file in the repository. By default
+Ledger verifies a line range or finds a unique snippet and captures the code.
+For [metadata-only locations](#inspect-stored-bug-locations), it checks the
+path and numeric range but skips the source contents and file length.
+The report must describe the failure, the expected behavior,
 reproduction steps, evidence and a proposed fix. Ledger records who submitted
 it, when, and which model the caller says it used.
 
@@ -35,15 +52,17 @@ while agents are investigating it.
   bug counts, pending tasks, or filings, closures and reopenings since a time.
   Search for the bugs that were filed, judged, noted, reassigned, resolved or
   edited since a time, with what happened to each.
-- **See where bugs cluster.** Rank files or directories in one ledger or across a
-  project's ledgers. Each place shows open, fixed and won't-fix bugs, false
-  alarms, duplicates and severity separately. Compare sibling directories, or
-  drill down into one. Counts are reports: a bug filed in two audits counts twice
-  unless one report is marked as a duplicate.
-- **Follow code that moves.** When lines shift, Ledger shows where the same text is
-  now, and an agent can point the bug there. The original text stays in the bug's
-  history. If the text appears in several places, Ledger lists them all and does
-  not choose.
+- **See where bugs cluster.** `hotspots` ranks files or directories by actionable
+  bugs at their primary locations. Set `include_additional:true` to count other
+  locations too. Each report counts once per place. With `actionable_only:false`,
+  the ranking includes every report, even refuted findings and duplicates.
+  The breakdown separates these from open, fixed and won't-fix findings.
+- **Follow code that moves.** When a captured range changes, Ledger looks for
+  the same text elsewhere in that file. A unique match gives `moved_to`.
+  Multiple matches give up to ten `possible_start_lines`. Short fragments can
+  yield no suggestion. After checking the match, use `append_bug_locations`
+  with one location, `replace_primary:true` and the current `expected_revision`.
+  The old primary location and its captured evidence stay in the edit history.
 - **Investigate duplicates.** Find overlapping code locations or similar titles
   within or across ledgers, start from one known report, or check a draft title
   and locations before filing. Draft checks include closed ledgers with the same
@@ -68,8 +87,10 @@ while agents are investigating it.
   and list items, plus optional structured data. Links can cross ledgers.
   Add up to 200 entries in one call. Taking an entry reserves it; finishing it can
   save a result, and does not close or complete its linked record.
-- **Track an audit's file coverage.** Maintain a file inventory, assign files and
-  mark them examined. Ledger can add every file Git tracks, or those in one directory. This is separate from fixing the bugs found in them.
+- **Track an audit's file coverage.** Use `add_files` for specific files or
+  Git-tracked files under a directory or the whole repository. Record the
+  assignee when marking a file examined. Pending files have no assignment
+  operation. Use a queue to reserve scan work before starting.
 - **Maintain projects.** Give projects names, descriptions and appended notes.
   Link a ledger to several projects, and share child projects between parents.
   Cycles are rejected; descendant ledger reads return each ledger once.
@@ -95,9 +116,11 @@ cannot stop code edits already in progress. FIFO/LIFO controls which waiting
 entry is taken next, not the order workers finish. Unfinished queue entries
 also prevent closing their owning ledger.
 
-Agents use a new request ID for each enqueue or take, and reuse the same ID and
-arguments when retrying an uncertain response. Even an empty take has a recorded
-outcome; checking again requires a new ID. Finished entries and reservation
+Use a new request ID for each `enqueue_queue_item` or `take_queue_item`.
+Reuse the ID and arguments to recover an uncertain response. Only
+`claim.state="reserved"` grants work. Even an empty take has a recorded
+outcome, so polling again requires a new ID. Use the reservation token to
+`finish_queue_item` or `release_queue_item`. Finished entries and reservation
 receipts are retained. References follow moved records, and removed list items
 remain visible as unavailable.
 
@@ -125,11 +148,13 @@ with Ledger itself. It requires the caller's actor and model labels and a reques
 ID; these are declarations, not authenticated identity. The inbox records the
 server build and schema, not private database paths or automatic argument dumps.
 `list_mcp_feedback` shows metadata and the reply count when present.
+Its `query` searches only the original title and description. Read replies
+on the ticket to check for new evidence.
 `get_mcp_feedback` returns the report, replies and paged status history.
 To answer `needs_info`, call `append_mcp_feedback_note` with the
 `feedback_id` and your model label. The reply leaves the original report,
-status and revision unchanged. Triage requires the current revision and a
-reason. Repeating a status saves nothing.
+status and revision unchanged. Use `triage_mcp_feedback` with the current
+revision, actor, model, status and reason. Repeating a status saves nothing.
 A feedback item labelled bug is a report, not an independently confirmed defect.
 
 MCP enum inputs accept case, surrounding whitespace and word separator variants,
@@ -192,9 +217,10 @@ that are neither refuted nor duplicates. This includes reports still pending
 review. Pending tasks are tracked separately. The usual `list_bugs` view defaults
 to actionable findings; an explicit complete view can include the others.
 
-Search results show whether a report is actionable and whether its recorded
-verifier is the reporter. Follow a duplicate's canonical link for any remaining
-bug work. Queue entries have their own work state. `remaining_work` and
+The default `search_bugs` summary shows whether a report is actionable and
+whether the verifier and reporter labels match. Follow a duplicate's
+canonical link for any remaining bug work. Queue entries have their own
+work state. `remaining_work` and
 `ledger_summary` separately count unfinished queue entries that block sealing.
 
 To monitor changes, take a cursor from `summarize_ledgers` and poll
@@ -351,6 +377,11 @@ nor re-adding a tracked path resets coverage. Both options default to false.
 The first fingerprinted completion creates an optional table in the Ledger
 database. Earlier completions are never backfilled.
 
+To schedule a rescan, call `reset_files` on the completed paths. It clears
+their completion and assignee. Use a fresh request ID when marking the new
+scan done. Pending files do not prevent `close_ledger`. Unfinished queue
+entries, including parked ones, do.
+
 ### Find prior decisions before assigning work
 
 Use `search_prior_work` to check a proposed change across bugs and tasks.
@@ -376,7 +407,9 @@ establish an edit conflict. A bare legacy bug number in prose is ambiguous.
 The search covers task instructions, current resolution text, bug prose,
 judgments and bug notes across all states. It includes refuted findings
 and duplicates. Check the canonical pointer and the report's own evidence.
-For task notes use `search_tasks`. Its `query` matches task instructions
+
+A decision recorded only in a task note will be missed by `search_prior_work`.
+Also run `search_tasks` with the same phrase in `query`. It matches instructions
 or note text by default. Set `search_notes` to false for instructions alone.
 If only a note matched, pass `matching_note_id` as `attachment_id` to
 `read_attachment`. Each task appears once. To search task
@@ -440,6 +473,19 @@ with text. Keep the order and query unchanged when paging.
 
 ### Add context without changing completed work
 
+| Record | Add a note | Read notes | Find by note text |
+| --- | --- | --- | --- |
+| Bug | `append_bug_note` | `list_bug_notes` | `search_bugs` or `search_prior_work` |
+| Task | `append_task_note` | `get_list_item` | `search_tasks` |
+| Queue entry | `append_queue_item_note` | `get_queue_item` | Read the entry |
+| Ledger | `append_ledger_note` | `list_ledger_notes` | `list_ledger_notes` with `query` |
+| Project | `append_project_note` | `list_project_notes` | Page through notes |
+| Feedback ticket | `append_mcp_feedback_note` | `get_mcp_feedback` | Read the ticket |
+
+New bug, task, queue and ledger notes require an open owning ledger.
+Project notes advance the project revision and have no retry key.
+Check for the note before repeating an uncertain project write.
+
 Use `append_task_note` with `ledger_id` and `item_id` for a pending or
 completed task. Notes follow the task across moves. They leave the list
 revision, completion and work history intact. Task reads and search results
@@ -452,7 +498,7 @@ continue with `read_attachment` using `note_id` as `attachment_id` and
 Use `append_queue_item_note` with `queue_id` and the queue entry's own
 `item_id` to add a correction in any state. It preserves the original result,
 reservation and linked work. A new note advances the queue revision. Refresh
-stale queue pages. Task and queue notes require an open owning ledger.
+stale queue pages.
 
 All three note tools for tasks, queue entries and feedback require
 `actor_id`, `text` (up to 4096 UTF-16 units) and a unique `request_id`
@@ -470,8 +516,9 @@ To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
 A linked record has its own separate `record_id`. The reply includes any
 recorded result. Set `include_data` to true for the original data. Both
-`get_queue_item` and `list_queue_items` accept `include_bug_resolution` to
-show the current resolution of linked bugs alongside their queue states.
+`get_queue_item` and `list_queue_items` accept `include_bug_resolution:true`
+to show a linked bug's resolution, verdict, actionable status and any
+canonical duplicate reference. Queue filters do not search note text.
 
 Starting with a bug or task, use `find_queue_items` with a `reference` containing
 `kind` (`bug` or `item`), current `ledger_id` and `record_id`. Omit `ledger_ids`
@@ -483,8 +530,7 @@ Use the returned `queue_id` and `item_id` with `get_queue_item` for details.
 Results follow queue owner, queue ID and enqueue sequence. Restart without a
 cursor on `CURSOR_STALE`.
 
-For shorter help, use
-`how_to_use_this_mcp` with `section:index` or a section name from the index.
+### Find supporting evidence
 
 Use `search_attachments` with `ledger_ids` and `browse:true` to page through
 metadata across owners, including removed tasks. To narrow the results, use
@@ -502,6 +548,8 @@ longer compatibility explanations belong in attachment content.
 These declarations do not verify compatibility or authorize execution.
 `add_attachment.expected_context` checks that the qualified destination matches
 the caller's intended ledger, bug or item.
+
+### Resolve or correct a bug
 
 `resolve_bug` can include a `work_patch` to set or clear `assigned_to`,
 `work_state` and `blocking_reason` in the same revision as the closure. Use
@@ -629,14 +677,17 @@ and exits. A fresh installation can initialize a new database. If startup
 refuses an existing database, do not delete it to get past the refusal; keep
 the file and its `-wal` and `-shm` companions and report the error.
 
+### Upload evidence from a file
+
 For direct file uploads in a trusted local MCP connection, set
 `LEDGER_ATTACHMENT_DIR` in the Ledger server's environment to an existing
 absolute directory reserved for evidence and restart that server.
 `add_attachment_from_file` accepts a relative `path`, the file's
 `expected_sha256`, and a stable `request_id`, along with the usual attachment
 owner and name. It returns the stored byte count and SHA-256. The file must be
-regular UTF-8 text of at most 16 MiB. Use ordinary files inside that directory
-and keep the same arguments to retry even after removing the staging file.
+regular UTF-8 text of at most 16 MiB. Use a file with no hard links and
+a path free of symlinks inside that directory. Keep the same arguments
+to retry even after removing the staging file.
 
 For shell access, the helper can upload directly from disk and print
 the resulting attachment metadata. Use the saved server path and the current
@@ -656,7 +707,9 @@ The client reads up to 16 MiB of UTF-8 and verifies the returned hash and byte
 count. Use `--expect-sha256` and `--expect-bytes` when the artifact already has a
 known checksum or size. Keep the metadata and file bytes identical on a retry.
 
-Once the built server and initialized database are ready, register their paths:
+### Register a source build
+
+Once the built server and initialized database are ready, register their paths.
 
 ```sh
 npm run mcp:install -- claude --server "/absolute/path/to/ledger/dist/index.js" --database "/absolute/path/to/shared-ledger.db"
@@ -763,7 +816,7 @@ retrying it. A response can fail after a database write has committed, so check
 whether the record or change already exists before repeating a write.
 
 For `report_bug`, `append_bug_note`, `append_ledger_note` and `add_attachment`,
-provide an optional caller-generated `request_id` of at most 128 characters.
+provide an optional caller-generated `request_id` of at most 128 UTF-16 code units.
 After an uncertain response, reuse the same ID, actor and arguments. A matching
 retry returns the original historical result even if the record later changes;
 different arguments or actor produce `REQUEST_ID_CONFLICT`. Choose a new ID for
@@ -807,6 +860,35 @@ Logging is best effort, not a complete audit of every failure. Early startup
 failures, sudden process termination or a failed log write may leave no entry.
 Files have no automatic retention policy or total disk ceiling, so manage their
 storage. A missing log entry does not establish what happened.
+
+## Tool index
+
+![Bugs, tasks and queue entries all accept follow-up notes. Only bugs and tasks support searching those notes by text.](Ledger%20Capability%20Map.svg)
+
+The diagram compares built-in operations. A reservation covers one queue
+entry. It leaves the linked bug or task available to other agents.
+Use the index to find a tool by workflow, then check its inputs on the
+connected server.
+
+| Workflow | Tools |
+| --- | --- |
+| Connect and get help | `server_info`, `how_to_use_this_mcp` |
+| Open and close audits | `create_ledger`, `find_ledgers`, `close_ledger`, `reopen_ledger` |
+| Plan and monitor work | `ledger_summary`, `project_summary`, `summarize_ledgers`, `remaining_work`, `hotspots`, `list_bug_changes`, `tag_cloud` |
+| Organize projects | `create_project`, `find_projects`, `get_project`, `update_project`, `link_child_project`, `unlink_child_project`, `link_project_ledger`, `unlink_project_ledger`, `list_project_ledgers` |
+| Leave audit or project notes | `append_ledger_note`, `list_ledger_notes`, `append_project_note`, `list_project_notes` |
+| Check for duplicates | `find_similar_to_draft`, `find_similar_to_bug`, `find_similar_titles`, `find_overlapping_bugs`, `find_cross_ledger_duplicates`, `mark_duplicate` |
+| File, review and fix bugs | `report_bug`, `append_bug_locations`, `verify_bug`, `set_bug_work`, `resolve_bug`, `reopen_bug`, `correct_bug`, `move_bug` |
+| Find and read findings | `list_bugs`, `search_bugs`, `get_bugs`, `get_bugs_across_ledgers`, `get_compact_bugs`, `read_bug_field`, `read_bug_fields` |
+| Read and add bug notes | `append_bug_note`, `list_bug_notes`, `read_bug_note` |
+| Check file coverage | `add_files`, `list_files`, `mark_files_done`, `reset_files` |
+| Trace decisions and relationships | `search_prior_work`, `add_bug_reference`, `list_bug_references`, `remove_bug_reference`, `add_related_link`, `list_related_links`, `remove_related_link` |
+| Organize work lists | `create_list`, `list_lists`, `get_list_tree`, `list_items`, `add_list_item`, `get_list_item`, `read_list_item_field`, `assign_lists`, `move_list_item`, `move_item_across_ledgers`, `remove_list_item`, `remove_list` |
+| Track tasks | `search_tasks`, `edit_task`, `assign_list_items`, `set_item_tags`, `mark_list_items_done`, `reopen_list_items`, `append_task_note`, `list_work_history` |
+| Store and inspect evidence | `add_attachment`, `add_attachment_from_file` (optional), `list_attachments`, `search_attachments`, `read_attachment` |
+| Inspect queues | `list_queues`, `list_queue_items`, `get_queue_item`, `find_queue_items` |
+| Dispatch and finish work | `create_queue`, `enqueue_queue_item`, `take_queue_item`, `release_queue_item`, `park_queue_item`, `resume_queue_item`, `finish_queue_item`, `append_queue_item_note` |
+| Report and triage Ledger feedback | `report_mcp_feedback`, `list_mcp_feedback`, `get_mcp_feedback`, `append_mcp_feedback_note`, `triage_mcp_feedback` |
 
 ## Development
 

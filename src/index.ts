@@ -357,7 +357,7 @@ const bugsOutput = z.strictObject({
   omitted: z.array(z.string()),
 });
 
-const HOW_TO = `LEDGER MCP stores code-audit findings, tasks and evidence. It validates inputs and source anchors; verdicts are the caller's judgments, not independently proven facts.
+const HOW_TO = `LEDGER MCP stores audit findings, tasks and evidence. It checks source ranges by default. Callers supply verdicts.
 
 CHOOSE THE SMALLEST READ
 - server_info: confirm the running build, schema and canonical database path.
@@ -380,8 +380,8 @@ CHOOSE THE SMALLEST READ
 - find_overlapping_bugs: same-ledger location-overlap clusters. find_similar_titles: same-ledger title pairs. find_cross_ledger_duplicates: qualified pairs from different ledgers.
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
-- add_bug_reference/list_bug_references: directed evidence references from a bug to another bug, including a bug in a closed ledger. Use add_related_link for undirected associations; it needs both ledgers open.
-- hotspots: where bugs cluster, by file or directory, in one ledger or a whole project_key. Drill down with dir, and use depth to compare sibling directories. Say "reports" when you present the counts: several ledgers may hold the same bug.
+- add_bug_reference and list_bug_references handle directed bug references, even to archived targets. For undirected links use add_related_link, list_related_links and remove_related_link. Both ledgers must be open to add or remove a link.
+- hotspots ranks files or directories by actionable reports. actionable_only=false includes every report, even duplicates and refutations. Use dir to drill down and depth to compare sibling directories.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
@@ -431,7 +431,7 @@ COUNTS, DATES AND MONITORING
 - Case-insensitive text searches use Unicode lowercase and treat both Greek sigma forms alike; they do not apply full Unicode case folding. Bug prose search includes appended bug notes and trims leading/trailing query whitespace. whole_word=true requires query or queries and matches the literal term or phrase with Unicode word boundaries, excluding matches inside concurrency, currency_code or currencyCode when querying currency. Default substring search remains available; no stemming or semantic matching is performed.
 - search_bugs(reporter_actor=...) matches that exact literal reporter label. Use compact fields reporter_actor and created_at with severity/verdict/resolution for personal filing reports; ledger_summary totals cover the entire ledger, not one reporter.
 - append_task_note adds context to a pending or completed task in an open ledger. Use get_list_item for notes and list_attachments for other evidence.
-- search_tasks matches query against task content and note text and requires all requested tags. Set search_notes=false for content alone. Use data_filter={"path":["priority"],"equals":"P1"} for one exact field inside data. Use search_prior_work for text in resolutions or nested task data. Each tag there is an independent lead. Attachment bodies are excluded.
+- search_tasks(query) searches instructions and notes. All requested tags must match. Set search_notes=false for instructions alone. Use data_filter={"path":["priority"],"equals":"P1"} for an exact value. search_prior_work searches resolutions and bug notes but skips task notes. Set data_mode=values there for nested task strings. Each tag there adds a separate lead.
 
 READ SIZE AND SOURCE CHECKS
 - get_compact_bugs, search_prior_work, search_bugs(view="compact"), find_similar_to_bug, find_similar_to_draft and search_attachments default max_bytes=16384, maximum 1048576. The hard UTF-8 budget covers JSON.stringify of the entire successful result_data, including envelope, cursor and outcomes. MCP text duplication, wire framing and whole-call errors are excluded. BUDGET_TOO_SMALL requires a larger budget.
@@ -458,7 +458,7 @@ READ SIZE AND SOURCE CHECKS
 - read_bug_fields limits paths to 16 segments and total max_bytes to 1..1048576, default 16384. Its strict UTF-8 budget includes identities, hashes, continuation and error markers. A successful read can fit only empty field markers: if non-null next_offset equals offset, increase max_bytes or request fewer selections instead of repeating unchanged. If one selection still cannot progress or fit at the maximum budget, use read_bug_field. max_chars_per_field bounds displayed UTF-16 text, not full-value hashing work. Malformed roots/selections and storage corruption fail the call; missing fields, changed hashes and invalid offsets become ordered field_error outcomes.
 - read_attachment integrity checks may reuse validated content/hash state while the stored representation remains unchanged; a hash is not freshly recomputed for every chunk.
 - Ordinary text and list JSON fields have a 40000-unit limit. Attachments allow 16 MiB of valid UTF-8 text and keep evidence separate from work items. Source capture accepts files up to 16 MiB.
-- For local evidence use add_attachment_from_file when listed. Supply a path relative to the configured LEDGER_ATTACHMENT_DIR, the file's expected_sha256 and a stable request_id. Upload one UTF-8 file up to 16 MiB and use the returned byte_length and hash to verify storage. From a shell, scripts/mcp-call.mjs add_attachment --content-file accepts a local file with the saved server path and current database. See the README for its command.
+- If listed, add_attachment_from_file accepts a path relative to LEDGER_ATTACHMENT_DIR. Supply expected_sha256 and a stable request_id. Check byte_length and hash after upload. For shell uploads up to 16 MiB of UTF-8, see "Upload evidence from a file" in docs/Technical Reference.md for scripts/mcp-call.mjs add_attachment --content-file.
 - limit/top bound result counts, not total characters or all comparison work. Use narrow filters and small pages rather than assuming a row limit is a byte/token cap.
 
 WORK LISTS AND COVERAGE
@@ -480,8 +480,8 @@ QUEUES
 - create_queue selects a fixed fifo (oldest first) or lifo (newest first, also called FILO) mode. Queues belong to one ledger and remain separate from lists and bug/task totals.
 - enqueue_queue_item stores content, optional JSON data and/or a reference={kind,ledger_id,record_id} to an existing bug or list item. References follow moves; removed items remain visible as unavailable. Referencing closed ledgers does not modify them.
 - Supply your own unique request_id for each new enqueue or take. Retry uncertain calls with the SAME request_id, actor and values. JSON object-key order is ignored for enqueue retries; array order and values matter, and original stored data is unchanged. A new ID means new work; repeated entries referencing the same bug are allowed. To add many entries, pass items, up to 200 per request_id: all are added in order, or none.
-- take_queue_item atomically reserves the next waiting entry. Only a claim with state=reserved owns work. Repeating a request_id returns that call's original outcome, so a request_id that once returned state=empty always returns empty. To check again for work, use a new request_id.
-- finish_queue_item needs the returned reservation_token and reserving actor_id. It finishes only queue work, never the linked bug/task. Pass result to save the outcome; list_queue_items returns it with the finished entry. release_queue_item returns unfinished work to its original enqueue position; To recover work from a stopped worker, another actor reads reservation.reservation_token from list_queue_items(state=reserved), makes sure the worker has really stopped, calls release_queue_item, then take_queue_item.
+- take_queue_item reserves one waiting entry atomically. Only claim.state=reserved grants work. A retry returns the same claim with its current state. An empty take stays empty. Poll with a new request_id.
+- finish_queue_item requires the reservation_token and reserving actor_id. It finishes only the entry. Pass result to save an outcome for list_queue_items. To recover stalled work, confirm the worker stopped, read reservation.reservation_token from list_queue_items(state=reserved), then call release_queue_item. This restores the original position. Use take_queue_item for a new reservation.
 - remaining_work.total counts actionable bugs and pending tasks. Its pending_queue_items counts unfinished queue entries separately. Use list_queue_items(include_bug_resolution=true) to see whether a linked report needs bug work and where duplicates point.
 - find_queue_items accepts a reference with kind, ledger_id and record_id. Omit ledger_ids to include queues owned elsewhere. Use reserved_by for active reservations or unfinished_with_resolved_bug=true to review outstanding work after bug closure. Pass queue_id and item_id to get_queue_item for the saved outcome.
 - park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
@@ -512,9 +512,9 @@ PROJECTS AND PRODUCT FEEDBACK
 - create_project/find_projects/get_project/update_project manage named first-class projects. create_ledger automatically links its legacy key project. link_project_ledger/unlink_project_ledger support multiple memberships without rewriting ledger.project_key; project_summary(project_key) retains legacy grouping.
 - link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain attributed project context; project pages budget serialized records or explicit discovery stubs and have no first-record exception, except that list_project_notes with max_chars omitted always returns its first note. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
 - report_mcp_feedback submits an explicit suspected Ledger MCP bug or feature request to the shared product inbox, not a project defect. actor_id, model and request_id are mandatory. Only supplied content/references and server build context are captured; no automatic private argument or database-path capture. Do not submit secrets.
-- Answer needs_info with append_mcp_feedback_note. Repeating a status discards the new reason. get_mcp_feedback shows replies separately from status history.
+- Reply to needs_info with append_mcp_feedback_note. Replies leave status unchanged. Repeating a status saves no new reason.
 - For task, queue entry and feedback notes, send a unique request_id. Repeat identical arguments on retry. Read older notes by passing next_before_note_id as before_note_id to the same reader.
-- list_mcp_feedback returns bounded metadata only. get_mcp_feedback reads a report with bounded history continuation. triage_mcp_feedback requires expected_revision, status, reason, actor_id and model; statuses are manual labels, never proof of a confirmed code bug or changes to project work.
+- list_mcp_feedback searches titles and descriptions. Read replies and paged status history with get_mcp_feedback(feedback_id). triage_mcp_feedback requires feedback_id, expected_revision, status, reason, actor_id and model. Status labels express triage only.
 
 RESULTS, CONFLICTS AND TRUST
 - Successes provide structuredContent plus equivalent JSON text in content. Handled Ledger/SQLite failures return isError=true with JSON recovery details in content and no structuredContent. Parse code, field and retry. SDK/protocol/unexpected errors can be plain text.
@@ -1254,7 +1254,7 @@ const hotspotEntry = z.strictObject({
   ledgers: placeCount.describe("Ledgers with a report here."),
 });
 server.registerTool("hotspots", {
-  description: "Count bugs per file or directory to show where they cluster, in one ledger or across every ledger of a project. Use this instead of fetching bugs and counting them yourself. Each place is counted by outcome and severity; directory counts include everything below. Ranked by open bugs, or with actionable_only=false by all real ones. Counts are reports: the same bug filed in two ledgers counts twice unless one is marked duplicate.",
+  description: "Rank files or directories by actionable bugs at primary locations. Set actionable_only=false to count every report, including duplicates and refuted bugs. include_additional=true adds secondary locations. Each report counts once per place. Choose ledger_id or project_key.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
@@ -1560,7 +1560,7 @@ server.registerTool("get_queue_item", {
   description: "Read one queue entry, its saved result and recent notes. Pass queue_id and exactly one of item_id (the queue entry ID) or sequence (its original enqueue number). Use get_list_item for the linked task.",
   inputSchema: z.strictObject({ queue_id: nonBlank, before_note_id: beforeNote, item_id: storedWorkId.optional(), sequence: z.number().int().positive().optional(),
     include_data: z.boolean().optional().describe("Default false. Include optional entry data."),
-    include_bug_resolution: z.boolean().optional().describe("Default false. Include the linked bug's verdict and resolution.") }),
+    include_bug_resolution: z.boolean().optional().describe("Default false. Include the linked bug's verdict, resolution, actionable status and any canonical duplicate reference.") }),
   outputSchema: z.strictObject({ queue: queueRecordOutput, item: queueItemOutput,
     notes: z.array(followUp).optional(), next_before_note_id: nextBeforeNote }),
   annotations: { readOnlyHint: true, openWorldHint: false },
@@ -2209,7 +2209,7 @@ const priorEndpoint = relatedEndpoint.safeExtend({
   kind: lenientEnum(["bug","item"]).describe("Use bug for a finding or item for a task leaf. A nested-list container cannot be searched as a task."),
 });
 server.registerTool("search_prior_work", {
-  description: "Find earlier decisions across bugs and tasks, including closed work, resolutions and bug notes. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers, even for one ledger. Omit ledger_ids only with a seed. This searches its ledger alone. Supply questions, a draft, paths, tags, references or a seed. Check links, citations, omitted evidence and full sources before assigning work. No hits cannot establish independence.",
+  description: "Search bugs and tasks, including closed work, current resolutions and bug notes. Task notes are excluded. Search them separately with search_tasks(query). For nested task data use search_prior_work with questions and data_mode=values. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
   inputSchema: z.strictObject({
     ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Required unless a seed supplies its ledger. Links never widen it."),
     seed: priorEndpoint.optional().describe("Starting bug or task leaf. Find its direct links and explicit ID mentions. Seed excluded from totals. Add questions for behavior and paths for file matches."),
@@ -2250,7 +2250,7 @@ const taskSearchOutput = z.strictObject({
 });
 const taskSearchStub = z.strictObject({ list_revision:expectedRevision.optional(),item_id:z.string(),list_id:z.string(),ledger_id:z.string(),truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Search task leaves by content, note text, exact data field, tags, dates or assignee. Set include_list_revision=true for guarded batch updates. Use search_prior_work for text anywhere in resolutions, data or bug notes. Use include_resolution=false to omit completion bodies. Optional max_bytes bounds the complete result. Oversized tasks become explicit identity stubs. Use read_list_item_field for their content or resolution. For tasks currently done since a time, use completed_since. Total counts all matches. Filters combine with AND. Restart stale cursors.",
+  description: "Use query for task instructions and notes, including completed tasks. Set search_notes=false for instructions alone. data_filter matches an exact JSON path and value. For unknown paths switch tools to search_prior_work. Filters combine with AND. completed_since limits results to tasks done since a time. Use include_list_revision=true for batch edits, include_resolution=false to skip completion bodies. total counts all matches. max_bytes may return stubs. Read missing text with read_list_item_field. Restart stale cursors.",
   inputSchema: z.strictObject({
     data_filter: z.strictObject({
       path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).max(MAX_JSON_DEPTH).describe("Start inside data. Use literal keys or zero-based array indices as strings."),
@@ -2308,7 +2308,7 @@ server.registerTool("report_mcp_feedback", {
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, args => run(() => reportMcpFeedback(db, args, () => ({ version: BUILD.version, schema: SCHEMA_VERSION, commit: BUILD.commit, built_at: BUILD.built_at || null }))));
 server.registerTool("list_mcp_feedback", {
-  description: "Discover metadata in the shared Ledger MCP feedback inbox by kind, manual status, exact declared model/tool or title/description substring. Bodies, reproduction, references and history are omitted. Newest first, default limit=50 maximum=100; cursor fixes the append ceiling and becomes stale if matching metadata changes.",
+  description: "List ticket metadata newest first. query searches titles and descriptions only. To read replies, call get_mcp_feedback(feedback_id). Filter by kind, status, exact model or tool_name. Default limit 50, maximum 100. Restart without a cursor for new tickets or stale results.",
   inputSchema: z.strictObject({ kind: lenientEnum(MCP_FEEDBACK_KINDS).optional(), status: lenientEnum(MCP_FEEDBACK_STATUSES).optional(), model: nonBlank.max(128).optional(), tool_name: nonBlank.max(128).optional(), query: nonBlank.max(256).optional().describe("Case-insensitive title or description substring; uses Unicode lowercase with Greek sigma forms treated alike."),
     limit: z.number().int().min(1).max(100).optional(), cursor: cursorInput.max(2048).optional(), max_bytes: compactBytesInput }),
   outputSchema: z.strictObject({ feedback: z.array(z.union([feedbackMetadata, z.strictObject({ feedback_id: z.string(), truncated: z.literal(true) })])), next_cursor: z.string().nullable(), budget_scope: z.literal("result_data"), max_bytes: z.number().int().min(1).max(1048576) }),

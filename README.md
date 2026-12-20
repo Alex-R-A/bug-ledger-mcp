@@ -14,22 +14,24 @@ operating-system account. Agent and model names are self-reported, and Ledger
 does not run a report's reproduction steps, so a verdict is the reviewing
 agent's judgment, not proof.
 
-## Every finding points at real code
+## Every finding points to a source file
 
-A report must name an existing file and line range, or quote a snippet Ledger
-can find. Ledger captures and fingerprints that code, so a later reader can see
-whether it changed. The report must also give the failure, the expected
-behavior, steps to reproduce, evidence and a proposed fix. Ledger shows when a
-report was approved by the agent that filed it, so "confirmed" never quietly
-means "the author agreed with itself".
+Each report names an existing file and points to specific lines or a unique
+snippet. By default, Ledger saves an excerpt and checks whether the code has
+changed when someone reads the report. For sensitive code, an agent can record
+just the location, leaving the line numbers unchecked.
+
+The report must explain what failed, what should have happened, how to
+reproduce it, what evidence supports it and how to fix it. Ledger flags
+when the reporter and reviewer used the same name.
 
 ## Start with a two-agent audit
 
 Start with two agents: a finder who examines the code and files defects, and a
 reviewer who checks each finding against the code and confirms, narrows or
 refutes it. Give them different names so their work stays apart. Add more
-finders only when the code is large enough to split; every added agent also
-adds duplicate reports to reconcile.
+finders when the code is large enough to split. Overlapping reviews can
+produce duplicate reports to reconcile.
 
 Tell the finder:
 
@@ -75,8 +77,8 @@ idea. Ask it to read the cited evidence before recommending a change.
 
 On macOS or Linux, use Node.js 22.14 or newer (23.6 or newer on the 23 line).
 **Already using Ledger?** Follow [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups)
-before replacing the existing installation. A release switch updates all
-registered clients together.
+before replacing the existing installation. A release switch updates saved
+settings for all registered clients. Restart them to load the new version.
 
 For a first installation, close the client whose settings you want to change.
 
@@ -108,8 +110,10 @@ macOS `xcode-select --install`; on Debian or Ubuntu `build-essential`; on Alpine
 prebuilt helper, such as Alpine Linux.
 
 To build from source instead, see the
-[technical reference](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md). It also covers limits,
-retries, backups and troubleshooting.
+[technical reference](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md).
+It also covers the [file upload command](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#upload-evidence-from-a-file),
+limits, retries, backups and troubleshooting. For features available in your
+installed version, see the reference included with the package.
 
 ## Uninstall
 
