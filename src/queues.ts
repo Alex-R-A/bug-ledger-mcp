@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef } from "./identity.js";
 import { getLedger, isActionableBug, makeCanonicalResolver, requireOpenLedger } from "./ops.js";
-import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, formatBugId, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
+import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, formatBugId, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
 
 type QueueMode = "fifo" | "lifo";
 type ItemState = "waiting" | "reserved" | "parked" | "done";
@@ -30,6 +30,7 @@ export const queueItemOutput = z.strictObject({
   item_id: z.string(), queue_id: z.string(), sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   content: z.string(), state: z.enum(["waiting", "reserved", "parked", "done"]),
   reference: z.strictObject({ kind: z.enum(["bug", "item"]), ledger_id: z.string(), record_id: z.string(), title: z.string().nullable(), available: z.boolean(),
+    title_truncated: z.literal(true).optional(),
     resolution: z.enum(RESOLUTIONS).optional(), verdict: z.enum(VERDICTS).optional(),
     actionable: z.boolean().describe("True for an unresolved, unrefuted report without a duplicate classification. Follow a duplicate's canonical reference for any remaining bug work.").optional(),
     canonical_bug_ref: z.strictObject({ ledger_id: z.string(), bug_id: z.string() }).optional() }).nullable(),
@@ -120,7 +121,12 @@ function referenceView(db: Db, row: ItemRow, includeBugResolution: boolean, reso
       : { kind: "bug" as const, ledger_id: row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
   }
   const target = db.prepare("SELECT l.ledger_id,i.content FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").get(row.reference_id) as { ledger_id: string; content: string } | undefined;
-  if (target) return { kind: "item" as const, ledger_id: target.ledger_id, record_id: row.reference_id!, title: target.content, available: true };
+  if (target) {
+    if (typeof target.content !== "string") throw new LedgerError("Invalid stored queue reference title.", {
+      code: "INVALID_STORED_DATA", field: "reference.title", retry: "manual_decision", extra: { queue_id: row.queue_id, item_id: row.id },
+    });
+    return { kind: "item" as const, ledger_id: target.ledger_id, record_id: row.reference_id!, ...itemTitle(target.content), available: true };
+  }
   const historical = db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
     .get(row.reference_id) as { ledger_id: string } | undefined;
   return { kind: "item" as const, ledger_id: historical?.ledger_id ?? row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
@@ -434,6 +440,23 @@ export function listQueues(db: Db, args: { ledger_id: string; limit?: number; cu
       queues.push(value); chars += length;
     }
     return { total, returned: queues.length, queues, serialized_chars: chars, next_cursor: more ? encode({ version: 1, scope, fingerprint, after: queues.at(-1)!.name }) : null };
+  }).deferred();
+}
+
+export function getQueueItem(db: Db, args: { queue_id: string; item_id?: string; sequence?: number; include_data?: boolean; include_bug_resolution?: boolean }) {
+  text(args.queue_id, "queue_id");
+  if ((args.item_id === undefined) === (args.sequence === undefined)) {
+    fail("Supply exactly one of item_id and sequence.", "INVALID_FILTER", "item_id");
+  }
+  if (args.item_id !== undefined) text(args.item_id, "item_id", MAX_FIELD_CHARS, true);
+  if (args.sequence !== undefined) size(args.sequence, 1, "sequence", 1, Number.MAX_SAFE_INTEGER);
+  return db.transaction(() => {
+    const owner = queue(db, args.queue_id), includeData = args.include_data === true;
+    const key = args.sequence === undefined ? "id" : "seq";
+    const row = db.prepare(`SELECT ${ITEM_COLUMNS}${includeData ? ",data_json" : ""} FROM queue_items WHERE queue_id=? AND ${key}=?`)
+      .get(owner.id, args.sequence ?? args.item_id) as ItemRow | undefined;
+    if (!row) fail("No such entry in this queue. Check list_queue_items.", "QUEUE_ITEM_NOT_FOUND", args.sequence === undefined ? "item_id" : "sequence");
+    return { queue: queueView(owner), item: itemView(db, row, includeData, args.include_bug_resolution === true) };
   }).deferred();
 }
 

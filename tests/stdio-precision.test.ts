@@ -1,6 +1,43 @@
 import { expect, it } from "vitest";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { PrecisionStdioTransport } from "../src/stdio-precision.js";
+
+it("rejects failed writes without crashing, retrying or waiting for drain", async () => {
+  const source = new PassThrough(), errors: Error[] = [];
+  let writes = 0, closes = 0;
+  const dest = new Writable({ highWaterMark: 1, write(_chunk, _encoding, done) {
+    writes++;
+    setImmediate(() => done(Object.assign(new Error("broken pipe"), { code: "EPIPE" })));
+  } });
+  const transport = new PrecisionStdioTransport(source, dest);
+  transport.onerror = e => errors.push(e);
+  transport.onclose = () => { closes++; };
+  await transport.start();
+  const response = { jsonrpc: "2.0" as const, id: 1, result: {} };
+  await expect(transport.send(response)).rejects.toMatchObject({ code: "EPIPE" });
+  await new Promise(resolve => setImmediate(resolve));
+  expect(errors).toMatchObject([{ code: "EPIPE" }]);
+  await expect(transport.send(response)).rejects.toThrow("closed");
+  await transport.close();
+  expect(writes).toBe(1);
+  expect(closes).toBe(1);
+  expect(source.listenerCount("data")).toBe(0);
+  expect(dest.listenerCount("error")).toBe(0);
+});
+
+it("settles pending sends on close and absorbs a late pipe error", async () => {
+  let finish!: (error: Error) => void;
+  const dest = new Writable({ write(_chunk, _encoding, done) { finish = done; } });
+  const transport = new PrecisionStdioTransport(new PassThrough(), dest);
+  await transport.start();
+  const pending = Promise.allSettled([1, 2].map(id => transport.send({ jsonrpc: "2.0", id, result: {} })));
+  await transport.close();
+  expect(await pending).toMatchObject([1, 2].map(() => ({ status: "rejected", reason: expect.any(Error) })));
+  finish(Object.assign(new Error("broken pipe"), { code: "EPIPE" }));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(dest.listenerCount("error")).toBe(0);
+  expect(dest.listenerCount("close")).toBe(0);
+});
 
 it("preserves framing, duplicate-key semantics and unrelated numbers while rejecting lossy evidence", async () => {
   const input = new PassThrough(), output = new PassThrough(), messages: Record<string, any>[] = [], errors: Error[] = [];

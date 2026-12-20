@@ -158,7 +158,8 @@ describe("server diagnostics in an isolated home", () => {
       event: "tool_error", tool: "ledger_summary", client_name: "diagnostics-test", client_version: "1",
       elapsed_ms: expect.any(Number),
       error: { message: expect.stringMatching(/Input validation error[\s\S]*expected string, received undefined at ledger_id/),
-        code: "MCP_INPUT_VALIDATION", validation_stage: "input" },
+        code: "MCP_INPUT_VALIDATION", validation_stage: "input",
+        validation_issues: [{ path: ["ledger_id"], code: "sdk_validation" }] },
     })]));
   });
 

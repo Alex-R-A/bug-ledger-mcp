@@ -50,6 +50,47 @@ function reservation(result: Taken) {
 }
 
 describe("compiled queue MCP tools", () => {
+  it("bounds task titles on links, legacy retries and queue reads while preserving full task content", async () => {
+    const client = clients[0], actor_id = "dispatcher", ledger_id = ledger;
+    const list_id = createList(db, { ledger_id, name: "Tasks", actor_id }).list_id;
+    const task = (content: string) => ({ kind: "item" as const, ledger_id,
+      record_id: addListItem(db, { list_id, actor_id, content }).item_id });
+    const content = "Investigate\r\n" + "details".repeat(4000);
+    const left = task(content), right = task("a".repeat(239) + "\uD834\uDD1E");
+    const args = { left, right, actor_id, request_id: "link" };
+    const link = await call<{ left: typeof left; right: typeof right }>(client, "add_related_link", args);
+    const titles = [link.left, link.right];
+    expect(titles).toEqual(expect.arrayContaining([
+      { ...left, title: "Investigate", title_truncated: true, available: true },
+      { ...right, title: "a".repeat(239), title_truncated: true, available: true },
+    ]));
+    expect(await call(client, "list_related_links", left)).toMatchObject({ links: [{ left: link.left, right: link.right }] });
+    const side = link.left.record_id === left.record_id ? "left" : "right";
+    const old = db.prepare("SELECT result_json FROM operation_receipts WHERE operation='add_related_link'").pluck().get() as string;
+    expect(JSON.parse(old)[side]).toEqual({ ...left, title: content, available: true });
+    expect(await call(client, "add_related_link", args)).toEqual(link);
+    expect(db.prepare("SELECT result_json FROM operation_receipts WHERE operation='add_related_link'").pluck().get()).toBe(old);
+    expect(await call(client, "get_list_item", { item_id: left.record_id })).toMatchObject({ item: { content } });
+
+    const make = (name: string) => createQueue(db, { ledger_id, actor_id, name, mode: "lifo" }).queue.queue_id;
+    const queue_id = make("Review");
+    enqueueQueueItem(db, { queue_id, actor_id, content: "First", request_id: "one" });
+    const { item_id } = enqueueQueueItem(db, { queue_id, actor_id, request_id: "two", reference: left, data: 123 }).item;
+    const taken = await call<Taken>(client, "take_queue_item", { queue_id, actor_id, request_id: "claim" });
+    expect(taken.item?.reference).toEqual(link[side]);
+    await call(client, "finish_queue_item", { ...reservation(taken), result: { verified: true } });
+    const expected = { item_id, sequence: 2, result: { verified: true }, state: "done", reference: link[side] };
+    const byId = await call<{ item: unknown }>(client, "get_queue_item", { queue_id, item_id });
+    expect(byId.item).toMatchObject(expected);
+    expect(byId.item).not.toHaveProperty("data");
+    expect(await call(client, "get_queue_item", { queue_id, sequence: 2, include_data: true })).toMatchObject({ item: { ...expected, data: 123 } });
+    expect(await call(client, "list_queue_items", { queue_id, state: "done" })).toMatchObject({ items: [expected] });
+    for (const input of [{ queue_id }, { queue_id, sequence: 2, item_id }, { queue_id, sequence: 0 },
+      { queue_id, sequence: 1.5 }, { queue_id, sequence: 3 }, { queue_id: make("Other"), item_id }]) {
+      expect((await client.callTool({ name: "get_queue_item", arguments: input })).isError).toBe(true);
+    }
+  });
+
   it("replays and settles an entry with an empty legacy ID through the MCP", async () => {
     const queue_id = createQueue(db, { ledger_id: ledger, name: "Legacy", mode: "fifo", actor_id: "manager" }).queue.queue_id;
     const entry = enqueueQueueItem(db, { queue_id, request_id: "legacy", actor_id: "manager", content: "Legacy item" }).item;

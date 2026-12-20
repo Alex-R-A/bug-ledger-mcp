@@ -2,7 +2,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.js";
 import { performance } from "node:perf_hooks";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { diagnosticCandidateLines } from "./diagnostics.js";
+import { diagnosticCandidateLines, diagnosticValidationIssues } from "./diagnostics.js";
 
 const MAX_PENDING = 1024;
 const MAX_LABEL = 256;
@@ -91,9 +91,21 @@ function sdkValidation(message: string): Record<string, unknown> {
   const match = /^MCP error -32602: (Input|Output) validation error: /.exec(message);
   if (!match) return {};
   const stage = match[1] === "Input" ? "input" : "output";
-  // SDK 1.32 reports issues as "<message> at <path>" lines with no issue codes, so the bounded
-  // message text, which the caller records, carries the fields that failed.
-  return { code: stage === "input" ? "MCP_INPUT_VALIDATION" : "MCP_OUTPUT_VALIDATION", validation_stage: stage };
+  // SDK 1.32 exposes dot paths but drops Zod issue codes. Keep only complete
+  // path suffixes and label their origin rather than guessing the missing code.
+  const issues = [];
+  const bounded = message.slice(0, MAX_ERROR_TEXT);
+  const complete = message.length > MAX_ERROR_TEXT ? bounded.slice(0, bounded.lastIndexOf("\n") + 1) : bounded;
+  for (const line of complete.split("\n", 10)) {
+    const at = line.lastIndexOf(" at ");
+    if (at < 0) continue;
+    const suffix = line.slice(at + 4);
+    if (!/^[A-Za-z_]\w{0,63}(?:\.[A-Za-z_]\w{0,63}|\[\d{1,15}\]){0,7}$/.test(suffix)) continue;
+    const path = Array.from(suffix.matchAll(/([A-Za-z_]\w*)|\[(\d+)\]/g), m => m[1] ?? Number(m[2]));
+    issues.push({ code: "sdk_validation", path });
+  }
+  return { code: stage === "input" ? "MCP_INPUT_VALIDATION" : "MCP_OUTPUT_VALIDATION", validation_stage: stage,
+    ...(issues.length ? { validation_issues: diagnosticValidationIssues(issues) } : {}) };
 }
 
 /** Observe server errors without changing protocol messages or retrying requests. */
@@ -141,7 +153,8 @@ export function observeTransport(inner: Transport, record: (event: DiagnosticEve
       // Record before send: a delivery failure does not imply a mutation rolled back.
       try {
         if ("error" in message) {
-          emit("rpc_error", info, {
+          const probe = info.method === "server/discover" && message.error.code === -32601;
+          emit(probe ? "discovery_probe" : "rpc_error", info, {
             code: message.error.code,
             message: message.error.message.slice(0, MAX_ERROR_TEXT),
           });

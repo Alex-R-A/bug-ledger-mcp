@@ -217,7 +217,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("limit must be 1..100.", "limit", "INVALID_LIMIT");
   if (data_mode !== "off" && data_mode !== "values") fail("Use off or values.", "data_mode");
   const scopeIds = args.ledger_ids ?? (seed ? [seed.ledger_id] : []);
-  if (!scopeIds.length || scopeIds.length > 500) fail("Select 1..500 ledger_ids. Only a seed can default to its owner.", "ledger_ids");
+  if (!scopeIds.length || scopeIds.length > 500) fail("Copy 1..500 ledger IDs from find_ledgers into ledger_ids. Only a seed can default to its owner.", "ledger_ids");
   const ledger_ids = [...new Set(scopeIds)].sort(), selected = new Set(ledger_ids);
   const paths = [...new Set(args.paths)], tags = canonicalTags(args.tags ?? []);
   const questions = args.questions ?? (draft === undefined ? [] : [draft]);
@@ -231,7 +231,18 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   const max_bytes = compactMaxBytes(args.max_bytes);
   const scope = compactScope([1, ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word]);
   const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
-  const ledgers = new Map(ledger_ids.map(id => [id, getLedger(db, id)]));
+  const ledgers = new Map<string, ReturnType<typeof getLedger>>();
+  const missing: string[] = [];
+  for (const id of ledger_ids) {
+    try { ledgers.set(id, getLedger(db, id)); }
+    catch (error) {
+      if (!(error instanceof LedgerError) || error.code !== "LEDGER_NOT_FOUND") throw error;
+      missing.push(id);
+    }
+  }
+  if (missing.length) throw new LedgerError("Replace all missing ledger IDs with exact IDs from find_ledgers.", {
+    code: "LEDGER_NOT_FOUND", field: "ledger_ids", retry: "after_refresh", extra: { missing_ledger_ids: missing },
+  });
   const closed_ledger_ids = ledger_ids.filter(id => ledgers.get(id)!.status === "closed");
   const read = readers(db, selected, data_mode === "values");
   if (seed && !selected.has(seed.ledger_id)) getLedger(db, seed.ledger_id);

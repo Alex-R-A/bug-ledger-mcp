@@ -889,6 +889,16 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     }
     expect(tool("add_attachment").description).toContain("128");
     expect(filing).toContain("find_similar_to_draft");
+    expect(filing).toContain("concurrency");
+    expect(tool("search_bugs").description).toContain('view="compact" whenever you pass fields or max_bytes');
+    expect(tool("search_bugs").description).toContain("absolute path");
+    expect(tool("search_prior_work").description).toContain("exact IDs from find_ledgers");
+    expect(tool("get_compact_bugs").description).toContain("fields=[]");
+    expect(tool("get_compact_bugs").description).toContain("reporter_actor");
+    expect(tool("read_bug_note").description).toContain("JSON.stringify(text)");
+    for (const name of ["add_attachment", "read_attachment"]) expect(tool(name).description).toContain("full raw UTF-8 content");
+    await failure("read_bug_note", { note_id: "B-001" }, "list_bug_notes");
+    await failure("read_bug_note", { ledger_id: ledger, bug_id: "B-001" }, "list_bug_notes");
     expect(filing).toContain("original project_key");
     expect(tool("find_similar_to_draft").description).toContain("does not search ledgers that are linked only through a project_id");
     expect(tool("find_similar_to_draft").description).toContain("list_project_ledgers and pass them to search_bugs");

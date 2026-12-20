@@ -5,7 +5,7 @@ import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./com
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
 import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText } from "./ops.js";
-import { assertWellFormedText, canonicalTags, formatBugId, LedgerError, MAX_FIELD_CHARS, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson } from "./util.js";
+import { assertWellFormedText, canonicalTags, formatBugId, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { textMatcher } from "./text-search.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, UNKNOWN_TIMESTAMP_SORT_KEY, registerTimestampSortKey, timestampSortKey } from "./timestamps.js";
@@ -482,11 +482,18 @@ function linkView(db: Db, row: LinkRow, views?: Map<string, ReturnType<typeof en
     right: view({ kind: row.right_kind, id: row.right_id, ledger_id: row.right_ledger_id }) };
 }
 
+// Keep the complete snapshot in write receipts, including on retries from older clients.
+function compactLink<T extends ReturnType<typeof linkView>>(link: T) {
+  const summarize = (end: T["left"]) => end.kind === "item" && end.title !== null
+    ? { ...end, ...itemTitle(end.title) } : end;
+  return { ...link, left: summarize(link.left), right: summarize(link.right) };
+}
+
 export function addRelatedLink(db: Db, args: { left: RecordEndpoint; right: RecordEndpoint; actor_id: string; request_id?: string }) {
   actor(args.actor_id);
   const request = prepareWriteRequest({ ledger_id: args.left.ledger_id, operation: "add_related_link",
     actor_id: args.actor_id, request_id: args.request_id, payload: { left: args.left, right: args.right } });
-  return executeWriteWithReceipt(db, request, () => db.transaction(() => {
+  const link = executeWriteWithReceipt(db, request, () => db.transaction(() => {
     const first = endpoint(db, args.left), second = endpoint(db, args.right);
     // The pair constraint uses SQLite's native text order, which differs from
     // JavaScript for some preserved IDs and database text encodings.
@@ -503,6 +510,7 @@ export function addRelatedLink(db: Db, args: { left: RecordEndpoint; right: Reco
       VALUES (?,?,?,?,?,?,?,?,?)`).run(row.id, row.left_kind, row.left_id, row.left_ledger_id, row.right_kind, row.right_id, row.right_ledger_id, row.actor_id, row.created_at);
     return { ...linkView(db, row), created: true };
   }).immediate());
+  return compactLink(link);
 }
 
 export function listRelatedLinks(db: Db, args: RecordEndpoint & { cursor?: string; limit?: number }) {
@@ -528,7 +536,7 @@ export function listRelatedLinks(db: Db, args: RecordEndpoint & { cursor?: strin
     const rows = db.prepare(`SELECT * FROM record_links WHERE ${where}${after ? " AND id>?" : ""} ORDER BY id LIMIT ?`).all(...params, ...(after ?? []), pageLimit + 1) as LinkRow[];
     const page = rows.slice(0, pageLimit), last = page.at(-1);
     const views = page.length > 1 ? new Map<string, ReturnType<typeof endpointView>>() : undefined;
-    return { total, returned: page.length, links: page.map(row => linkView(db, row, views)), next_cursor: rows.length > pageLimit && last ? nextCursor(scope, [last.id], fingerprint) : null };
+    return { total, returned: page.length, links: page.map(row => compactLink(linkView(db, row, views))), next_cursor: rows.length > pageLimit && last ? nextCursor(scope, [last.id], fingerprint) : null };
   }).deferred();
 }
 

@@ -1,4 +1,5 @@
 import type { Db } from "./db.js";
+import { resolutionCommit } from "./git.js";
 import { publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
 import {
   assertCompatibleCaptureModes, dedupeLocationAnchors, dedupeLocations, resolveAndCapture,
@@ -250,12 +251,18 @@ export function resolveBug(db: Db, args: {
   bug_id: string;
   expected_revision: number;
   actor_id: string;
+  verify_commit?: boolean;
   work_patch?: {
     assigned_to?: string | null;
     work_state?: string | null;
     blocking_reason?: string | null;
   };
 } & ResolutionInput) {
+  // Git is external I/O. Pin the submitted revision before taking SQLite's writer lock.
+  let commit = "commit_hash" in args ? args.commit_hash : undefined;
+  if (commit !== undefined && args.resolution !== "wont_fix" && args.verify_commit !== false) {
+    commit = resolutionCommit(getLedger(db, args.ledger_id).repo_path, commit, args.verify_commit);
+  }
   return revisioned(db, args.ledger_id, args.bug_id, args.expected_revision, (seq) => {
     // Checked before the verdict gate so a sealed ledger keeps reporting
     // LEDGER_CLOSED; closeBug re-checks under the same transaction.
@@ -293,7 +300,7 @@ export function resolveBug(db: Db, args: {
       bug_id: args.bug_id,
       actor_id: args.actor_id,
       resolution: args.resolution,
-      commit_hash: "commit_hash" in args ? args.commit_hash : undefined,
+      commit_hash: commit,
       resolution_reason: "resolution_reason" in args ? args.resolution_reason : undefined,
     }) as { note?: string; commit_hash?: string | null };
     let workChanged = false;

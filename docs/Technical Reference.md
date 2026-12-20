@@ -100,6 +100,12 @@ arguments when retrying an uncertain response. Even an empty take has a recorded
 outcome; checking again requires a new ID. Finished entries and reservation
 receipts are retained. References follow moved records, and removed list items
 remain visible as unavailable.
+
+Queue references and related links show the first line of a linked task, up to
+240 UTF-16 code units. When `title_truncated` is true, pass the reference's
+`record_id` as `item_id` to `get_list_item` for the full current task. The
+display limit leaves the stored task and historical link receipts intact.
+
 Recorded queue outcomes can be recovered after ledger closure without changing
 the archive. New work still requires an open ledger. Retrying JSON data permits
 reordered object keys; array order and actual values must remain the same.
@@ -155,6 +161,12 @@ A report's **verdict** records the reviewer's judgment. Its **resolution**
 records whether it was fixed, declined, or is still unresolved. A duplicate
 link identifies which report owns the work. A refuted or duplicate report can
 remain unresolved on its own.
+
+For `fixed` or `already_fixed`, `resolve_bug` accepts an optional `commit_hash`.
+In a Git repository, supply `HEAD` or an unambiguous hexadecimal commit ID.
+Ledger checks it locally and saves the full ID. Outside Git, the default is
+to preserve the supplied text. Set `verify_commit` to true to require Git or
+false to record an external reference without checking it.
 
 The combined summary's **open** count includes those unresolved refuted and
 duplicate reports. Use **actionable open** for remaining bug work: open reports
@@ -219,11 +231,15 @@ its metadata. Increase `max_bytes` or request fewer selections before continuing
 repeating the same read unchanged cannot make progress.
 If one selection still cannot progress or fit at the maximum budget, use
 `read_bug_field` for that field instead.
-Typed-field hashes cover the full JSON value; attachment hashes cover raw UTF-8
-text. Offsets refer to returned text and never split a surrogate pair.
+Typed-field hashes cover the full JSON value. For a bug note, compute SHA-256
+over the UTF-8 bytes of `JSON.stringify(text)`, including quotes and escapes.
+For an attachment, hash the full raw UTF-8 text instead. Offsets refer to
+returned text and never split a surrogate pair.
 
-For small bug reads, use `get_compact_bugs`, or `search_bugs` with `view:compact`.
-These return selected metadata under a strict budget, defaulting to 16 KiB of
+For small bug reads, use `get_compact_bugs` or `search_bugs` with `view="compact"`.
+Search requires that view whenever you pass `fields` or `max_bytes`. In either
+tool, pass `fields=[]` for identity and revision alone. Omit `fields` for defaults.
+Both tools return selected metadata under a strict budget, defaulting to 16 KiB of
 serialized result data. That includes continuation and lookup results, but not
 the surrounding MCP message. Large records become explicit stubs; full evidence
 remains available through the full readers. Exact compact reads retain input
@@ -332,8 +348,14 @@ note by its current position. New `append_bug_note` calls return a stable ID
 that follows the bug on a move. An old retry can still return its original
 response without that ID.
 
-Use `include_bug_resolution:true` with `list_queue_items` to see the current
-resolution of linked bugs alongside their queue states. For shorter help, use
+To read one entry without paging, call `get_queue_item` with `queue_id` and
+either the queue entry's `item_id` or its original one-based enqueue `sequence`.
+A linked record has its own separate `record_id`. The reply includes any
+recorded result. Set `include_data` to true for the original data. Both
+`get_queue_item` and `list_queue_items` accept `include_bug_resolution` to
+show the current resolution of linked bugs alongside their queue states.
+
+For shorter help, use
 `how_to_use_this_mcp` with `section:index` or a section name from the index.
 
 Attachment reads verify the body against its recorded hash and lengths when
@@ -628,7 +650,11 @@ Diagnostics append to private monthly files at
 `~/.ledger/logs/ledger-YYYY-MM.jsonl`, using UTC months. Entries include available
 time, process/request, tool, build, database and error details. Failed calls also
 include available client/actor labels, target IDs, elapsed server time and
-validation field paths. Unexpected handler errors retain a bounded stack.
+validation field paths. Group repeated input errors by `process_instance`, `tool`,
+`error.code` and the paths in `error.validation_issues`. A code of
+`sdk_validation` marks a field path recovered from SDK error text. Unsupported
+`server/discover` calls with code -32601 are logged as `discovery_probe`.
+Unexpected handler errors retain a bounded stack.
 Client and actor labels are self-reported, not authenticated identities.
 Normal successful calls and idle exits are not logged. A disconnect with
 unfinished calls is recorded, but does not prove whether a write committed.

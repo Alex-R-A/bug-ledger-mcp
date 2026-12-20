@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDb, type Db } from "../src/db.js";
+import { gitReadEnvironment } from "../src/git.js";
 import { addListItem, addScanTargets, createList } from "../src/ops.js";
 import { closeLedgerIntent, createLedgerIntent, markDuplicate, reportBug, resolveBug, setBugWork } from "../src/workflow.js";
 import { MAX_FIELD_CHARS } from "../src/util.js";
@@ -63,6 +64,25 @@ function events() {
 }
 
 describe("atomic resolution and advisory work patch", () => {
+  it("pins local commits, rejects invalid revisions atomically and permits external provenance", () => {
+    const env = { ...gitReadEnvironment(), HOME: directory, XDG_CONFIG_HOME: directory, GIT_CONFIG_NOSYSTEM: "1" };
+    const git = (...params: string[]) => execFileSync("git", params, { cwd: directory, env, encoding: "utf8" }).trim();
+    expect(() => resolveBug(db, { ...args(), commit_hash: "HEAD", verify_commit: true }))
+      .toThrowError(expect.objectContaining({ code: "GIT_UNAVAILABLE" }));
+    git("init", "-q");
+    git("add", "app.ts");
+    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "-qm", "Fixture");
+    const hash = git("rev-parse", "HEAD"), before = state();
+    for (const input of ["--help", "00000000", "HEAD~0", git("rev-parse", "HEAD:app.ts")]) {
+      expect(() => resolveBug(db, { ...args(), commit_hash: input, work_patch: { assigned_to: "x" } }))
+        .toThrowError(expect.objectContaining({ code: "INVALID_COMMIT" }));
+    }
+    expect(state()).toEqual(before);
+    expect(resolveBug(db, { ...args(), commit_hash: "HEAD" }).commit_hash).toBe(hash);
+    expect(resolveBug(db, { ...args(), bug_id: report(), commit_hash: hash.slice(0, 9) })).toMatchObject({ commit_hash: hash, revision: 2 });
+    expect(resolveBug(db, { ...args(), bug_id: report(), commit_hash: "a,b", verify_commit: false }).commit_hash).toBe("a,b");
+  });
+
   it("applies canonical work values with the closure in one revision and leaves other records unchanged", () => {
     const unrelatedBug = report();
     setBugWork(db, { ...args(), bug_id: unrelatedBug, assigned_to: "other worker" });

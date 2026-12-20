@@ -304,6 +304,8 @@ describe("evidence, coverage and continuations", () => {
     task("large " + "\u4e00".repeat(3000)); task("large " + "x".repeat(3000));
     expect(() => searchPriorWork(db, { draft: "large" })).toThrowError(expect.objectContaining({ field: "ledger_ids" }));
     expect(() => run({ ledger_ids: [], questions: ["large"] })).toThrow();
+    expect(() => run({ ledger_ids: ["missing-b", a, "missing-a", "missing-b"], questions: ["large"] }))
+      .toThrowError(expect.objectContaining({ code: "LEDGER_NOT_FOUND", extra: { missing_ledger_ids: ["missing-a", "missing-b"] } }));
     expect(() => run({ questions: ["large"], cursor: "bad" })).toThrow();
     expect(() => run({ questions: ["none"], max_bytes: 1 })).toThrowError(expect.objectContaining({ code: "BUDGET_TOO_SMALL" }));
     const exact = Buffer.byteLength(JSON.stringify(run({ questions: ["large"], max_bytes: 9999 })));

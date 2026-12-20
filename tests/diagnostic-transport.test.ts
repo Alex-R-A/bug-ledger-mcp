@@ -319,6 +319,21 @@ describe("diagnostic transport", () => {
     badSink.onmessage?.(request(4)); await expect(badTransport.close()).resolves.toBeUndefined();
   });
 
+  it("separates unsupported discovery probes from other RPC errors and retains bounded SDK paths", async () => {
+    const inner = new FakeTransport(), events: Record<string, unknown>[] = [];
+    const transport = observeTransport(inner, event => events.push(event));
+    for (const [method, code] of [["server/discover", -32601], ["server/discover", -32602], ["other", -32601]] as const) {
+      inner.onmessage?.({ jsonrpc: "2.0", method, id: 12 });
+      await transport.send({ jsonrpc: "2.0", id: 12, error: { code, message: "example" } });
+    }
+    expect(events.map(event => event.event)).toEqual(["discovery_probe", "rpc_error", "rpc_error"]);
+    const text = "MCP error -32602: Input validation error: Invalid arguments for tool example: bad at items[2].content\nbad at a/b\nbad at fields[4]";
+    await transport.send({ jsonrpc: "2.0", id: 13, result: { isError: true, content: [{ type: "text", text }] } });
+    expect(events.at(-1)?.error).toMatchObject({ validation_issues: [
+      { code: "sdk_validation", path: ["items", 2, "content"] }, { code: "sdk_validation", path: ["fields", 4] },
+    ] });
+  });
+
   it("classifies malformed and oversized SDK validation text while retaining its bounded fallback", async () => {
     const inner = new FakeTransport(), events: Record<string, unknown>[] = [];
     const transport = observeTransport(inner, event => events.push(event));
@@ -423,8 +438,10 @@ describe("diagnostic transport", () => {
         ["tool_error", "unexpected"], ["tool_error", "domain"],
       ]);
       expect(events[0]?.error).toEqual({ code: "MCP_INPUT_VALIDATION", validation_stage: "input",
+        validation_issues: [{ code: "sdk_validation", path: ["count"] }],
         message: expect.stringMatching(/Input validation error[\s\S]*expected number, received string at count/) });
       expect(events[1]?.error).toEqual({ code: "MCP_OUTPUT_VALIDATION", validation_stage: "output",
+        validation_issues: [{ code: "sdk_validation", path: ["count"] }],
         message: expect.stringMatching(/Output validation error[\s\S]*expected number, received string at count/) });
       expect(events[2]?.error).toEqual({ message: "unexpected handler failure" });
       expect(events[3]?.error).toEqual(domainPayload);

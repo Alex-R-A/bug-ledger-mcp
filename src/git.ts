@@ -13,6 +13,32 @@ export function gitReadEnvironment(): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Resolve one local commit, without fetching objects or interpreting arbitrary revision expressions. */
+export function resolutionCommit(repoPath: string, value: string, requireGit?: boolean): string {
+  const git = (...args: string[]) => execFileSync("git", ["rev-parse", ...args], {
+    cwd: repoPath, encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...gitReadEnvironment(), LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+  }).trim();
+  try {
+    git("--git-dir");
+  } catch (error) {
+    if (!requireGit && error instanceof Error && "stderr" in error &&
+        String(error.stderr).startsWith("fatal: not a git repository (or any")) return value;
+    throw new LedgerError("Cannot check this ledger's Git repository. Check repo_path or pass verify_commit=false for external references.", {
+      code: "GIT_UNAVAILABLE", field: "commit_hash",
+    });
+  }
+  if (value === "HEAD" || /^[a-f0-9]{4,64}$/i.test(value)) {
+    try {
+      const full = git("--verify", "--end-of-options", value + "^{commit}");
+      if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(full) && (value === "HEAD" || full.startsWith(value.toLowerCase()))) return full;
+    } catch { /* Unknown or ambiguous commit. */ }
+  }
+  throw new LedgerError("Use HEAD or an unambiguous hexadecimal commit ID in this ledger's repository.", {
+    code: "INVALID_COMMIT", field: "commit_hash",
+  });
+}
+
 const TRACKED_LISTING_MAX_BYTES = 512 * 1024 * 1024;
 
 function isOutputOverflow(error: unknown): boolean {

@@ -3,6 +3,13 @@ import { randomBytes } from "node:crypto";
 // Bound pathological stored or returned text without claiming a transport-byte
 // guarantee or a total-record budget.
 export const MAX_FIELD_CHARS = 40_000;
+
+// Link and queue summaries must not repeat the entire task as its title.
+export function itemTitle(content: string) {
+  const first = content.slice(0, 240).split(/[\r\n\u2028\u2029]/, 1)[0];
+  const title = first.replace(/[\uD800-\uDBFF]$/, "");
+  return title === content ? { title } : { title, title_truncated: true as const };
+}
 // Lowercasing can expand accepted input. Allow returned normalized identifiers
 // to be used in filters without increasing the limit on new stored text.
 export const MAX_NORMALIZED_LOOKUP_CHARS = MAX_FIELD_CHARS * 3;

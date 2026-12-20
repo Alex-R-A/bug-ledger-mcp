@@ -1,4 +1,6 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { Readable, Transform, type TransformCallback, Writable } from "node:stream";
 import { preservesJsonNumber } from "./util.js";
 
@@ -120,7 +122,15 @@ export class PrecisionStdioTransport extends StdioServerTransport {
   private readonly precisionInput: PrecisionInput;
   private readonly sourceError: (error: Error) => void;
 
-  constructor(source: Readable = process.stdin, destination: Writable = process.stdout) {
+  private closed = false;
+  private readonly writing = new Set<(error: Error) => void>();
+  private readonly outputError = (error: Error) => {
+    if (!this.closed) this.onerror?.(error);
+    void this.close();
+  };
+  private readonly outputClosed = () => { void this.close(); };
+
+  constructor(source: Readable = process.stdin, private readonly destination: Writable = process.stdout) {
     const input = new PrecisionInput();
     super(input, destination);
     this.source = source; this.precisionInput = input;
@@ -129,12 +139,42 @@ export class PrecisionStdioTransport extends StdioServerTransport {
 
   override async start(): Promise<void> {
     await super.start();
+    this.destination.on("error", this.outputError);
+    this.destination.once("close", this.outputClosed);
     this.source.on("error", this.sourceError);
     this.source.pipe(this.precisionInput);
   }
 
+  // A successful write() return only describes buffering. Wait for the callback
+  // so a failed response is associated with its request and never replayed.
+  override async send(message: JSONRPCMessage): Promise<void> {
+    if (this.closed) throw new Error("Ledger output is closed.");
+    const frame = serializeMessage(message);
+    return new Promise<void>((resolve, reject) => {
+      this.writing.add(reject);
+      try {
+        this.destination.write(frame, error => {
+          this.writing.delete(reject);
+          if (error) reject(error);
+          else resolve();
+          // Node can emit the stream error after the write callback.
+          if (this.closed && !this.writing.size) setImmediate(() => this.destination.off("error", this.outputError));
+        });
+      } catch (error) {
+        this.writing.delete(reject);
+        reject(error);
+      }
+    });
+  }
+
   override async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.destination.off("close", this.outputClosed);
+    if (!this.writing.size || this.destination.closed) this.destination.off("error", this.outputError);
+    for (const reject of this.writing) reject(new Error("Output closed before response delivery. Writes may have committed."));
     this.source.unpipe(this.precisionInput);
+    if (!this.source.listenerCount("data")) this.source.pause();
     this.source.off("error", this.sourceError);
     await super.close();
     this.precisionInput.destroy();

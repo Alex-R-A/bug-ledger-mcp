@@ -133,7 +133,7 @@ try {
     "summarize_ledgers", "search_bugs", "find_cross_ledger_duplicates", "find_similar_to_bug", "find_similar_to_draft", "search_attachments",
     "move_bug", "move_item_across_ledgers", "add_bug_reference", "list_bug_references", "remove_bug_reference", "add_related_link", "list_related_links", "remove_related_link",
     "append_ledger_note", "list_ledger_notes", "set_item_tags", "edit_task", "search_tasks", "search_prior_work", "tag_cloud",
-    "create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item", "list_queue_items",
+    "create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item", "list_queue_items", "get_queue_item",
   ];
   if (attachmentDirectory !== undefined) expectedTools.push("add_attachment_from_file");
   check("exact intent tool set listed",
@@ -254,9 +254,10 @@ try {
     expected_revision: 2,
     actor_id: "fixer-1",
     resolution: "fixed",
-    commit_hash: "deadbeef",
+    commit_hash: "HEAD",
   });
-  check("resolution increments revision", resolved.structuredContent.revision === 3);
+  const fixtureHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: project, env: fixtureEnv, encoding: "utf8" }).trim();
+  check("resolution increments revision", resolved.structuredContent?.revision === 3 && resolved.structuredContent.commit_hash === fixtureHead, resolved);
   const reopened = await call("reopen_bug", {
     ledger_id: ledgerId,
     bug_id: bugId,
@@ -293,7 +294,7 @@ try {
     expected_revision: 4,
     actor_id: "fixer-1",
     resolution: "fixed",
-    commit_hash: "deadbeef2",
+    commit_hash: fixtureHead,
   });
   check("resolution permits sealing", finalized.structuredContent.revision === 5);
   const sealed = await call("close_ledger", { ledger_id: ledgerId });
