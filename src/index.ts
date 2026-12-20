@@ -374,7 +374,7 @@ CHOOSE THE SMALLEST READ
 - list_lists: discover containers. list_items: page one container's direct entries. Set include_data=false to omit stored data payloads. get_list_tree: inspect the hierarchy or one subtree.
 - search_tasks: query task leaves across ledgers. For tasks currently done since a time, use completed_since; the response's total field is the count, so you need not page through the tasks.
 - list_queues: discover FIFO/LIFO queues. list_queue_items: inspect waiting, reserved, parked or finished entries without taking work.
-- search_bugs(changed_since=...): catch up on bugs filed, judged, noted, reassigned, resolved, edited or given attachments since a time, without a saved cursor. list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots.
+- search_bugs(changed_since=...): catch up on bugs filed, judged, noted, reassigned, resolved, edited or given attachments since a time, without a saved cursor. list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots. Resume with after_event_id and omit snapshots with include_values=false. Use search_bugs(commit_hash=...) for an exact saved fix reference.
 - find_overlapping_bugs: same-ledger location-overlap clusters. find_similar_titles: same-ledger title pairs. find_cross_ledger_duplicates: qualified pairs from different ledgers.
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
@@ -460,7 +460,7 @@ READ SIZE AND SOURCE CHECKS
 
 WORK LISTS AND COVERAGE
 - create_list creates a root container. add_list_item defaults to a task; kind=list creates a structural entry plus its child list. content names that child list, data belongs to the item, and child_list_data belongs to the container.
-- Additions append by default; exactly one before_item_id/after_item_id inserts relative to a sibling in the same list. Positions are server-managed.
+- Additions append by default. Use before_item_id or after_item_id for a sibling position. Positions are server-managed. Use expected_ledger_id with request_id to retry add_list_item safely across list moves. Add expected_list_revision to reject intervening edits.
 - list_items defaults status=all and reveals structural entries. pending/done hides nested-list entries and returns only tasks directly in that list, so an empty result does not mean the work below is finished: check counts.remaining or get_list_tree.
 - edit_task changes a pending task's content or data. list_work_history keeps the old values, as data_fields holding only the top-level data keys that changed.
 - mark_list_items_done, reopen_list_items and assign_list_items accept task leaves only. Structural entries have null status/done. assign_lists assigns containers and does not assign their task leaves.
@@ -471,7 +471,7 @@ WORK LISTS AND COVERAGE
 - To remove a list that still has entries, remove each entry first with remove_list_item, including completed tasks, then call remove_list. Nothing is removed recursively; list_work_history keeps a snapshot.
 - add_files tracks existing source paths, absolute or repository-relative. Pass all_tracked=true, optionally with dir, to add every file Git tracks without listing them. Invalid paths are rejected individually; repeated known paths are ignored.
 - mark_files_done changes tracked pending files only. Already-done rows retain original completion and assignee; reset_files clears those values before another scan. Untracked paths must first be added. To have a file scanned again, call reset_files, then mark_files_done after the new scan with a new request_id.
-- list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Coverage is advisory, not an exclusive reservation and not bug/task completion.
+- list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Use mark_files_done(capture_hashes=true) to save file hashes at completion. Later use list_files(status=done,check_files=true) for file_changed. Null means unknown. Coverage is advisory, not an exclusive reservation and not bug/task completion.
 
 QUEUES
 - create_queue selects a fixed fifo (oldest first) or lifo (newest first, also called FILO) mode. Queues belong to one ledger and remain separate from lists and bug/task totals.
@@ -497,7 +497,7 @@ MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
 - Related links are undirected related-to associations, not dependencies, and follow record moves. Query a current endpoint; a surviving endpoint can expose a removed item with available=false.
 - Directed bug references are separate from related links and duplicate assertions. add_bug_reference requires an open source ledger and an existing target, which may be in a closed ledger. It preserves target rows and both bugs' states/revisions, points to the selected report rather than its duplicate root, and records source-side history. Repeating the same direction retains first attribution; the opposite direction is independent.
 - list_bug_references defaults outgoing; incoming/all views are derived discovery and may change while the target bug itself stays unchanged. remove_bug_reference requires its current source and reference_id, with the source ledger open. Both operations follow stable bug identities after moves; list cursors bind matching references and direction while endpoint metadata remains live per page.
-- append_ledger_note stores attributed, timestamped ledger purpose/history without replacing previous notes. list_ledger_notes works on closed ledgers and has a first-note budget exception. Use order=newest for handoffs or include_text=false for an index.
+- append_ledger_note stores attributed, timestamped ledger purpose/history without replacing previous notes. list_ledger_notes works on closed ledgers and has a first-note budget exception. Use query to search note text, order=newest for handoffs or include_text=false for an index.
 - Attachments have exactly one ledger/bug/item owner. Omit both bug_id and item_id for ledger-owned evidence; list_attachments then lists only that owner's metadata. Removed-item attachments remain discoverable by the old item_id.
 - add_attachment accepts optional producer metadata: role, language, entry_ref, input_refs, compatibility and context. Qualified references declare attachment_content or item_field hash domains; record ownership is validated, field existence/hash declarations and compatibility are not verified. expected_context and metadata.context must match the destination at creation; they grant no execution permission.
 - Producer role, language and compatibility labels each allow at most 128 UTF-16 code units. Put longer compatibility explanations in attachment content. read_attachment selects content by attachment_id alone. Obtain it from either attachment upload method, list_attachments or search_attachments.
@@ -1352,12 +1352,13 @@ server.registerTool("add_files", {
 }, (args) => run(() => addScanTargets(db, args)));
 
 server.registerTool("mark_files_done", {
-  description: "Record completion of tracked audit files, optionally naming the responsible agent. Pass each path as it was given to add_files. Already-done files retain their original completion and assignee; reset before redispatch. Unknown paths are returned in not_tracked. Supply request_id to recover an uncertain completion without reapplying it after a later reset; use a new ID for a new scan.",
+  description: "Record completion of tracked audit files, optionally naming the responsible agent. Use capture_hashes=true to detect later file changes. Pass each path as it was given to add_files. Already-done files retain their original completion and assignee; reset before redispatch. Unknown paths are returned in not_tracked. Supply request_id to recover an uncertain completion without reapplying it after a later reset; use a new ID for a new scan.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
     actor_id: actor,
     assigned_to: nonBlank.optional().describe("Name of the agent the files were dispatched to."),
+    capture_hashes: z.boolean().optional().describe("Default false. Save SHA-256 for newly completed files only. Reads raw files up to 16 MiB each. If any pending file cannot be hashed, the batch fails."),
     request_id: writeRequestId.optional().describe("Optional retry ID scoped to this ledger and mark_files_done. Reuse the same actor and exact arguments to recover the original result after an uncertain response. Use a new ID for a new scan. Without an ID, a delayed retry can undo a later reset."),
   }),
   outputSchema: z.strictObject({
@@ -1385,12 +1386,13 @@ server.registerTool("reset_files", {
 }, (args) => run(() => resetScanFiles(db, args)));
 
 server.registerTool("list_files", {
-  description: "Find tracked scan files by completion, directory or assignee. Returns filtered results alongside whole-ledger coverage counts. CURSOR_STALE means matching metadata changed; restart without a cursor.",
+  description: "Find tracked scan files by completion, directory or assignee. Use status=done and check_files=true to see which files changed after scanning. Returns filtered results alongside whole-ledger coverage counts. CURSOR_STALE means matching metadata changed; restart without a cursor.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     status: lenientEnum(["pending", "done", "all"]).optional().describe("Default pending."),
     dir: nonBlank.optional().describe("Restrict to files under this directory, recursively."),
     assigned_to: nonBlank.optional().describe("Restrict to files dispatched to this agent."),
+    check_files: z.boolean().optional().describe("Default false. Compare the current files on this page with hashes saved by mark_files_done. Leaves coverage unchanged."),
     limit: z.number().int().min(1).max(500).optional(),
     cursor: cursorInput.optional(),
   }),
@@ -1409,6 +1411,9 @@ server.registerTool("list_files", {
       done_at: z.string().nullable(),
       done_by: z.string().nullable(),
       assigned_to: z.string().nullable(),
+      scanned_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+      current_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+      file_changed: z.boolean().nullable().optional().describe("True if the bytes differ. Null if the scan has no saved hash or the current file cannot be checked."),
     })),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
@@ -1550,8 +1555,14 @@ server.registerTool("create_list", {
 }, (args) => run(() => createList(db, args)));
 
 server.registerTool("add_list_item", {
-  description: "Add a task or a structural item owning a nested list. Defaults to a task and appends unless a before/after sibling anchor is supplied. Tags belong only to task leaves.",
-  inputSchema: z.strictObject({ list_id:storedWorkId,kind:lenientEnum(["task","list"]).optional().describe("Default task. list creates a structural item and its child list."),content:nonBlank.describe("Task instructions, or the new child-list name for kind=list."),data:boundedJson.optional().describe("JSON metadata on this item. Send exact numbers that cannot be retained, including large integers and negative zero, as strings. Use child_list_data for child-list metadata."),child_list_data:boundedJson.optional().describe("JSON metadata on the new child list; accepted only for kind=list. Send exact numbers that cannot be retained, including large integers and negative zero, as strings."),tags:z.array(tag).optional().describe("Task tags after normalization must serialize to at most 40000 UTF-16 units, including JSON punctuation."),actor_id:actor,assigned_to:nonBlank.optional().describe("Task-leaf assignee, or child-list assignee for kind=list. Advisory; it does not reserve work."),before_item_id:storedWorkId.optional(),after_item_id:storedWorkId.optional() }),
+  description: "Add a task or a structural item owning a nested list. Defaults to a task and appends unless a before/after sibling anchor is supplied. Tags belong only to task leaves. To retry safely, send request_id with expected_ledger_id. Otherwise resending creates a second item.",
+  inputSchema: z.strictObject({
+    request_id:writeRequestId.optional().describe("Reuse the original key, ledger and arguments after a lost reply, even after a move."),
+    expected_ledger_id:nonBlank.optional().describe("Reject an insert if the list belongs to another ledger. Required with request_id."),
+    expected_list_revision:expectedRevision.optional().describe("Optional list.revision from list_items. Reject a new insert if the list changed."),
+    list_id:storedWorkId,kind:lenientEnum(["task","list"]).optional().describe("Default task. list creates a structural item and its child list."),content:nonBlank.describe("Task instructions, or the new child-list name for kind=list."),data:boundedJson.optional().describe("JSON metadata on this item. Send exact numbers that cannot be retained, including large integers and negative zero, as strings. Use child_list_data for child-list metadata."),child_list_data:boundedJson.optional().describe("JSON metadata on the new child list; accepted only for kind=list. Send exact numbers that cannot be retained, including large integers and negative zero, as strings."),tags:z.array(tag).optional().describe("Task tags after normalization must serialize to at most 40000 UTF-16 units, including JSON punctuation."),actor_id:actor,assigned_to:nonBlank.optional().describe("Task-leaf assignee, or child-list assignee for kind=list. Advisory; it does not reserve work."),before_item_id:storedWorkId.optional(),after_item_id:storedWorkId.optional() })
+    .refine(args => args.request_id === undefined || args.expected_ledger_id !== undefined,
+      { path: ["expected_ledger_id"], message: "Supply the original expected_ledger_id with request_id." }),
   outputSchema: z.strictObject({ item_id: z.string(), child_list_id: z.string().nullable() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => addListItem(db, args)));
@@ -1673,9 +1684,11 @@ server.registerTool("get_list_tree", {
 },(args)=>run(()=>getListTree(db,args)));
 
 server.registerTool("list_work_history", {
-  description:"Inspect attributed list/item changes and removal snapshots. An item filter follows history across ledger moves; otherwise results are ledger-scoped. For a moved child list, query list_id in its source and destination ledgers to see transfer events. Supply a ledger where an item has current or historical membership.",
-  inputSchema:z.strictObject({ledger_id:nonBlank.describe("Ledger context. An item_id filter follows that item's history across moves from a ledger where it has current or historical membership."),list_id:storedWorkId.optional(),item_id:storedWorkId.optional(),limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional()}),
-  outputSchema:z.strictObject({returned:z.number().int().min(0),next_cursor:z.string().nullable(),events:z.array(z.strictObject({event_id:z.string().regex(/^(0|-?[1-9][0-9]*)$/),ledger_id:z.string(),list_id:z.string().nullable(),related_list_id:z.string().nullable(),subject_kind:z.enum(["list","item"]),subject_id:z.string(),actor_id:z.string(),event_type:z.string(),old_value:z.unknown().nullable(),new_value:z.unknown().nullable(),created_at:z.string()})).describe("Recorded historical ledger/list addresses and before/after snapshots; these need not describe current ownership.")}),
+  description:"Inspect attributed list/item changes and removal snapshots. To resume after the last page, pass its last event_id as after_event_id. Set include_values=false for metadata only. An item filter follows history across ledger moves; otherwise results are ledger-scoped. For a moved child list, query list_id in its source and destination ledgers to see transfer events. Supply a ledger where an item has current or historical membership.",
+  inputSchema:z.strictObject({ledger_id:nonBlank.describe("Ledger context. An item_id filter follows that item's history across moves from a ledger where it has current or historical membership."),list_id:storedWorkId.optional(),item_id:storedWorkId.optional(),limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
+    after_event_id:z.string().max(20).regex(/^(0|-?[1-9][0-9]*)$/).optional().describe("Exclusive. Copy the last event_id as a string. For subsequent pages replace after_event_id with cursor."),
+    include_values:z.boolean().optional().describe("Default true. False skips old_value and new_value, including large snapshots.") }),
+  outputSchema:z.strictObject({returned:z.number().int().min(0),next_cursor:z.string().nullable(),events:z.array(z.strictObject({event_id:z.string().regex(/^(0|-?[1-9][0-9]*)$/),ledger_id:z.string(),list_id:z.string().nullable(),related_list_id:z.string().nullable(),subject_kind:z.enum(["list","item"]),subject_id:z.string(),actor_id:z.string(),event_type:z.string(),old_value:z.unknown().nullable().optional(),new_value:z.unknown().nullable().optional(),created_at:z.string()})).describe("Recorded historical ledger/list addresses and before/after snapshots; these need not describe current ownership.")}),
   annotations:{readOnlyHint:true,openWorldHint:false},
 },(args)=>run(()=>listWorkHistory(db,args)));
 
@@ -1848,6 +1861,7 @@ server.registerTool("search_bugs", {
     query: nonBlank.optional().describe("Case-insensitive literal text in bug prose or appended notes, with leading/trailing query whitespace trimmed. Unicode lowercase treats both Greek sigma forms alike; full Unicode case folding is not applied. Default substring matching; whole_word=true adds word boundaries. Attachment contents are not searched."),
     queries: z.array(nonBlank).min(1).max(MAX_SEARCH_QUERIES).optional().describe(`1 to ${MAX_SEARCH_QUERIES} search terms, each matched like query. Returns bugs containing any of them: matched_queries on each bug names the terms it contains, and query_totals gives the number of bugs per term. Use instead of query.`),
     whole_word: z.boolean().optional().describe("Default false. True requires query or queries and excludes matches adjacent to Unicode letters, numbers, combining marks or connector punctuation, including underscore. No stemming or semantic matching."),
+    commit_hash: nonBlank.optional().describe("Exact stored fix reference, including case. Use the full hash for Git-verified fixes. No prefix expansion or matches in notes."),
     reporter_actor: nonBlank.optional().describe("Exact literal reporter actor label, including case and surrounding spaces. Omit for all reporters; this filters both summary and compact views."),
     status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
     file: nonBlank.optional().describe("Absolute file path or file URL; matches primary or additional recorded locations. Within each ledger, a recorded path takes precedence over its current symlink target."), dir: nonBlank.optional().describe("Absolute directory path or file URL; includes recorded files in descendant directories."),
@@ -2064,8 +2078,9 @@ server.registerTool("append_ledger_note", {
 }, (args) => run(() => appendLedgerNote(db, args)));
 
 server.registerTool("list_ledger_notes", {
-  description: "Read ledger notes, including on closed ledgers. Default oldest first. Use order=newest and limit=1 for the latest note or include_text=false for an index. limit and a soft character budget bound results. CURSOR_STALE or CURSOR_MISMATCH requires restarting for the same ledger.",
+  description: "Read ledger notes, including on closed ledgers. Use query to search note text. Default oldest first. Use order=newest and limit=1 for the latest note or include_text=false for an index. limit and a soft character budget bound results. CURSOR_STALE or CURSOR_MISMATCH requires restarting for the same ledger.",
   inputSchema: z.strictObject({ ledger_id:nonBlank,cursor:cursorInput.optional(),limit:z.number().int().min(1).max(500).optional(),
+    query:nonBlank.optional().describe("Case-insensitive literal substring of note text, even with include_text=false. Keep it unchanged when paging."),
     order:lenientEnum(["oldest","newest"]).optional().describe("Default oldest. Keep the same order when paging."),
     include_text:z.boolean().optional().describe("Default true. False returns note IDs, authors and timestamps without text."),
     max_chars:z.number().int().min(1).max(MAX_FIELD_CHARS).optional().describe("Default 40000; range 1..40000 UTF-16 units. Soft budget over serialized note records only. The first note may exceed it; wrappers and transport are excluded.") }),

@@ -1963,6 +1963,8 @@ interface CloseBugArgs extends ForceOpts {
   actor_id: string;
 }
 
+const RESOLUTION_SUPPLEMENT = "Added metadata to an existing resolution.";
+
 export function closeBug(db: Db, args: CloseBugArgs) {
   requireWorkActor(args.actor_id);
   requireRawText(args, ["actor_id", "commit_hash", "resolution_reason", "reason"]);
@@ -2032,11 +2034,13 @@ export function closeBug(db: Db, args: CloseBugArgs) {
     if (bug.resolution !== r) {
       logEdit(db, ledger.id, seq, args.actor_id, "resolution", bug.resolution, r, args);
     }
+    // Initial closure and a separate metadata write can share an actor and timestamp.
+    const audit = sameDisposition && args.reason === undefined ? { ...args, reason: RESOLUTION_SUPPLEMENT } : args;
     if (newHash !== bug.commit_hash) {
-      logEdit(db, ledger.id, seq, args.actor_id, "commit_hash", bug.commit_hash, newHash, args);
+      logEdit(db, ledger.id, seq, args.actor_id, "commit_hash", bug.commit_hash, newHash, audit);
     }
     if (newReason !== bug.resolution_reason) {
-      logEdit(db, ledger.id, seq, args.actor_id, "resolution_reason", bug.resolution_reason, newReason, args);
+      logEdit(db, ledger.id, seq, args.actor_id, "resolution_reason", bug.resolution_reason, newReason, audit);
     }
     for (const [field, value] of [["resolver_actor", resolverActor], ["resolved_at", resolvedAt]] as const) {
       if (bug[field] != null && bug[field] !== value) logEdit(db, ledger.id, seq, args.actor_id, field, bug[field], value, args);
@@ -2505,7 +2509,15 @@ export function addScanTargets(db: Db, args: { ledger_id: string; paths?: string
     ...(args.all_tracked ? { rejected: rejected.slice(0, MAX_REPORTED_REJECTIONS), rejected_total: rejected.length } : { rejected }) };
 }
 
-export function markFilesScanned(db: Db, args: { ledger_id: string; paths: string[]; actor_id: string; assigned_to?: string; request_id?: string }) {
+// Like queue results, these are optional records. Opening a database or reading
+// coverage never changes its schema. A new completion never overwrites an old hash.
+function hasScanFingerprints(db: Db): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_scan_fingerprints'").get();
+}
+
+export function markFilesScanned(db: Db, args: {
+  ledger_id: string; paths: string[]; actor_id: string; assigned_to?: string; request_id?: string; capture_hashes?: boolean;
+}) {
   requireNonEmptyPaths(args.paths);
   requireWorkActor(args.actor_id);
   requireRawText(args, ["assigned_to"]);
@@ -2513,11 +2525,22 @@ export function markFilesScanned(db: Db, args: { ledger_id: string; paths: strin
     throw new LedgerError("assigned_to must be non-empty when provided.");
   }
   const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "mark_files_done", actor_id: args.actor_id,
-    request_id: args.request_id, payload: { paths: args.paths, assigned_to: args.assigned_to } });
+    request_id: args.request_id, payload: { paths: args.paths, assigned_to: args.assigned_to, capture_hashes: args.capture_hashes || undefined } });
   const previous = lookupWriteReceipt<{ marked_done: number; already_done: number; remaining: number; not_tracked: string[] }>(db, request);
   if (previous !== undefined) return previous;
   const ledger = requireOpenLedger(db, args.ledger_id, {});
   const paths = resolveScanPaths(ledger.repo_path, args.paths);
+  // Capture only tracked, pending paths before taking the write lock. Recheck
+  // the selected keys in the transaction, including exact-path alias precedence.
+  const hashes = new Map<string, string>();
+  if (args.capture_hashes) {
+    const pending = db.prepare("SELECT 1 FROM scan_targets WHERE ledger_id=? AND path=? AND done_at IS NULL");
+    for (const rel of selectScanPaths(db, ledger.id, paths)) {
+      if (!pending.get(ledger.id, rel)) continue;
+      const hash = getCurrentFileHash(ledger.repo_path, rel);
+      if (hash) hashes.set(rel, hash);
+    }
+  }
   const at = nowIso();
   const assignedTo = args.assigned_to?.trim() ?? null;
   return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
@@ -2526,6 +2549,18 @@ export function markFilesScanned(db: Db, args: { ledger_id: string; paths: strin
     requireOpenLedger(db, args.ledger_id, {});
     const rels = selectScanPaths(db, ledger.id, paths);
     const cur = db.prepare("SELECT done_at FROM scan_targets WHERE ledger_id = ? AND path = ?");
+    let saveHash: Statement | undefined;
+    if (hashes.size || hasScanFingerprints(db)) {
+      if (hashes.size) db.exec(`CREATE TABLE IF NOT EXISTS ledger_scan_fingerprints (
+        id INTEGER PRIMARY KEY, ledger_id TEXT NOT NULL, path TEXT NOT NULL,
+        done_at TEXT NOT NULL, done_by TEXT NOT NULL, sha256 TEXT);
+        CREATE INDEX IF NOT EXISTS idx_ledger_scan_fingerprints ON ledger_scan_fingerprints(ledger_id,path,done_at,done_by,id)`);
+      // A reset and an unverified rescan can have the same actor and millisecond.
+      // In that case append an unknown baseline so the first hash cannot leak forward.
+      saveHash = db.prepare(`INSERT INTO ledger_scan_fingerprints(ledger_id,path,done_at,done_by,sha256)
+        SELECT @ledger,@path,@at,@actor,@hash WHERE @hash IS NOT NULL OR EXISTS
+          (SELECT 1 FROM ledger_scan_fingerprints WHERE ledger_id=@ledger AND path=@path AND done_at=@at AND done_by=@actor)`);
+    }
     // Update already-tracked rows only. An untracked path is reported in not_tracked,
     // never inserted, so a nonexistent or hallucinated file cannot be marked done and
     // inflate coverage; add_files owns inventory creation (with existence validation).
@@ -2542,8 +2577,14 @@ export function markFilesScanned(db: Db, args: { ledger_id: string; paths: strin
       // and assigned_to instead of overwriting attribution on a retry. To re-dispatch a
       // file (e.g. after an agent fails), reset_files clears it first, then mark again.
       if (row.done_at != null) { alreadyDone += 1; continue; }
+      const hash = hashes.get(rel) ?? null;
+      if (args.capture_hashes && !hash) {
+        throw new LedgerError("Cannot fingerprint this pending file. Check the tracked path and file size, then retry. No files were marked done.",
+          { code: "FILE_HASH_UNAVAILABLE", field: "paths", retry: "after_refresh", extra: { path: rel } });
+      }
       markedDone += 1;
       upd.run(at, args.actor_id, assignedTo, ledger.id, rel);
+      saveHash?.run({ ledger: ledger.id, path: rel, at, actor: args.actor_id, hash });
     }
     return { marked_done: markedDone, already_done: alreadyDone, remaining: pendingScanCount(db, ledger.id), not_tracked: notTracked };
   }));
@@ -2573,7 +2614,7 @@ export function resetScanFiles(db: Db, args: { ledger_id: string; paths: string[
 }
 
 export function listScanTargets(db: Db, args: {
-  ledger_id: string; status?: string; dir?: string; assigned_to?: string; cursor?: string; limit?: number;
+  ledger_id: string; status?: string; dir?: string; assigned_to?: string; cursor?: string; limit?: number; check_files?: boolean;
 }) {
   const status = args.status ? parseEnum(args.status, ["pending", "done", "all"], "status") : "pending";
   // Existing directory aliases require filesystem canonicalization. Resolve them
@@ -2582,7 +2623,7 @@ export function listScanTargets(db: Db, args: {
     ? undefined
     : normalizeDirFilter(getLedger(db, args.ledger_id).repo_path, args.dir);
 
-  return readSnapshot(db, () => {
+  const { repo, ...result } = readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
 
     // Global coverage summary, independent of the status/dir/assigned_to filter.
@@ -2644,7 +2685,10 @@ export function listScanTargets(db: Db, args: {
       ? encodeScanCursor({ version: 1, ledger_id: ledger.id, scope, after_path: page[page.length - 1].path, fingerprint })
       : null;
 
+    const baseline = args.check_files && hasScanFingerprints(db) ? db.prepare(`SELECT sha256 FROM ledger_scan_fingerprints
+      WHERE ledger_id=? AND path=? AND done_at=? AND done_by=? ORDER BY id DESC LIMIT 1`).pluck() : undefined;
     return {
+      repo: ledger.repo_path,
       total,
       returned: page.length,
       next_cursor: nextCursor,
@@ -2655,9 +2699,17 @@ export function listScanTargets(db: Db, args: {
         done_at: r.done_at,
         done_by: r.done_by,
         assigned_to: r.assigned_to,
+        ...(args.check_files ? { scanned_file_sha256: (baseline?.get(ledger.id, r.path, r.done_at, r.done_by) ?? null) as string | null } : {}),
       })),
     };
   });
+  // Current-file I/O is page-local and outside the SQLite snapshot.
+  if (!args.check_files) return result;
+  return { ...result, files: result.files.map(file => {
+    const current = getCurrentFileHash(repo, file.path);
+    return { ...file, current_file_sha256: current,
+      file_changed: file.scanned_file_sha256 == null || current == null ? null : file.scanned_file_sha256 !== current };
+  }) };
 }
 
 // ---------- ordered work lists ----------
@@ -3108,6 +3160,7 @@ export function addListItem(db: Db, args: {
   list_id: string; kind?: string; content: string; data?: unknown; child_list_data?: unknown;
   actor_id: string; assigned_to?: string; before_item_id?: string; after_item_id?: string;
   tags?: string[];
+  request_id?: string; expected_ledger_id?: string; expected_list_revision?: number;
 }) {
   if (!args.content?.trim() || !args.actor_id?.trim()) throw new LedgerError("content and actor_id are required.");
   requireWorkActor(args.actor_id);
@@ -3121,10 +3174,25 @@ export function addListItem(db: Db, args: {
   const tags = canonicalTags(args.tags ?? []);
   const encodedTags = JSON.stringify(tags);
   if (encodedTags.length > MAX_FIELD_CHARS) throw new LedgerError("Serialized tags exceed the field limit.", { code: "INVALID_TAG", field: "tags" });
-  const id = workId("I");
-  let childListId: string | null = null;
-  immediateTx(db, () => {
-    const list = getList(db, args.list_id); requireOpenLedger(db, list.ledger_id, {});
+  const { request_id, expected_ledger_id, actor_id, ...payload } = args;
+  if (request_id !== undefined && !expected_ledger_id) {
+    throw new LedgerError("Supply the original expected_ledger_id with request_id so retries follow the original write even if the list moves.",
+      { code: "INVALID_EXPECTATION", field: "expected_ledger_id" });
+  }
+  const request = prepareWriteRequest({ ledger_id: expected_ledger_id ?? "", operation: "add_list_item", actor_id, request_id, payload });
+  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    const list = getList(db, args.list_id);
+    if (expected_ledger_id !== undefined && list.ledger_id !== expected_ledger_id) {
+      throw new LedgerError("The list belongs to another ledger. Check list_lists before adding work.",
+        { code: "LIST_MOVED", field: "expected_ledger_id", retry: "after_refresh", extra: { current_ledger_id: list.ledger_id } });
+    }
+    if (args.expected_list_revision !== undefined && list.revision !== args.expected_list_revision) {
+      throw new LedgerError("The list changed. Read list_items before adding work.",
+        { code: "REVISION_CONFLICT", field: "expected_list_revision", retry: "after_refresh", extra: { current_revision: list.revision } });
+    }
+    requireOpenLedger(db, list.ledger_id, {});
+    const id = workId("I");
+    let childListId: string | null = null;
     const { ids, positions } = itemOrder(db, list.id);
     let insertAt = ids.length;
     const anchor = args.before_item_id ?? args.after_item_id;
@@ -3167,8 +3235,8 @@ export function addListItem(db: Db, args: {
       actor_id:args.actor_id,event_type:"created",new_value:itemSnapshot(item),at});
     if (childListId) recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:childListId,subject_kind:"list",subject_id:childListId,
       actor_id:args.actor_id,event_type:"created",new_value:listSnapshot(getList(db,childListId)),at});
-  });
-  return { item_id: id, child_list_id: childListId };
+    return { item_id: id, child_list_id: childListId };
+  }));
 }
 
 export function moveListItem(db: Db, args: {
@@ -3663,20 +3731,30 @@ export function listItems(db: Db, args: { list_id: string; status?: string; limi
       child_counts:r.child_list_id !== null ? taskCounts(db,r.child_list_id):null}))};});
 }
 
-export function listWorkHistory(db:Db,args:{ledger_id:string;list_id?:string;item_id?:string;limit?:number;cursor?:string}){
+export function listWorkHistory(db: Db, args: {
+  ledger_id: string; list_id?: string; item_id?: string; limit?: number; cursor?: string;
+  after_event_id?: string; include_values?: boolean;
+}) {
   return readSnapshot(db,()=>{
   getLedger(db,args.ledger_id);const scope=JSON.stringify({ledger_id:args.ledger_id,list_id:args.list_id??null,item_id:args.item_id??null});
-  let afterId:bigint|undefined;if(args.cursor!==undefined){const c=decodeWorkCursor(args.cursor,"list_work_history");
+  let after = args.after_event_id;
+  if (args.cursor !== undefined) {
+    if (after !== undefined) throw new LedgerError("Pass cursor or after_event_id, not both.", { code: "INVALID_FILTER", field: "after_event_id" });
+    const c=decodeWorkCursor(args.cursor,"list_work_history");
     if(c.scope!==scope)throw new LedgerError("The history cursor does not match these filters.",
       {code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
-    if(!/^(0|-?[1-9][0-9]{0,18})$/.test(c.after)||BigInt(c.after)>9223372036854775807n||BigInt(c.after)<-9223372036854775808n) {
-      throw new LedgerError("Invalid list_work_history cursor. Restart without a cursor.",
-        {code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
-    }
-    afterId=BigInt(c.after);
+    after = c.after;
   }
   const where:string[]=[];const params:unknown[]=[];
-  if(afterId!==undefined){where.push("id>?");params.push(afterId);}
+  if (after !== undefined) {
+    if (typeof after !== "string" || !/^(0|-?[1-9][0-9]{0,18})$/.test(after) || BigInt(after) > 9223372036854775807n || BigInt(after) < -9223372036854775808n) {
+      if (args.cursor !== undefined) throw new LedgerError("Invalid list_work_history cursor. Restart without a cursor.",
+        {code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+      throw new LedgerError("Copy event_id as a signed 64-bit decimal string.", { code: "INVALID_FILTER", field: "after_event_id" });
+    }
+    where.push("id>?");
+    params.push(BigInt(after));
+  }
   if (args.item_id !== undefined) {
     const historical = db.prepare("SELECT 1 FROM work_events WHERE ledger_id=? AND subject_kind='item' AND subject_id=? LIMIT 1").get(args.ledger_id,args.item_id);
     const current = db.prepare("SELECT 1 FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=? AND l.ledger_id=?").get(args.item_id,args.ledger_id);
@@ -3684,12 +3762,15 @@ export function listWorkHistory(db:Db,args:{ledger_id:string;list_id?:string;ite
   } else { where.push("ledger_id=?"); params.push(args.ledger_id); }
   if(args.list_id !== undefined){where.push("(list_id=? OR related_list_id=?)");params.push(args.list_id,args.list_id);}if(args.item_id !== undefined){where.push("subject_kind='item' AND subject_id=?");params.push(args.item_id);}
   const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);params.push(limit+1);
-  const rows=db.prepare(`SELECT * FROM work_events WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`).safeIntegers(true).all(...params) as {id:bigint;ledger_id:string;list_id:string|null;related_list_id:string|null;subject_kind:string;subject_id:string;actor_id:string;event_type:string;old_value_json:string|null;new_value_json:string|null;created_at:string}[];
+  const values = args.include_values === false ? "" : ",old_value_json,new_value_json";
+  const rows=db.prepare(`SELECT id,ledger_id,list_id,related_list_id,subject_kind,subject_id,actor_id,event_type,created_at${values}
+    FROM work_events WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`).safeIntegers(true).all(...params) as {id:bigint;ledger_id:string;list_id:string|null;related_list_id:string|null;subject_kind:string;subject_id:string;actor_id:string;event_type:string;old_value_json:string|null;new_value_json:string|null;created_at:string}[];
   const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
   return{returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:String(last.id)}):null,events:page.map(r=>{
     const identity={event_id:r.id.toString(),ledger_id:r.ledger_id,list_id:r.list_id,...(r.subject_kind==="item"?{item_id:r.subject_id}:{})};
     return {event_id:r.id.toString(),ledger_id:r.ledger_id,list_id:r.list_id,related_list_id:r.related_list_id,subject_kind:r.subject_kind,subject_id:r.subject_id,actor_id:r.actor_id,event_type:r.event_type,
-      old_value:parseOptionalJson(r.old_value_json,"old_value",identity),new_value:parseOptionalJson(r.new_value_json,"new_value",identity),created_at:r.created_at};
+      ...(args.include_values === false ? {} : { old_value:parseOptionalJson(r.old_value_json,"old_value",identity),
+        new_value:parseOptionalJson(r.new_value_json,"new_value",identity) }),created_at:r.created_at};
   })};});
 }
 
@@ -4389,6 +4470,7 @@ export interface BugSearchArgs {
   ledger_ids?: string[];
   project_key?: string;
   bug_id?: string;
+  commit_hash?: string;
   query?: string;
   queries?: string[];
   status?: "open" | "closed" | "all";
@@ -4448,14 +4530,14 @@ function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
   // the clears on reopen. Use audit order to distinguish those even at tied times.
   const corrected = new Set<string>(), reopened = new Set<string>();
   for (const row of db.prepare(`SELECT e.ledger_id,e.bug_seq AS seq,e.at,e.field AS kind,${millis("at", "e")} AS millis,
-      e.forced, CASE WHEN e.field='resolution' THEN e.new_value END AS disposition
+      (e.forced OR e.reason=?) AS edited, CASE WHEN e.field='resolution' THEN e.new_value END AS disposition
     FROM edit_log e WHERE e.field<>'created' AND ${millis("at", "e")}>=? ORDER BY e.${editLogRowid(db)}`)
-    .iterate(bound) as IterableIterator<Row & { forced: number; disposition: string | null }>) {
+    .iterate(RESOLUTION_SUPPLEMENT, bound) as IterableIterator<Row & { edited: number | null; disposition: string | null }>) {
     const key = `${row.ledger_id}/${row.seq}`;
     if (row.kind === "resolution") {
       if (row.disposition === "open") reopened.add(key);
       else reopened.delete(key);
-    } else if (row.forced && (row.kind === "commit_hash" || row.kind === "resolution_reason") && !reopened.has(key)) {
+    } else if (row.edited && (row.kind === "commit_hash" || row.kind === "resolution_reason") && !reopened.has(key)) {
       corrected.add(key);
     }
     add(row, CHANGE_OF_FIELD[row.kind] ?? "report_edited");
@@ -4496,6 +4578,12 @@ export function normalizeBugSearch(args: BugSearchArgs) {
   }
   if (args.whole_word === true && args.query === undefined && args.queries === undefined) {
     throw new LedgerError("whole_word requires query or queries.", { code: "INVALID_FILTER", field: "whole_word" });
+  }
+  if (args.commit_hash !== undefined) {
+    if (typeof args.commit_hash !== "string" || !args.commit_hash.trim() || args.commit_hash.length > MAX_FIELD_CHARS) {
+      throw new LedgerError("Use the exact stored commit reference.", { code: "INVALID_FILTER", field: "commit_hash" });
+    }
+    assertWellFormedText(args.commit_hash, "commit_hash");
   }
   if (args.reporter_actor !== undefined && (typeof args.reporter_actor !== "string" || !args.reporter_actor.trim())) {
     throw new LedgerError("reporter_actor must be a non-empty actor label.", { code: "INVALID_FILTER", field: "reporter_actor" });
@@ -4560,6 +4648,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     ...(args.actionable_only === undefined ? {} : { actionable_only: args.actionable_only }),
     ...(args.whole_word === true ? { whole_word: true } : {}),
     ...(args.reporter_actor === undefined ? {} : { reporter_actor: args.reporter_actor }),
+    ...(args.commit_hash === undefined ? {} : { commit_hash: args.commit_hash }),
     ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
   // A single query and a list share one path: a bug matches when any term occurs.
   const terms = queries ?? (query === undefined ? undefined : [query]);
@@ -4579,6 +4668,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     if (confidence !== undefined) { where.push("b.confidence=?"); params.push(confidence); }
     if (verdict !== undefined) { where.push("b.verdict=?"); params.push(verdict); }
     if (args.reporter_actor !== undefined) { where.push("b.reporter_actor COLLATE BINARY=?"); params.push(args.reporter_actor); }
+    if (args.commit_hash !== undefined) { where.push("b.commit_hash COLLATE BINARY=?"); params.push(args.commit_hash); }
     if (args.actionable_only === true) where.push("b.resolution='open' AND b.verdict!='refuted' AND b.duplicate_of_uid IS NULL");
     if (status === "open") where.push("b.resolution='open'");
     if (status === "closed" || resolvedSince !== undefined) where.push("b.resolution!='open'");

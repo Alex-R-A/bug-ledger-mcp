@@ -170,6 +170,11 @@ false to record an external reference without checking it. The same rules apply
 to a new `changes.commit_hash` in `correct_bug`. Put `verify_commit` at the top
 level. Ledger only checks a commit when you supply a new reference.
 
+To find every bug fixed by a particular commit, pass `commit_hash` to
+`search_bugs`. It matches the exact stored value, including case, across the
+selected ledgers. Use the full ID for Git-verified commits. A short historical
+reference matches only its stored spelling. Use `query` for mentions in prose.
+
 The combined summary's **open** count includes those unresolved refuted and
 duplicate reports. Use **actionable open** for remaining bug work: open reports
 that are neither refuted nor duplicates. This includes reports still pending
@@ -191,6 +196,9 @@ To catch evidence and corrections, use `search_bugs` with `changed_since`.
 The cutoff is inclusive. Both summary and compact results report
 `attachment_added` for uploads to the bug itself. A later commit correction
 appears as `resolution_edited` even if the same window includes `resolved`.
+This includes adding a missing commit or reason with a later `resolve_bug`.
+Older releases did not distinguish that second write from the initial closure,
+so older history can still show only `resolved`.
 
 Use `ledger_summary` for a ledger's severity totals instead of reading every
 report. A reporter-filtered compact search can provide current severity and
@@ -276,6 +284,13 @@ For stored-only bug reads, use `get_bugs` with both `include_excerpts:false` and
 excerpts alone still permits current-file reads and hashes. Work-list reads
 support `include_data:false` to omit their structured data payloads.
 
+To monitor tasks, save the last `event_id` from `list_work_history` as a
+string. Pass it back as `after_event_id` to read strictly later events with
+the same filters, including completions followed by reopening. If you receive a
+`next_cursor`, use it as `cursor` instead of `after_event_id` until the last
+page. Keep your saved ID when a poll is empty. Set `include_values:false`
+to skip reading and returning the before and after snapshots.
+
 Both `list_items` and `search_tasks` accept `include_resolution:false` to omit
 completion bodies independently of `include_data`. To guard a batch update,
 request `include_list_revision:true` in `search_tasks`. Copy each task's
@@ -291,6 +306,23 @@ A task that cannot fit on its own is returned as an explicit identity stub with
 chunks. Continue with `next_cursor`; a budget too small even for an identity and
 continuation returns `BUDGET_TOO_SMALL`. The surrounding MCP message is excluded
 from this limit.
+
+### Checking file coverage after edits
+
+Set `capture_hashes:true` on `mark_files_done` to save a SHA-256 fingerprint
+of each newly completed file. Ledger reads the bytes at completion time, which
+can differ from what the worker saw earlier. If a pending file cannot be read
+or exceeds 16 MiB, the whole batch fails. Already completed files retain
+their original attribution and baseline. A retry with the same `request_id`
+and arguments returns the saved result without reading the files again.
+
+Page through `list_files` with `status:"done"` and `check_files:true`.
+Compare `scanned_file_sha256` with `current_file_sha256`, or use `file_changed`.
+True means the bytes differ. Null means the original or current hash is
+unavailable. Each page checks the current files independently. Neither checking
+nor re-adding a tracked path resets coverage. Both options default to false.
+The first fingerprinted completion creates an optional table in the Ledger
+database. Earlier completions are never backfilled.
 
 ### Find prior decisions before assigning work
 
@@ -371,7 +403,9 @@ response without that ID.
 
 For the latest ledger handoff, call `list_ledger_notes` with `order:"newest"`
 and `limit:1`. Use `include_text:false` for IDs, authors and timestamps only.
-The default is oldest first with text. Keep the same order when paging.
+Use `query` to find a case-insensitive literal substring in ledger note text,
+including when text is omitted from the result. The default is oldest first
+with text. Keep the order and query unchanged when paging.
 
 To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
@@ -673,6 +707,13 @@ request ID for ledger closure and reopening. A replay returns the historical
 result, even if another worker later changed the ledger or removed the link.
 Without a request ID, a delayed retry can reverse that later decision.
 
+For `add_list_item`, pair `request_id` with `expected_ledger_id` for both tasks
+and nested lists. Reuse the original arguments and actor after a lost reply.
+A replay returns the original IDs even if the list moved. A fresh insert with
+the wrong ledger fails with `LIST_MOVED`. To reject intervening edits too,
+pass `list.revision` from `list_items` as `expected_list_revision`. Both guards
+also work without a retry key. An unkeyed repeat creates another item.
+
 For task removal, completion, reopening and assignment, use the optional
 ownership and list-revision guards described by the tools. Read the owner and
 revision together before deciding; an intervening move or list change then
@@ -717,7 +758,9 @@ match that file, and unless the build is stamped with a clean commit
 
 `npm run db:empty` is a destructive maintenance reset. It requires an absolute
 database path and explicit confirmation, and also rebuilds this checkout first.
-It does not securely erase storage. Do not use it on data you intend to keep.
+It leaves optional scan fingerprint history in `ledger_scan_fingerprints`,
+including paths, actors, timestamps and hashes. It does not securely erase
+storage. Do not use it on data you intend to keep.
 If the reset commits but its WAL checkpoint fails, the JSON result reports
 `status: "empty"`, deletion counts and `checkpoint: "pending"`, and the command
 exits with an error. Follow its checkpoint recovery instruction; do not repeat

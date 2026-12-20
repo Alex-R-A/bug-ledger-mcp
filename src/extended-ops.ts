@@ -7,7 +7,7 @@ import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
 import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText } from "./ops.js";
 import { assertWellFormedText, canonicalTags, formatBugId, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
-import { textMatcher } from "./text-search.js";
+import { registerTextContains, textMatcher } from "./text-search.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, UNKNOWN_TIMESTAMP_SORT_KEY, registerTimestampSortKey, timestampSortKey } from "./timestamps.js";
 
 const LIMIT = 500;
@@ -141,31 +141,37 @@ export function appendLedgerNote(db: Db, args: { ledger_id: string; actor_id: st
   }).immediate());
 }
 
-export function listLedgerNotes(db: Db, args: { ledger_id: string; cursor?: string; limit?: number; max_chars?: number; order?: "oldest" | "newest"; include_text?: boolean }) {
+export function listLedgerNotes(db: Db, args: { ledger_id: string; query?: string; cursor?: string; limit?: number; max_chars?: number; order?: "oldest" | "newest"; include_text?: boolean }) {
   const pageLimit = limit(args.limit), budget = args.max_chars ?? MAX_FIELD_CHARS;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > MAX_FIELD_CHARS) fail(`max_chars must be between 1 and ${MAX_FIELD_CHARS}.`, "INVALID_MAX_CHARS", "max_chars");
   if (args.order !== undefined && args.order !== "oldest" && args.order !== "newest") fail("Use oldest or newest.", "INVALID_FIELD", "order");
   const newest = args.order === "newest";
-  const scope = JSON.stringify({ ledger_id: args.ledger_id, order: newest ? "newest" : undefined });
+  if (args.query !== undefined) {
+    text(args.query, "query");
+    registerTextContains(db);
+  }
+  const filter = args.query === undefined ? "ledger_id=?" : "ledger_id=? AND ledger_text_contains(text,?)";
+  const params = args.query === undefined ? [args.ledger_id] : [args.ledger_id, args.query];
+  const scope = JSON.stringify({ ledger_id: args.ledger_id, order: newest ? "newest" : undefined, query: args.query });
   registerTimestampSortKey(db);
   return db.transaction(() => {
     ledger(db, args.ledger_id);
     const hash = createHash("sha256");
     const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "id"];
     const order = columns.map(column => newest ? column + " DESC" : column).join(",");
-    const keys = db.prepare(`SELECT created_at,id FROM ledger_notes WHERE ledger_id=? ORDER BY ${order}`)
-      .raw().iterate(args.ledger_id) as Iterable<unknown[]>;
+    const keys = db.prepare(`SELECT created_at,id FROM ledger_notes WHERE ${filter} ORDER BY ${order}`)
+      .raw().iterate(...params) as Iterable<unknown[]>;
     let total = 0;
     for (const key of keys) { hash.update(JSON.stringify(key)).update("\n"); total++; }
     const fingerprint = hash.digest("hex"), after = cursor(args.cursor, scope, fingerprint);
     datedCursor(after);
-    if (after && !db.prepare("SELECT 1 FROM ledger_notes WHERE ledger_id=? AND created_at=? AND id=?")
-      .get(args.ledger_id, after[0], after[1])) fail("Invalid ledger-note cursor position.", "INVALID_CURSOR", "cursor");
+    if (after && !db.prepare(`SELECT 1 FROM ledger_notes WHERE ${filter} AND created_at=? AND id=?`)
+      .get(...params, after[0], after[1])) fail("Invalid ledger-note cursor position.", "INVALID_CURSOR", "cursor");
     const instant = after ? timestampSortKey(after[0]) : undefined;
     type Note = { note_id: string; ledger_id: string; actor_id: string; text?: string; created_at: string };
-    const rows = db.prepare(`SELECT id AS note_id,ledger_id,actor_id,${args.include_text === false ? "" : "text,"}created_at FROM ledger_notes WHERE ledger_id=?
+    const rows = db.prepare(`SELECT id AS note_id,ledger_id,actor_id,${args.include_text === false ? "" : "text,"}created_at FROM ledger_notes WHERE ${filter}
       ${after ? `AND (${columns.join(",")}) ${newest ? "<" : ">"} (?,?,?)` : ""} ORDER BY ${order} LIMIT ?`)
-      .iterate(args.ledger_id, ...(after ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? after[0] : "", after[1]] : []), pageLimit + 1) as Iterable<Note>;
+      .iterate(...params, ...(after ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? after[0] : "", after[1]] : []), pageLimit + 1) as Iterable<Note>;
     const notes: Note[] = [];
     let chars = 0, more = false;
     for (const row of rows) {

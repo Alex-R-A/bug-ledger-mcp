@@ -7,7 +7,7 @@ import { timestampMillis } from "./timestamps.js";
 import { LedgerError, MAX_FIELD_CHARS, assertWellFormedText, formatBugId, nowIso, parseBugId, parseStoredJson } from "./util.js";
 
 export type WriteOperation = "report_bug" | "append_bug_note" | "append_ledger_note" | "add_attachment" | "add_attachment_from_file"
-  | "close_ledger" | "reopen_ledger" | "add_bug_reference" | "add_related_link" | "mark_files_done" | "reset_files";
+  | "close_ledger" | "reopen_ledger" | "add_bug_reference" | "add_related_link" | "mark_files_done" | "reset_files" | "add_list_item";
 
 export interface WriteRequest {
   readonly ledger_id: string;
@@ -18,7 +18,7 @@ export interface WriteRequest {
 }
 
 const OPERATIONS: readonly WriteOperation[] = ["report_bug", "append_bug_note", "append_ledger_note", "add_attachment", "add_attachment_from_file",
-  "close_ledger", "reopen_ledger", "add_bug_reference", "add_related_link", "mark_files_done", "reset_files"];
+  "close_ledger", "reopen_ledger", "add_bug_reference", "add_related_link", "mark_files_done", "reset_files", "add_list_item"];
 const REPORT_HINT_RECEIPT = "report_bug_hint_status";
 
 function invalidJson(field: string, reason: string): never {
@@ -177,6 +177,11 @@ function validateResult(request: WriteRequest, result: Record<string, unknown>):
     text(result.actor_id, "actor_id");
     timestamp(result.created_at, "created_at");
     if (typeof result.created !== "boolean") fail("created");
+    return;
+  }
+  if (request.operation === "add_list_item") {
+    text(result.item_id, "item_id");
+    if (result.child_list_id !== null) text(result.child_list_id, "child_list_id");
     return;
   }
   if (request.operation === "mark_files_done") {

@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
 import fs, { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -69,6 +70,56 @@ beforeEach(() => {
 afterEach(() => {
   db.close();
   rmSync(work, { recursive: true, force: true });
+});
+
+describe("optional file fingerprints", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("compares raw bytes across restarts without reusing a baseline after a same-time reset", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const ledger_id = makeLedger(), path = FILES[0], file = join(project, path);
+    const scan = { ledger_id, paths: [path], actor_id: "reader" };
+    const mark = { ...scan, capture_hashes: true, request_id: "scan-A" };
+    const check = () => listScanTargets(db, { ledger_id, status: "all", check_files: true }).files[0];
+    const hash = createHash("sha256").update("x\n").digest("hex");
+    addScanTargets(db, scan);
+    expect(check()).toMatchObject({ scanned_file_sha256: null, current_file_sha256: hash, file_changed: null });
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name='ledger_scan_fingerprints'").get()).toBeUndefined();
+    const saved = markFilesScanned(db, mark);
+    db.close(); db = openDb(dbPath, { initialize: false });
+    expect(check()).toMatchObject({ done: true, scanned_file_sha256: hash, current_file_sha256: hash, file_changed: false });
+    writeFileSync(file, "x\r\n");
+    expect(markFilesScanned(db, mark)).toEqual(saved);
+    expect(markFilesScanned(db, { ...scan, capture_hashes: true })).toMatchObject({ already_done: 1 });
+    expect(check()).toMatchObject({ done: true, scanned_file_sha256: hash, file_changed: true });
+    expect(listScanTargets(db, { ledger_id, status: "done" }).files[0]).not.toHaveProperty("file_changed");
+    expect(() => markFilesScanned(db, { ...mark, capture_hashes: false })).toThrowError(expect.objectContaining({ code: "REQUEST_ID_CONFLICT" }));
+    resetScanFiles(db, scan);
+    expect(markFilesScanned(db, mark)).toEqual(saved);
+    expect(check()).toMatchObject({ done: false, scanned_file_sha256: null, file_changed: null });
+    markFilesScanned(db, scan);
+    expect(check()).toMatchObject({ done: true, scanned_file_sha256: null, file_changed: null });
+    resetScanFiles(db, scan);
+    markFilesScanned(db, { ...mark, request_id: "scan-B" });
+    expect(check()).toMatchObject({ done: true, file_changed: false });
+    expect(db.prepare("SELECT count(*) FROM ledger_scan_fingerprints WHERE sha256=?").pluck().get(hash)).toBe(1);
+    rmSync(file);
+    expect(check()).toMatchObject({ done: true, current_file_sha256: null, file_changed: null });
+  });
+
+  it("rolls back the entire batch on an unavailable file and permits a fresh retry", () => {
+    const ledger_id = makeLedger(), paths = FILES.slice(0, 2), actor_id = "reader";
+    addScanTargets(db, { ledger_id, paths, actor_id });
+    const mark = { ledger_id, paths: [...paths, "unknown.ts"], actor_id, capture_hashes: true, request_id: "scan" };
+    rmSync(join(project, paths[1]));
+    expect(() => markFilesScanned(db, mark)).toThrowError(expect.objectContaining({ code: "FILE_HASH_UNAVAILABLE" }));
+    expect(listScanTargets(db, { ledger_id }).counts).toMatchObject({ remaining: 2 });
+    expect(db.prepare("SELECT count(*) FROM operation_receipts").pluck().get()).toBe(0);
+    writeFileSync(join(project, paths[1]), "restored");
+    expect(markFilesScanned(db, mark)).toMatchObject({ marked_done: 2, not_tracked: ["unknown.ts"] });
+    expect(listScanTargets(db, { ledger_id, status: "done", check_files: true }).files)
+      .toMatchObject([{ file_changed: false }, { file_changed: false }]);
+  });
 });
 
 describe("add_files", () => {

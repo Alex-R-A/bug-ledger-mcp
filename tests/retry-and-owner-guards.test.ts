@@ -69,6 +69,55 @@ afterEach(async () => {
 });
 
 describe("retry receipts and task owner guards", () => {
+  it("deduplicates concurrent inserts and replays a receipt after its list moves", async () => {
+    const a = await ledger("insert-source"), b = await ledger("insert-target");
+    const source = await list(a, "source"), target = await list(b, "target");
+    const insert = { list_id: source, content: "child", actor_id: "first", kind: "list", request_id: "child-once", expected_ledger_id: a };
+    const [child, recovered] = await Promise.all([first, second].map(client =>
+      call<{ item_id: string; child_list_id: string }>(client, "add_list_item", insert)));
+    expect(child).toEqual(recovered);
+    const read = (list_id: string) => call<{ list: { revision: number }; items: object[] }>(second, "list_items", { list_id });
+    expect((await read(source)).items).toHaveLength(1);
+    const write = { list_id: child.child_list_id, actor_id: "first", content: "Review", expected_ledger_id: a,
+      expected_list_revision: (await read(child.child_list_id)).list.revision, request_id: "task-once" };
+    const original = await call(first, "add_list_item", write);
+    expect(await error(second, "add_list_item", { ...write, content: "Different" })).toMatchObject({ code: "REQUEST_ID_CONFLICT" });
+    expect(await error(second, "add_list_item", { ...write, request_id: "stale" })).toMatchObject({ code: "REVISION_CONFLICT" });
+    await call(second, "move_item_across_ledgers", { item_id: child.item_id, source_list_id: source, target_list_id: target,
+      expected_source_revision: (await read(source)).list.revision, expected_target_revision: (await read(target)).list.revision, actor_id: "second" });
+    expect(await call(second, "add_list_item", write)).toEqual(original);
+    expect(await error(first, "add_list_item", { ...write, request_id: "new" })).toMatchObject({ code: "LIST_MOVED", current_ledger_id: b });
+    expect((await read(child.child_list_id)).items).toHaveLength(1);
+    await call(second, "add_list_item", { ...write, request_id: "new", expected_ledger_id: b,
+      expected_list_revision: (await read(child.child_list_id)).list.revision });
+    expect((await read(child.child_list_id)).items).toHaveLength(2);
+  });
+
+  it("resumes history after the terminal event and follows completion and reopening without snapshots", async () => {
+    const ledger_id = await ledger("monitor"), list_id = await list(ledger_id, "work");
+    const { item_id } = await task(list_id, "inspect");
+    type Page = { events: { event_id: string; event_type: string }[]; next_cursor: string | null };
+    const history = (opts: object) => call<Page>(first, "list_work_history", { ledger_id, item_id, ...opts });
+    const end = await history({});
+    expect(end.next_cursor).toBeNull();
+    const after_event_id = end.events.at(-1)!.event_id;
+    expect((await history({ after_event_id })).events).toEqual([]);
+    const batch = { item_ids: [item_id], actor_id: "second" };
+    await call(second, "mark_list_items_done", { ...batch, resolution: { detail: "large".repeat(6000) } });
+    await call(second, "reopen_list_items", batch);
+    const head = await history({ after_event_id, limit: 1, include_values: false });
+    expect(head.events).toMatchObject([{ event_type: "completed" }]);
+    expect(head.events[0]).not.toHaveProperty("old_value");
+    expect(head.events[0]).not.toHaveProperty("new_value");
+    const tail = await history({ cursor: head.next_cursor, include_values: false });
+    expect(tail).toMatchObject({ events: [{ event_type: "reopened" }], next_cursor: null });
+    expect((await history({ after_event_id: tail.events[0].event_id })).events).toEqual([]);
+    expect((await history({ after_event_id })).events[0]).toHaveProperty("new_value");
+    for (const opts of [{ after_event_id, cursor: head.next_cursor }, { after_event_id: "9223372036854775808" }]) {
+      expect(await error(first, "list_work_history", { ledger_id, ...opts })).toMatchObject({ code: "INVALID_FILTER" });
+    }
+  });
+
   it("guards verdicts and resolutions against another client's late evidence", async () => {
     const ledger_id = await ledger("evidence"), bug_id = await report(ledger_id, "late evidence");
     const address = { ledger_id, bug_id }, selected = { ledger_ids: [ledger_id] };
@@ -100,6 +149,8 @@ describe("retry receipts and task owner guards", () => {
     expect(await error(first, "correct_bug", { ...correction, verify_commit: true }))
       .toMatchObject({ code: "GIT_UNAVAILABLE", field: "changes.commit_hash" });
     expect(await call(first, "correct_bug", { ...correction, verify_commit: false })).toMatchObject({ revision: 4 });
+    expect(await call(second, "search_bugs", { ...selected, commit_hash: "external", view: "compact", fields: ["commit_hash"] }))
+      .toMatchObject({ total: 1, bugs: [{ bug_id, commit_hash: "external" }] });
   });
 
   it("reads a ledger handoff with and without the text", async () => {
@@ -109,6 +160,16 @@ describe("retry receipts and task owner guards", () => {
     expect(page.notes).toMatchObject([{ note_id: note.note_id, actor_id: "second" }]);
     expect(page.notes[0]).not.toHaveProperty("text");
     expect(await call(first, "list_ledger_notes", { ledger_id })).toMatchObject({ notes: [note] });
+    for (const text of ["Other", "INVESTIGATE rounding"]) await call(second, "append_ledger_note", { ledger_id, text, actor_id: "second" });
+    const filter = { ledger_id, query: "investigate", limit: 1, include_text: false };
+    const hit = await call<{ next_cursor: string; notes: object[] }>(first, "list_ledger_notes", filter);
+    expect(hit).toMatchObject({ total: 2, notes: [{ note_id: note.note_id }] });
+    expect(hit.notes[0]).not.toHaveProperty("text");
+    expect(await call(first, "list_ledger_notes", { ...filter, include_text: true, cursor: hit.next_cursor }))
+      .toMatchObject({ notes: [{ text: "INVESTIGATE rounding" }], next_cursor: null });
+    expect(await error(first, "list_ledger_notes", { ...filter, query: "other", cursor: hit.next_cursor })).toMatchObject({ code: "CURSOR_MISMATCH" });
+    await call(second, "append_ledger_note", { ledger_id, text: "Investigate again", actor_id: "second" });
+    expect(await error(first, "list_ledger_notes", { ...filter, cursor: hit.next_cursor })).toMatchObject({ code: "CURSOR_STALE" });
   });
 
   it("uses task search revisions for guarded batches and omits completion bodies on request", async () => {
@@ -136,7 +197,10 @@ describe("retry receipts and task owner guards", () => {
   it("replays a keyed file reset without erasing a later completion", async () => {
     const ledger_id = await ledger("reset-retry");
     await call(first, "add_files", { ledger_id, paths: ["app.js"], actor_id: "first" });
-    await call(first, "mark_files_done", { ledger_id, paths: ["app.js"], actor_id: "first" });
+    await call(first, "mark_files_done", { ledger_id, paths: ["app.js"], actor_id: "first", capture_hashes: true });
+    writeFileSync(join(project, "app.js"), "const value = 2;\n");
+    expect(await call(second, "list_files", { ledger_id, status: "done", check_files: true }))
+      .toMatchObject({ counts: { done: 1 }, files: [{ file_changed: true }] });
     const reset = { ledger_id, paths: ["app.js"], actor_id: "first", request_id: "reset-once" };
     const original = await call(first, "reset_files", reset);
     expect(original).toMatchObject({ reset: 1 });

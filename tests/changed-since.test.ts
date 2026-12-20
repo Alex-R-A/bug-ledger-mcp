@@ -7,7 +7,7 @@ import { appendBugLocations } from "../src/bug-locations.js";
 import { searchCompactBugs } from "../src/compact-search.js";
 import { moveBug } from "../src/extended-ops.js";
 import { addAttachment, addBug, appendBugNote, closeBug, createLedger, searchBugs, type AddBugArgs } from "../src/ops.js";
-import { correctBug, reopenBug, setBugWork, verifyBug } from "../src/workflow.js";
+import { correctBug, reopenBug, resolveBug, setBugWork, verifyBug } from "../src/workflow.js";
 
 let db: Db, work: string, id: string;
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
@@ -27,6 +27,37 @@ const ref = (bug_id: string) => ({ ledger_id: id, bug_id, actor_id: "b" });
 const since = (minute: number, extra = {}) => Object.fromEntries(searchBugs(db, { changed_since: at(minute).toISOString(), ...extra }).bugs.map(found => [found.title, (found as { changes?: string[] }).changes]));
 
 describe("search_bugs changed_since", () => {
+  it("distinguishes one closure from a later supplement even at the same millisecond", () => {
+    const verified = { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" };
+    const initial = bug("initial", verified), later = bug("later", verified), reason = bug("reason", verified);
+    const mention = bug("mention");
+    const commit_hash = "ABC123";
+    clock(10);
+    const fix = { resolution: "fixed" as const, expected_revision: 1, verify_commit: false };
+    resolveBug(db, { ...ref(initial), ...fix, commit_hash });
+    const first = resolveBug(db, { ...ref(later), ...fix });
+    resolveBug(db, { ...ref(later), ...fix, expected_revision: first.revision, commit_hash });
+    resolveBug(db, { ...ref(reason), resolution: "already_fixed", expected_revision: 1 });
+    resolveBug(db, { ...ref(reason), resolution: "already_fixed", expected_revision: 2, resolution_reason: "previous patch" });
+    appendBugNote(db, { ...ref(mention), text: commit_hash });
+    expect(since(5)).toEqual({ initial: ["resolved"], later: ["resolved", "resolution_edited"],
+      reason: ["resolved", "resolution_edited"], mention: ["note_added"] });
+    expect(since(5, { commit_hash })).toEqual({ initial: ["resolved"], later: ["resolved", "resolution_edited"] });
+    for (const search of [searchBugs, searchCompactBugs]) {
+      const page = search(db, { commit_hash, limit: 1 });
+      expect(page).toMatchObject({ total: 2, bugs: [{ bug_id: initial }] });
+      expect(search(db, { commit_hash, cursor: page.next_cursor! }).bugs).toMatchObject([{ bug_id: later }]);
+      expect(() => search(db, { cursor: page.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+      expect(search(db, { commit_hash: "abc123" }).total).toBe(0);
+      expect(search(db, { commit_hash: "ABC" }).total).toBe(0);
+      expect(search(db, { commit_hash, status: "open" }).total).toBe(0);
+      expect(search(db, { query: commit_hash }).bugs).toMatchObject([{ bug_id: mention }]);
+    }
+    clock(20);
+    expect(resolveBug(db, { ...ref(later), ...fix, expected_revision: 3, commit_hash }).revision).toBe(3);
+    expect(since(15)).toEqual({});
+  });
+
   it("includes bug attachments at the cutoff and follows the owner across moves", () => {
     const attached = bug("attached"), other = ledger("other");
     clock(10);
