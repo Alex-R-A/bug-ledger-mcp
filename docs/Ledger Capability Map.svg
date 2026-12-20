@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -50 860 860" width="860" height="860" role="img" aria-labelledby="title description">
   <title id="title">Ledger capabilities shared by bugs, tasks and queue entries</title>
-  <desc id="description">All three support reading by ID, retry keys on creation and notes after completion in an open ledger. Bugs and tasks share note search, tags, attachments and reopening. Bugs have a blocking reason and queue entries have a parking reason. Tasks and queue entries accept JSON data and results. Only queue entries support reservations.</desc>
+  <desc id="description">All three support reading by ID, retry keys on creation, note search and adding notes after completion in an open ledger. Bugs and tasks share tags, attachments and reopening. Bugs have a blocking reason and queue entries have a parking reason. Tasks and queue entries accept JSON data and results. Only queue entries support reservations.</desc>
   <style>
     text { font: 19px -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; fill: #1c2938; text-anchor: middle }
     .name { font-size: 28px; font-weight: 700 }
@@ -31,16 +31,16 @@
     <text x="657" y="298">JSON path filters</text>
   </g>
   <g>
-    <text class="emphasis" x="430" y="133">Search notes</text>
-    <text x="430" y="161">Attach evidence</text>
-    <text x="430" y="189">Tag and assign</text>
-    <text x="430" y="217">Reopen work</text>
+    <text x="430" y="146">Attach evidence</text>
+    <text x="430" y="177">Tag and assign</text>
+    <text x="430" y="208">Reopen work</text>
   </g>
   <g>
     <text class="emphasis" x="430" y="310">Add notes after</text>
     <text class="emphasis" x="430" y="335">completion</text>
-    <text x="430" y="370">Read by ID</text>
-    <text x="430" y="399">Retry keys</text>
+    <text class="emphasis" x="430" y="364">Search notes</text>
+    <text x="430" y="392">Read by ID</text>
+    <text x="430" y="420">Retry keys</text>
   </g>
   <g>
     <text x="276" y="395">Reason for</text>

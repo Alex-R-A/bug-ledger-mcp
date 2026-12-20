@@ -5,8 +5,8 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { openDb, type Db } from "../src/db.js";
-import { addAttachment, addBug, addListItem, appendBugNote, closeBug, closeLedger, createLedger, createList,
-  getListItem, readListItemField, removeListItem, reopenListItems, setListItemsDone } from "../src/ops.js";
+import { addAttachment, addBug, addListItem, appendBugNote, appendTaskNote, closeBug, closeLedger, createLedger, createList,
+  getListItem, readAttachment, readListItemField, removeListItem, reopenListItems, setListItemsDone } from "../src/ops.js";
 import { addRelatedLink, editTask, moveBug, moveTask, type RecordEndpoint } from "../src/extended-ops.js";
 import { addBugReference } from "../src/bug-references.js";
 import { readBugNote } from "../src/bug-fields.js";
@@ -223,6 +223,48 @@ describe("evidence, coverage and continuations", () => {
     if (!("resolution" in record) || !record.resolution) throw Error("missing decision");
     expect(readListItemField(db, { item_id: id, field_path: record.resolution.field_path,
       expected_hash: record.resolution.expected_hash }).value).toEqual("Provisional");
+  });
+
+  it("searches full task notes on closed work, with verified excerpts and a task-only opt-out", () => {
+    const item_id = task("Recheck"), owner = { ledger_id: a, actor_id, item_id };
+    done(item_id, "Accepted");
+    const content = "a".repeat(5000) + " \"long receipt\"";
+    const saved = addAttachment(db, { ...owner, metadata: { role: "note" }, name: "memo", content });
+    addAttachment(db, { ...owner, metadata: { role: "trace" }, name: "trace", content: "unrelated payload" });
+    const bug_id = finding(a, "Report");
+    appendBugNote(db, { ledger_id: a, bug_id, actor_id, text: "long receipt" });
+    closeBug(db, { ledger_id: a, bug_id, actor_id, resolution: "fixed" });
+    closeLedger(db, { ledger_id: a });
+    const args = { questions: ["long receipt"], max_bytes: 8000 };
+    const page = run(args);
+    expect(page).toMatchObject({ total: 2, returned: 2, closed_ledger_ids: [a] });
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(args.max_bytes);
+    const hit = full(page, page.results.findIndex(r => r.record_id === item_id));
+    expect(hit).toMatchObject({ status: "done", notes: { match_id: saved.attachment_id, total: 1 },
+      excerpts: [{ reader: "read_attachment", note_id: saved.attachment_id, expected_hash: saved.hash,
+        actor: actor_id, truncated: true, excerpt: expect.stringContaining("long receipt") }] });
+    const excerpt = hit.excerpts[0];
+    expect(readAttachment(db, { attachment_id: excerpt.note_id!, expected_hash: excerpt.expected_hash, offset: excerpt.offset }).value)
+      .toBe(excerpt.excerpt);
+    expect(run({ questions: ["unrelated payload"] }).total).toBe(0);
+    expect(run({ ...args, search_task_notes: false })).toMatchObject({ total: 1, results: [{ record_id: bug_id }] });
+    writer.prepare("UPDATE attachments SET content='corrupt' WHERE id=?").run(saved.attachment_id);
+    expect(() => run(args)).toThrowError(expect.objectContaining({ code: "ATTACHMENT_INTEGRITY_ERROR" }));
+    expect(run({ ...args, search_task_notes: false }).total).toBe(1);
+  });
+
+  it("binds prior-work cursors to note scope and detects new notes without a task revision", () => {
+    const item_id = task("needle one");
+    task("needle two");
+    const args = { questions: ["needle"], limit: 1 };
+    const cursor = run(args).next_cursor!;
+    const skip = { ...args, search_task_notes: false };
+    const other = run(skip).next_cursor!;
+    expect(cursor).toBeTruthy();
+    expect(() => run({ ...skip, cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    appendTaskNote(writer, { ledger_id: a, item_id, actor_id, text: "Decision withdrawn", request_id: "change" });
+    expect(() => run({ ...args, cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
+    expect(run({ ...skip, cursor: other }).next_cursor).toBeNull();
   });
 
   it("preserves a matching note behind newer unrelated entries and flags the gap", () => {

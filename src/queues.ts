@@ -3,7 +3,8 @@ import { z } from "zod";
 import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef } from "./identity.js";
-import { appendRecordNote, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
+import { appendRecordNote, hasRecordNotes, matchingNoteColumn, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
+import { registerTextContains } from "./text-search.js";
 import { getLedger, isActionableBug, makeCanonicalResolver, requireOpenLedger } from "./ops.js";
 import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, formatBugId, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
 
@@ -449,9 +450,13 @@ export function listQueues(db: Db, args: { ledger_id: string; limit?: number; cu
 
 export function findQueueItems(db: Db, args: {
   reference?: QueueReference; ledger_ids?: string[]; state?: string; reserved_by?: string; unfinished_with_resolved_bug?: boolean;
-  limit?: number; cursor?: string; max_chars?: number;
+  note_query?: string; limit?: number; cursor?: string; max_chars?: number;
 }) {
   const state = parseEnum(args.state ?? "all", ["waiting", "reserved", "parked", "done", "all"], "state");
+  if (args.note_query !== undefined) {
+    text(args.note_query, "note_query", 256);
+    registerTextContains(db);
+  }
   const limit = size(args.limit, 100, "limit", 1, 500), budget = size(args.max_chars, MAX_FIELD_CHARS, "max_chars", 1000, MAX_FIELD_CHARS);
   if (args.reserved_by !== undefined) {
     text(args.reserved_by, "reserved_by");
@@ -481,18 +486,27 @@ export function findQueueItems(db: Db, args: {
       where.push(`i.state!='done' AND i.reference_kind='bug' AND EXISTS
         (SELECT 1 FROM bugs b WHERE b.uid=i.reference_id AND b.resolution!='open')`);
     }
-    const scope = digest(JSON.stringify(["find_queue_items", owners, target?.kind, target?.id, state, args.reserved_by, !!args.unfinished_with_resolved_bug]));
+    let noteColumn = "";
+    if (args.note_query !== undefined) {
+      if (hasRecordNotes(db)) {
+        noteColumn = matchingNoteColumn("queue");
+        params.unshift(args.note_query);
+        where.push("matching_note_id IS NOT NULL");
+      } else where.push("0");
+    }
+    const scope = digest(JSON.stringify(["find_queue_items", owners, target?.kind, target?.id, state, args.reserved_by,
+      !!args.unfinished_with_resolved_bug, ...(args.note_query === undefined ? [] : [args.note_query])]));
     const cursor = decode(args.cursor, scope), start = (cursor?.after ?? 0) as number;
     if (cursor && (!Number.isSafeInteger(cursor.after) || start < 1 || typeof cursor.fingerprint !== "string")) {
       fail("Invalid queue search cursor.", "INVALID_CURSOR", "cursor");
     }
     // Only read discovery metadata. Outcomes and instructions can be large and
     // are available separately from get_queue_item using the returned IDs.
-    type Match = ReferenceRow & { ledger_id: string; queue_name: string; queue_revision: number; sequence: number;
+    type Match = ReferenceRow & { ledger_id: string; queue_name: string; queue_revision: number; sequence: number; matching_note_id?: string;
       state: ItemState; reserved_by: string | null; reserved_at: string | null; parked_reason: string | null };
     const rows = db.prepare(`SELECT q.ledger_id,q.name AS queue_name,q.revision AS queue_revision,i.queue_id,i.id,i.seq AS sequence,
       i.state,i.reference_kind,i.reference_id,i.reference_ledger_id,c.actor_id AS reserved_by,c.reserved_at,
-      CASE WHEN i.state='parked' THEN i.parked_reason END AS parked_reason
+      CASE WHEN i.state='parked' THEN i.parked_reason END AS parked_reason${noteColumn}
       FROM queue_items i JOIN queues q ON q.id=i.queue_id
       LEFT JOIN queue_claims c ON i.state='reserved' AND c.id=i.active_claim_id AND c.state='reserved'
       ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY q.ledger_id,i.queue_id,i.seq`).iterate(...params) as Iterable<Match>;
@@ -504,6 +518,7 @@ export function findQueueItems(db: Db, args: {
       const value = { ledger_id: row.ledger_id, queue_id: row.queue_id, queue_name: row.queue_name,
         queue_revision: row.queue_revision, item_id: row.id, sequence: row.sequence, state: row.state,
         reserved_by: row.reserved_by, reserved_at: row.reserved_at, parked_reason: row.parked_reason,
+        ...(row.matching_note_id && { matching_note_id: row.matching_note_id }),
         ...recordNoteCount(db, "queue", row.id),
         reference: referenceView(db, row, true, canonical) };
       const length = JSON.stringify(value).length;

@@ -15,6 +15,14 @@ export function hasRecordNotes(db: Db): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_record_notes'").get();
 }
 
+// Bind the note query before the outer WHERE parameters. A scalar lookup keeps
+// one result per owner even if several notes match.
+export function matchingNoteColumn(kind: Kind): string {
+  const owner = kind === "queue" ? "i.id" : "mcp_feedback.id";
+  return `,(SELECT id FROM ledger_record_notes WHERE kind='${kind}' AND subject_id=${owner}
+    AND ledger_text_contains(text,?)=1 ORDER BY seq DESC LIMIT 1) AS matching_note_id`;
+}
+
 export function appendRecordNote(db: Db, kind: Kind, subject: string, input: NoteInput & { model?: string },
   checkNewWrite?: () => void) {
   // Called inside the owner's immediate transaction. A retry can recover the

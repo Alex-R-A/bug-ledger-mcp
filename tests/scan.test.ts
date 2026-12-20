@@ -8,7 +8,7 @@ import Database from "better-sqlite3";
 import { openDb, type Db } from "../src/db.js";
 import { validateAndCapture } from "../src/locations.js";
 import {
-  addScanTargets, closeLedger, createLedger, listScanTargets, markFilesScanned, resetScanFiles,
+  addScanTargets, assignFiles, closeLedger, createLedger, listScanTargets, markFilesScanned, resetScanFiles,
 } from "../src/ops.js";
 
 let db: Db;
@@ -70,6 +70,48 @@ beforeEach(() => {
 afterEach(() => {
   db.close();
   rmSync(work, { recursive: true, force: true });
+});
+
+describe("pending file assignments", () => {
+  it("guards the whole batch and replays a receipt without overwriting a later owner", () => {
+    const ledger_id = makeLedger(), actor_id = "lead", paths = FILES.slice(0, 2);
+    const scan = { ledger_id, paths, actor_id };
+    addScanTargets(db, scan);
+    const page = listScanTargets(db, { ledger_id, assigned_to: null, limit: 1 });
+    const cursor = page.next_cursor!;
+    expect(cursor).toBeTruthy();
+    expect(() => listScanTargets(db, { ledger_id, cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    const request = { ...scan, paths: [paths[1], "./" + paths[1]], assigned_to: " Bob ", expected_assigned_to: null, request_id: "dispatch" };
+    const saved = assignFiles(db, request);
+    expect(saved).toEqual({ changed: 1, unchanged: 0, already_done: 0, not_tracked: [] });
+    expect(() => listScanTargets(db, { ledger_id, assigned_to: null, cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
+    expect(() => assignFiles(db, { ...scan, assigned_to: "Pat", expected_assigned_to: null }))
+      .toThrowError(expect.objectContaining({ code: "ASSIGNMENT_CONFLICT" }));
+    expect(listScanTargets(db, { ledger_id, assigned_to: null }).files).toMatchObject([{ path: paths[0], done: false }]);
+    expect(listScanTargets(db, { ledger_id, assigned_to: "Bob" }).files).toMatchObject([{ path: paths[1], done: false }]);
+    expect(assignFiles(db, { ...scan, assigned_to: "Bob" })).toMatchObject({ changed: 1, unchanged: 1 });
+    expect(assignFiles(db, { ...scan, assigned_to: null, expected_assigned_to: "Bob" }).changed).toBe(2);
+    expect(() => assignFiles(db, { ...request, assigned_to: null })).toThrowError(expect.objectContaining({ code: "REQUEST_ID_CONFLICT" }));
+    closeLedger(db, { ledger_id });
+    expect(assignFiles(db, request)).toEqual(saved);
+    expect(listScanTargets(db, { ledger_id, assigned_to: null }).files).toHaveLength(2);
+    expect(() => assignFiles(db, { ...request, request_id: "again" })).toThrowError(expect.objectContaining({ code: "LEDGER_CLOSED" }));
+  });
+
+  it("preserves or overrides a label on completion and skips finished and unknown files", () => {
+    const ledger_id = makeLedger(), scan = { ledger_id, paths: FILES.slice(0, 2), actor_id: "lead" };
+    addScanTargets(db, scan);
+    assignFiles(db, { ...scan, assigned_to: "Pat" });
+    markFilesScanned(db, { ...scan, paths: [FILES[0]], actor_id: "tester" });
+    expect(assignFiles(db, { ...scan, paths: [FILES[0], FILES[2]], assigned_to: "new", expected_assigned_to: null }))
+      .toEqual({ changed: 0, unchanged: 0, already_done: 1, not_tracked: [FILES[2]] });
+    markFilesScanned(db, { ...scan, assigned_to: "override" });
+    expect(listScanTargets(db, { ledger_id, status: "all" }).files).toMatchObject([
+      { path: FILES[0], done_by: "tester", assigned_to: "Pat" }, { path: FILES[1], assigned_to: "override" },
+    ]);
+    resetScanFiles(db, scan);
+    expect(listScanTargets(db, { ledger_id, assigned_to: null }).files).toHaveLength(2);
+  });
 });
 
 describe("optional file fingerprints", () => {

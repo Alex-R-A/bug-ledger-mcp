@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Db } from "./db.js";
 import type { RecordEndpoint } from "./extended-ops.js";
 import { resolveBugRef } from "./identity.js";
-import { getLedger, makeCanonicalResolver } from "./ops.js";
+import { getLedger, makeCanonicalResolver, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
 import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer } from "./compact-reads.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
 import { canonicalTags, formatBugId, isDeferredJsonNumber, LedgerError, parseJsonArray, parseStoredJson } from "./util.js";
@@ -18,6 +18,7 @@ export interface PriorWorkArgs {
   references?: RecordEndpoint[];
   tags?: string[];
   whole_word?: boolean;
+  search_task_notes?: boolean;
   data_mode?: "off" | "values";
   cursor?: string;
   limit?: number;
@@ -34,7 +35,7 @@ type Bug = Record<typeof prose[number], string | null> & {
 };
 type Task = { ledger_id: string; list_id: string; id: string; content: string; status: string | null;
   completed_at: string | null; resolution_json: string | null; data_json: string | null; tags: string };
-type Note = { note_id: string; text: string; created_at: string; actor: string };
+type Note = { note_id: string; text: string; created_at: string; actor: string; attachmentHash?: string };
 type Address = RecordEndpoint;
 type Target = Address & { state: "selected" | "outside_scope" | "unavailable" | "structural" };
 type Link = { relation: "related" | "incoming" | "outgoing" | "duplicate_of" | "duplicate"; target: Target; id?: string };
@@ -71,11 +72,12 @@ function best(previous: Match | undefined, match: Match) {
 }
 
 function preview({ field_path, value, note }: Source, passage?: Passage) {
-  const reader = note ? "read_bug_note" : ["content", "resolution", "data"].includes(field_path[0]) ? "read_list_item_field" : "read_bug_field";
+  const reader = note ? (note.attachmentHash ? "read_attachment" : "read_bug_note")
+    : ["content", "resolution", "data"].includes(field_path[0]) ? "read_list_item_field" : "read_bug_field";
   const offset = passage?.offset ?? 0;
   const end = passage?.end ?? clipEnd(value, Math.min(WINDOW, value.length));
   return { reader, field_path, ...(note ? { note_id: note.note_id, created_at: note.created_at, actor: note.actor } : {}),
-    excerpt: value.slice(offset, end), offset, length: value.length, expected_hash: compactScope(value),
+    excerpt: value.slice(offset, end), offset, length: value.length, expected_hash: note?.attachmentHash ?? compactScope(value),
     truncated: offset !== 0 || end < value.length, terms: passage?.terms ?? [] };
 }
 
@@ -132,6 +134,12 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
   const resolveCanonical = makeCanonicalResolver(db);
   const notes = db.prepare("SELECT note_id,created_at,actor,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY "
     + CREATED_AT_INSTANT + " DESC," + CREATED_AT_FALLBACK + " DESC,rowid DESC");
+  // better-sqlite3 cannot run a pragma while the task iterator is active.
+  const encoding = db.pragma("encoding", { simple: true }) as string;
+  // Sort only metadata. A role=note attachment can be much larger than append_task_note allows.
+  const taskNotes = db.prepare(`SELECT id AS attachment_id,content_hash AS hash,char_length,byte_length,created_at,created_by
+    FROM attachments WHERE ledger_id=? AND subject_kind='item' AND subject_id=? AND ${TASK_NOTE_ROLE}
+    ORDER BY created_at DESC,id DESC`);
   const locations = db.prepare("SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx");
   const dataField = db.prepare("SELECT data_json FROM list_items WHERE id=?");
 
@@ -191,7 +199,17 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
     yield* bugs.iterate(ledger) as Iterable<Bug>;
     yield* tasks.iterate(ledger) as Iterable<Task>;
   }
-  function* bugNotes(row: Bug) { yield* notes.iterate(row.ledger_id, row.seq) as Iterable<Note>; }
+  function* recordNotes(row: Bug | Task): Generator<Note> {
+    if ("uid" in row) {
+      yield* notes.iterate(row.ledger_id, row.seq) as Iterable<Note>;
+      return;
+    }
+    type Metadata = Parameters<typeof verifiedAttachmentBody>[1] & { created_at: string; created_by: string };
+    for (const entry of taskNotes.iterate(row.ledger_id, row.id) as Iterable<Metadata>) {
+      yield { note_id: entry.attachment_id, actor: entry.created_by, created_at: entry.created_at,
+        attachmentHash: entry.hash, text: verifiedAttachmentBody(db, entry, encoding) };
+    }
+  }
   function paths(row: Bug) { return (locations.all(row.ledger_id, row.seq) as { path: string }[]).map(l => l.path); }
   function dataKeys(id: string) {
     const raw = (dataField.get(id) as Pick<Task, "data_json">).data_json;
@@ -203,7 +221,7 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
     const a = attachment.get(id, ...selected) as { ledger_id: string; name: string } | undefined;
     return a && selected.has(a.ledger_id) ? { ledger_id: a.ledger_id, name: short(a.name) } : {};
   }
-  return { scan, one, paths, relationships, bugNotes, dataKeys, attachmentPointer };
+  return { scan, one, paths, relationships, recordNotes, dataKeys, attachmentPointer };
 }
 
 function address(row: Bug | Task): Address {
@@ -212,7 +230,8 @@ function address(row: Bug | Task): Address {
 }
 
 function searchSnapshot(db: Db, args: PriorWorkArgs) {
-  const { seed, draft, limit = 20, data_mode = "off", whole_word = false } = args;
+  const { seed, draft, limit = 20, data_mode = "off", whole_word = false, search_task_notes = true } = args;
+  if (typeof search_task_notes !== "boolean") fail("Use true or false.", "search_task_notes");
   if (seed && draft !== undefined) fail("Use one seed or an unfiled draft.", "draft");
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("limit must be 1..100.", "limit", "INVALID_LIMIT");
   if (data_mode !== "off" && data_mode !== "values") fail("Use off or values.", "data_mode");
@@ -229,7 +248,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   }
   const query = compileQuestions(questions, whole_word);
   const max_bytes = compactMaxBytes(args.max_bytes);
-  const scope = compactScope([1, ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word]);
+  const scope = compactScope([1, ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word, search_task_notes]);
   const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
   const ledgers = new Map<string, ReturnType<typeof getLedger>>();
   const missing: string[] = [];
@@ -324,13 +343,6 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
         if (value !== null) visit({ field_path: [field], value });
       }
       visitText(parseStoredJson(row.reproduction, "reproduction", { ...a }, true), ["reproduction"], visit);
-      for (const note of read.bugNotes(row)) {
-        if (typeof note.text !== "string") fail("Invalid stored note.", "text", "INVALID_STORED_FIELD");
-        const source = { field_path: ["text"], note, noteIndex: noteCount++, value: note.text };
-        latest ??= source;
-        digest.update(JSON.stringify(note)).update("\n");
-        visit(source);
-      }
       if (paths.length) {
         recorded = read.paths(row);
         for (const stored of recorded) {
@@ -345,6 +357,15 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
         visitText(resolution, ["resolution"], visit);
       }
       if (row.data_json !== null) visitText(parseStoredJson(row.data_json, "data", { ...a }, true), ["data"], visit);
+    }
+    if ("uid" in row || search_task_notes) {
+      for (const note of read.recordNotes(row)) {
+        if (typeof note.text !== "string") fail("Invalid stored note.", "text", "INVALID_STORED_FIELD");
+        const source = { field_path: ["text"], note, noteIndex: noteCount++, value: note.text };
+        latest ??= source;
+        digest.update(JSON.stringify([note.note_id, note.created_at, note.actor, note.attachmentHash ?? note.text])).update("\n");
+        visit(source);
+      }
     }
     const matchedTags = tags.length ? canonicalTags(parseJsonArray(row.tags, "tags", { ...a })).filter(t => tags.includes(t)) : [];
     const direct = requested.has(identity), fromSeed = linked.has(identity);
@@ -385,14 +406,15 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
       || ("uid" in row && (row.resolution_reason?.length ?? 0) > WINDOW) || Boolean(data_keys?.omitted_keys)
       || Boolean(taskDecision?.truncated) || relations.length > 8 || allCitations.length > 8;
     const hit = { ...a, title: short(title), title_truncated: title.length > 100,
+      ...(("uid" in row || noteCount) && { notes: { total: noteCount, omitted: noteCount - visibleNotes,
+        match_id: noteMatch?.source.note?.note_id ?? null, latest_id: latest?.note?.note_id ?? null,
+        newer_than_match: noteMatch?.source.noteIndex ?? null } }),
       ...("uid" in row ? {
         status: row.resolution, revision: row.revision, severity: row.severity, verdict: row.verdict,
         self_verified: row.verifier_actor !== null && row.verifier_actor === row.reporter_actor,
         actionable: row.resolution === "open" && row.verdict !== "refuted" && row.duplicate_of_uid === null,
         duplicate_of: relations.find(l => l.relation === "duplicate_of")?.target ?? null,
         resolution_reason: reason,
-        notes: { total: noteCount, omitted: noteCount - visibleNotes, match_id: noteMatch?.source.note?.note_id ?? null,
-          latest_id: latest?.note?.note_id ?? null, newer_than_match: noteMatch?.source.noteIndex ?? null },
       } : {
         list_id: row.list_id, status: row.status === "done" ? "done" : "pending", completed_at: row.completed_at,
         resolution: taskDecision, data_keys,
@@ -446,7 +468,8 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
       omitted_seed_citations: seedResult!.hit.omitted_citations } : {}),
     data_mode, whole_word, window_chars: WINDOW, paths, tags,
     ...(data_mode === "off" ? { data_hint: "Task data values unsearched. Repeat without cursor using data_mode=values." } : {}),
-    excluded: ["history", "ledger_notes", "project_notes", "attachment_bodies", "source_files", "queue_results",
+    excluded: ["history", "ledger_notes", "project_notes", search_task_notes ? "other_attachment_bodies" : "attachment_bodies", "source_files", "queue_results",
+      ...(!search_task_notes ? ["task_notes"] : []),
       ...(data_mode === "off" ? ["task_data_values"] : [])],
     total, text_hits, additional: total - text_hits, together, scattered,
     ...(data_mode === "values" ? { data_hits, data_only } : {}),

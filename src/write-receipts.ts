@@ -7,7 +7,7 @@ import { timestampMillis } from "./timestamps.js";
 import { LedgerError, MAX_FIELD_CHARS, assertWellFormedText, formatBugId, nowIso, parseBugId, parseStoredJson } from "./util.js";
 
 export type WriteOperation = "report_bug" | "append_bug_note" | "append_ledger_note" | "append_task_note" | "add_attachment" | "add_attachment_from_file"
-  | "close_ledger" | "reopen_ledger" | "add_bug_reference" | "add_related_link" | "mark_files_done" | "reset_files" | "add_list_item";
+  | "close_ledger" | "reopen_ledger" | "add_bug_reference" | "add_related_link" | "assign_files" | "mark_files_done" | "reset_files" | "add_list_item";
 
 export interface WriteRequest {
   readonly ledger_id: string;
@@ -18,7 +18,7 @@ export interface WriteRequest {
 }
 
 const OPERATIONS: readonly WriteOperation[] = ["report_bug", "append_bug_note", "append_ledger_note", "append_task_note", "add_attachment", "add_attachment_from_file",
-  "close_ledger", "reopen_ledger", "add_bug_reference", "add_related_link", "mark_files_done", "reset_files", "add_list_item"];
+  "close_ledger", "reopen_ledger", "add_bug_reference", "add_related_link", "assign_files", "mark_files_done", "reset_files", "add_list_item"];
 const REPORT_HINT_RECEIPT = "report_bug_hint_status";
 
 function invalidJson(field: string, reason: string): never {
@@ -184,8 +184,9 @@ function validateResult(request: WriteRequest, result: Record<string, unknown>):
     if (result.child_list_id !== null) text(result.child_list_id, "child_list_id");
     return;
   }
-  if (request.operation === "mark_files_done") {
-    for (const field of ["marked_done", "already_done", "remaining"] as const) integer(result[field], field);
+  if (request.operation === "mark_files_done" || request.operation === "assign_files") {
+    const counts = request.operation === "assign_files" ? ["changed", "unchanged", "already_done"] : ["marked_done", "already_done", "remaining"];
+    for (const field of counts) integer(result[field], field);
     if (!Array.isArray(result.not_tracked) || result.not_tracked.some(value => typeof value !== "string")) fail("not_tracked");
     return;
   }

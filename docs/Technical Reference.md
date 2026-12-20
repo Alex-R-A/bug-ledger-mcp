@@ -7,12 +7,14 @@ uses its tools to file, review, search and track work.
 ## Which build are you using?
 
 Check the commit in `server_info`. The [npm 0.5.0 release](https://github.com/Alex-R-A/bug-ledger-mcp/blob/7de45cb63adf54b75ba74dcbe23c49cc1e2ca111/docs/Technical%20Reference.md)
-at `7de45cb` has 97 tools by default. The [tool index](#tool-index) covers
-the 102 default tools available at `a8fc925`, also labelled 0.5.0.
-The five additions are `get_queue_item`, `find_queue_items`,
-`append_task_note`, `append_queue_item_note` and `append_mcp_feedback_note`.
-Both builds offer one additional tool, [`add_attachment_from_file`](#upload-evidence-from-a-file),
-when configured.
+at `7de45cb` has 97 default tools. The 102 default tools at `a8fc925` also
+include `get_queue_item`, `find_queue_items`, `append_task_note`,
+`append_queue_item_note` and
+`append_mcp_feedback_note`. The [tool index](#tool-index) covers the current
+source, with 103 default tools including `assign_files`. This source also
+adds `note_query` for queues and feedback and includes task notes in
+`search_prior_work`. All three builds offer one additional tool,
+[`add_attachment_from_file`](#upload-evidence-from-a-file), when configured.
 
 Existing tools also gained options, including file fingerprints, task data
 filters and commit history search. For the exact options on your server,
@@ -88,9 +90,9 @@ while agents are investigating it.
   Add up to 200 entries in one call. Taking an entry reserves it; finishing it can
   save a result, and does not close or complete its linked record.
 - **Track an audit's file coverage.** Use `add_files` for specific files or
-  Git-tracked files under a directory or the whole repository. Record the
-  assignee when marking a file examined. Pending files have no assignment
-  operation. Use a queue to reserve scan work before starting.
+  Git-tracked files under a directory or the whole repository. Use
+  `assign_files` to name a worker before scanning and `mark_files_done`
+  to record completion. Use a queue for exclusive reservations.
 - **Maintain projects.** Give projects names, descriptions and appended notes.
   Link a ledger to several projects, and share child projects between parents.
   Cycles are rejected; descendant ledger reads return each ledger once.
@@ -148,8 +150,8 @@ with Ledger itself. It requires the caller's actor and model labels and a reques
 ID; these are declarations, not authenticated identity. The inbox records the
 server build and schema, not private database paths or automatic argument dumps.
 `list_mcp_feedback` shows metadata and the reply count when present.
-Its `query` searches only the original title and description. Read replies
-on the ticket to check for new evidence.
+Use `query` for the original title or description and `note_query` for
+replies. Supply both to require both matches on the same ticket.
 `get_mcp_feedback` returns the report, replies and paged status history.
 To answer `needs_info`, call `append_mcp_feedback_note` with the
 `feedback_id` and your model label. The reply leaves the original report,
@@ -360,6 +362,21 @@ chunks. Continue with `next_cursor`; a budget too small even for an identity and
 continuation returns `BUDGET_TOO_SMALL`. The surrounding MCP message is excluded
 from this limit.
 
+### Assign pending scans
+
+Use `list_files` with `assigned_to:null` to find unassigned pending files.
+Omit the filter to see all pending files. Pass `ledger_id`, `paths`,
+`actor_id` and the new worker's `assigned_to` label to `assign_files`.
+Set `assigned_to:null` to clear a label. Assignments are advisory.
+
+To avoid overwriting another worker, pass `expected_assigned_to:null` for
+unassigned files or the exact previous label for a handoff. A mismatch on
+any pending file returns `ASSIGNMENT_CONFLICT` and cancels the batch.
+Omitting the guard allows reassignment. Ledger counts changed, unchanged
+and already completed files separately and lists unknown paths in
+`not_tracked`. Reuse the same `request_id` and arguments for an uncertain
+write. Completion preserves the label unless you supply `assigned_to`.
+
 ### Checking file coverage after edits
 
 Set `capture_hashes:true` on `mark_files_done` to save a SHA-256 fingerprint
@@ -404,22 +421,23 @@ normalized labels, or `references` for known qualified records and their
 mentions. Each adds leads independently. A shared filename does not
 establish an edit conflict. A bare legacy bug number in prose is ambiguous.
 
-The search covers task instructions, current resolution text, bug prose,
-judgments and bug notes across all states. It includes refuted findings
-and duplicates. Check the canonical pointer and the report's own evidence.
+The search covers task instructions, current resolutions, bug prose,
+judgments and notes on both bugs and tasks across all states. It includes
+refuted findings and duplicates. Check the canonical pointer and the
+report's own evidence. Set `search_task_notes:false` to skip only task notes.
 
-A decision recorded only in a task note will be missed by `search_prior_work`.
-Also run `search_tasks` with the same phrase in `query`. It matches instructions
-or note text by default. Set `search_notes` to false for instructions alone.
-If only a note matched, pass `matching_note_id` as `attachment_id` to
-`read_attachment`. Each task appears once. To search task
-data without knowing its shape, repeat `search_prior_work` without a cursor
-and with `data_mode` set to `values`. This also
-searches nested strings on previously unmatched tasks. Matches inside
-data come first in this mode. Keys alone do not match. Use
+For tasks alone, `search_tasks` matches instructions or note text with
+`query`. Set `search_notes:false` for instructions alone. If only a note
+matched, pass `matching_note_id` as `attachment_id` to `read_attachment`.
+Each task appears once.
+
+To search nested task data, repeat `search_prior_work` without a cursor
+and set `data_mode` to `values`. This checks nested strings even on tasks
+that were missing from the first search. Data matches come first.
+Keys alone do not match. Use
 `list_work_history` for earlier decisions cleared by reopening and
-`read_attachment` for cited evidence. History, attachment bodies and
-live source files are outside this search.
+`read_attachment` for cited evidence. History, live source files and
+attachment bodies other than task notes are outside this search.
 
 Direct addresses, seed relationships, ID mentions and file clues precede
 ordinary text. Ranking favors distinct questions together in one paragraph
@@ -431,13 +449,14 @@ evidence separately. Try other terms or widen the selected ledgers when
 needed. Neither a hit nor an empty result decides whether two changes
 can proceed independently.
 
-Inspect the recorded resolution alongside the proposal. For bugs,
-`notes.match_id` identifies the strongest matching note and
+Inspect the resolution alongside the proposal. For bugs and tasks with
+notes, `notes.match_id` identifies the strongest matching note and
 `notes.latest_id` identifies the newest. An omitted note can qualify
-both. Use `list_bug_notes` to check the rest. Open each excerpt with its
-`reader`. Use `record_id` as `item_id` for task fields, or as `bug_id`
-with `ledger_id` for bug fields. Pass the exact `field_path` segments.
-For a note use `read_bug_note` with `note_id` alone as the locator. Supply
+both. Use `list_bug_notes` or `get_list_item` to check the rest. Open each
+excerpt with its `reader`. Use `record_id` as `item_id` for task fields,
+or as `bug_id` with `ledger_id` for bug fields. Pass the exact `field_path`.
+For a bug note pass `note_id` to `read_bug_note`. For a task note pass
+`note_id` as `attachment_id` to `read_attachment`. Supply the excerpt's
 `expected_hash` and start at offset zero for full context. Follow
 `next_offset` and recheck ownership before relying on a result.
 
@@ -476,11 +495,11 @@ with text. Keep the order and query unchanged when paging.
 | Record | Add a note | Read notes | Find by note text |
 | --- | --- | --- | --- |
 | Bug | `append_bug_note` | `list_bug_notes` | `search_bugs` or `search_prior_work` |
-| Task | `append_task_note` | `get_list_item` | `search_tasks` |
-| Queue entry | `append_queue_item_note` | `get_queue_item` | Read the entry |
+| Task | `append_task_note` | `get_list_item` | `search_tasks` or `search_prior_work` |
+| Queue entry | `append_queue_item_note` | `get_queue_item` | `find_queue_items` with `note_query` |
 | Ledger | `append_ledger_note` | `list_ledger_notes` | `list_ledger_notes` with `query` |
 | Project | `append_project_note` | `list_project_notes` | Page through notes |
-| Feedback ticket | `append_mcp_feedback_note` | `get_mcp_feedback` | Read the ticket |
+| Feedback ticket | `append_mcp_feedback_note` | `get_mcp_feedback` | `list_mcp_feedback` with `note_query` |
 
 New bug, task, queue and ledger notes require an open owning ledger.
 Project notes advance the project revision and have no retry key.
@@ -512,13 +531,20 @@ recent notes, newest first. For older notes pass `next_before_note_id`
 as `before_note_id` on the same record. Stop when the continuation is null
 or absent. Feedback status history pages independently.
 
+On queue entries and feedback tickets, `note_query` matches a literal
+substring in any note, ignoring case. Use up to 256 UTF-16 units.
+All supplied filters must match. Each record appears once with the newest
+`matching_note_id`. To read it, page through the record's notes until
+`note_id` matches. A truncated ticket returns only its ID and the truncation
+flag. Increase `max_bytes` to retrieve the match ID.
+
 To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
 A linked record has its own separate `record_id`. The reply includes any
 recorded result. Set `include_data` to true for the original data. Both
 `get_queue_item` and `list_queue_items` accept `include_bug_resolution:true`
 to show a linked bug's resolution, verdict, actionable status and any
-canonical duplicate reference. Queue filters do not search note text.
+canonical duplicate reference.
 
 Starting with a bug or task, use `find_queue_items` with a `reference` containing
 `kind` (`bug` or `item`), current `ledger_id` and `record_id`. Omit `ledger_ids`
@@ -863,7 +889,7 @@ storage. A missing log entry does not establish what happened.
 
 ## Tool index
 
-![Bugs, tasks and queue entries all accept follow-up notes. Only bugs and tasks support searching those notes by text.](Ledger%20Capability%20Map.svg)
+![Bugs, tasks and queue entries all support adding and searching notes. Only queue entries offer reservations.](Ledger%20Capability%20Map.svg)
 
 The diagram compares built-in operations. A reservation covers one queue
 entry. It leaves the linked bug or task available to other agents.
@@ -881,7 +907,7 @@ connected server.
 | File, review and fix bugs | `report_bug`, `append_bug_locations`, `verify_bug`, `set_bug_work`, `resolve_bug`, `reopen_bug`, `correct_bug`, `move_bug` |
 | Find and read findings | `list_bugs`, `search_bugs`, `get_bugs`, `get_bugs_across_ledgers`, `get_compact_bugs`, `read_bug_field`, `read_bug_fields` |
 | Read and add bug notes | `append_bug_note`, `list_bug_notes`, `read_bug_note` |
-| Check file coverage | `add_files`, `list_files`, `mark_files_done`, `reset_files` |
+| Check file coverage | `add_files`, `list_files`, `assign_files`, `mark_files_done`, `reset_files` |
 | Trace decisions and relationships | `search_prior_work`, `add_bug_reference`, `list_bug_references`, `remove_bug_reference`, `add_related_link`, `list_related_links`, `remove_related_link` |
 | Organize work lists | `create_list`, `list_lists`, `get_list_tree`, `list_items`, `add_list_item`, `get_list_item`, `read_list_item_field`, `assign_lists`, `move_list_item`, `move_item_across_ledgers`, `remove_list_item`, `remove_list` |
 | Track tasks | `search_tasks`, `edit_task`, `assign_list_items`, `set_item_tags`, `mark_list_items_done`, `reopen_list_items`, `append_task_note`, `list_work_history` |

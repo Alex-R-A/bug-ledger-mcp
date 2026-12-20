@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -49,6 +49,27 @@ function reservation(result: Taken) {
   return { queue_id: result.queue_id, item_id: result.item.item_id, actor_id: result.claim.actor_id, reservation_token: result.claim.reservation_token };
 }
 
+it("lets only one coordinator conditionally assign an unassigned scan", async () => {
+  const ledger_id = ledger, paths = ["file.ts"];
+  writeFileSync(join(work, "project", paths[0]), "test");
+  await Promise.all(clients.map(client => client.listTools()));
+  await call(clients[0], "add_files", { ledger_id, paths, actor_id: "lead" });
+  const results = await Promise.all(clients.map((client, i) => client.callTool({ name: "assign_files", arguments: {
+    ledger_id, paths, actor_id: "lead-" + i, assigned_to: "worker-" + i, expected_assigned_to: null, request_id: "assign-" + i,
+  } })));
+  const winner = results.findIndex(r => !r.isError);
+  expect(results[winner]?.structuredContent).toMatchObject({ changed: 1 });
+  expect(error(results[1 - winner]).code).toBe("ASSIGNMENT_CONFLICT");
+  const assigned_to = "worker-" + winner;
+  expect(await call(clients[0], "list_files", { ledger_id, assigned_to: null })).toMatchObject({ total: 0 });
+  expect(await call(clients[1], "list_files", { ledger_id, assigned_to })).toMatchObject({ files: [{ assigned_to, done: false }] });
+  expect(await call(clients[0], "assign_files", { ledger_id, paths, actor_id: "lead", expected_assigned_to: assigned_to, assigned_to: null }))
+    .toMatchObject({ changed: 1 });
+  for (const value of [" ", 3, undefined]) {
+    expect((await clients[1].callTool({ name: "assign_files", arguments: { ledger_id, paths, actor_id: "lead", assigned_to: value } })).isError).toBe(true);
+  }
+});
+
 describe("append-only follow-ups across two MCP sessions", () => {
   type Receipt = { note_id: string; created_at: string };
   type Page = { notes: { note_id: string; text: string }[]; next_before_note_id: string | null };
@@ -89,6 +110,12 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(await call(reader, "search_tasks", { query: "old follow-up" })).toMatchObject({ total: 1 });
     expect(await call(reader, "read_attachment", { attachment_id: saved.note_id })).toMatchObject({ value: note.text });
     await call(writer, "close_ledger", { ledger_id });
+    const prior = { ledger_ids: [ledger_id], questions: ["STAGED INPUT"] };
+    expect(await call(reader, "search_prior_work", prior)).toMatchObject({ total: 1, results: [
+      { record_id: item_id, notes: { total: 2, match_id: saved.note_id },
+        excerpts: expect.arrayContaining([expect.objectContaining({ reader: "read_attachment", note_id: saved.note_id })]) },
+    ] });
+    expect(await call(reader, "search_prior_work", { ...prior, search_task_notes: false })).toMatchObject({ total: 0 });
     expect(await call(reader, "append_task_note", args)).toEqual(saved);
     expect(error(await writer.callTool({ name: "append_task_note", arguments: { ...args, request_id: "new" } })).code).toBe("LEDGER_CLOSED");
     expect(await call(reader, "get_list_item", { item_id })).toEqual(detail);
@@ -123,6 +150,57 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(error(await reader.callTool({ name: "append_task_note", arguments: { ...args, request_id: "wrong-owner" } })).code).toBe("ATTACHMENT_OWNER_MISMATCH");
     expect(await call(reader, "search_tasks", { ledger_ids: [ledger], query: note.text })).toMatchObject({ total: 0 });
     expect(await call(reader, "search_tasks", { ledger_ids: [target], query: note.text })).toMatchObject({ total: 1, tasks: [{ item_id, note_count: 11 }] });
+  });
+
+  it("matches literal note text once per entry and binds both searches to their note filters", async () => {
+    const [writer, reader] = clients, actor_id = "lead", model = "test/model", ledger_id = ledger;
+    await reader.listTools();
+    const { queue_id } = createQueue(db, { ledger_id, name: "Check", mode: "fifo", actor_id }).queue;
+    const filters = { note_query: "RETRY %_\u03c2", limit: 1 };
+    const text = "Retry %_\u03a3 in the client";
+    const queue = "find_queue_items", tickets = "list_mcp_feedback";
+    expect(await call(reader, queue, filters)).toMatchObject({ total: 0 });
+    expect(await call(reader, tickets, filters)).toMatchObject({ feedback: [] });
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name='ledger_record_notes'").get()).toBeUndefined();
+    const ids: string[] = [], feedback: string[] = [], matches: string[] = [], replies: string[] = [];
+    for (const request_id of ["first", "second", "third"]) {
+      const item_id = enqueueQueueItem(db, { queue_id, actor_id, content: text, request_id }).item.item_id;
+      const { feedback_id } = await call<{ feedback_id: string }>(writer, "report_mcp_feedback",
+        { actor_id, model, request_id, kind: "bug", title: "Failure", description: request_id });
+      ids.push(item_id);
+      feedback.push(feedback_id);
+      for (const key of ["old", "new"]) {
+        const message = { actor_id, request_id: key, text: request_id === "third" ? "Retry XX\u03a3" : text };
+        const entry = await call<Receipt>(writer, "append_queue_item_note", { queue_id, item_id, ...message });
+        const reply = await call<Receipt>(writer, "append_mcp_feedback_note", { model, feedback_id, ...message });
+        if (key === "new") { matches.push(entry.note_id); replies.push(reply.note_id); }
+      }
+    }
+    const scope = { ...filters, ledger_ids: [ledger_id], state: "waiting" };
+    const page = await call<{ next_cursor: string }>(reader, queue, scope);
+    expect(page).toMatchObject({ total: 2, items: [{ item_id: ids[0], note_count: 2, matching_note_id: matches[0] }] });
+    expect(await call(reader, queue, { ...scope, cursor: page.next_cursor })).toMatchObject({
+      items: [{ item_id: ids[1], matching_note_id: matches[1] }], next_cursor: null });
+    expect(await call(reader, queue, { ...scope, state: "done" })).toMatchObject({ total: 0 });
+    expect(await call(reader, queue, {})).toMatchObject({ total: 3 });
+    expect(await call(reader, tickets, { query: filters.note_query })).toMatchObject({ feedback: [] });
+    expect(await call(reader, tickets, { ...filters, query: "FIRST", kind: "bug" })).toMatchObject({
+      feedback: [{ feedback_id: feedback[0], note_count: 2, matching_note_id: replies[0] }], next_cursor: null });
+    const listed = await call<{ next_cursor: string }>(reader, tickets, filters);
+    expect(listed).toMatchObject({ feedback: [{ feedback_id: feedback[1], matching_note_id: replies[1] }] });
+    expect(await call(reader, tickets, { ...filters, cursor: listed.next_cursor })).toMatchObject({
+      feedback: [{ feedback_id: feedback[0], matching_note_id: replies[0] }], next_cursor: null });
+    for (const [name, args, cursor] of [[queue, scope, page.next_cursor], [tickets, filters, listed.next_cursor]] as const) {
+      expect(cursor).toBeTruthy();
+      expect(error(await reader.callTool({ name, arguments: { ...args, note_query: "other", cursor } })).code).toBe("CURSOR_MISMATCH");
+      for (const note_query of [" ", null, "x".repeat(257)]) {
+        expect((await reader.callTool({ name, arguments: { note_query } })).isError).toBe(true);
+      }
+    }
+    await call(writer, "append_queue_item_note", { queue_id, item_id: ids[0], ...note });
+    await call(writer, "append_mcp_feedback_note", { feedback_id: feedback[0], model, ...note });
+    expect(error(await reader.callTool({ name: queue, arguments: { ...scope, cursor: page.next_cursor } })).code).toBe("CURSOR_STALE");
+    expect(error(await reader.callTool({ name: tickets, arguments: { ...filters, cursor: listed.next_cursor } })).code).toBe("CURSOR_STALE");
   });
 
   it("keeps a finished queue result while exposing corrections and invalidating previous listings once", async () => {
@@ -183,6 +261,8 @@ describe("append-only follow-ups across two MCP sessions", () => {
     for (let i = 0; i < 10; i++) await call(writer, name, { ...args, request_id: "reply" + i, text: "detail " + i });
     const first = await call<Page>(reader, "get_mcp_feedback", { feedback_id });
     expect(first.notes.map(n => n.text)).toEqual(Array.from({ length: 10 }, (_, i) => "detail " + (9 - i)));
+    expect(await call(reader, "list_mcp_feedback", { note_query: "STAGED", status: "needs_info" }))
+      .toMatchObject({ feedback: [{ feedback_id, matching_note_id: saved.note_id, note_count: 11 }] });
     await call(writer, name, { ...args, request_id: "later", text: "x".repeat(4096) });
     expect(await call(reader, "get_mcp_feedback", { feedback_id, before_note_id: first.next_before_note_id })).toMatchObject({
       history: before.history, notes: [{ note_id: saved.note_id }], next_before_note_id: null,

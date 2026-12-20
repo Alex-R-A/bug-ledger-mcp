@@ -2516,6 +2516,49 @@ function hasScanFingerprints(db: Db): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_scan_fingerprints'").get();
 }
 
+export function assignFiles(db: Db, args: {
+  ledger_id: string; paths: string[]; actor_id: string; assigned_to: string | null;
+  expected_assigned_to?: string | null; request_id?: string;
+}) {
+  requireNonEmptyPaths(args.paths);
+  requireWorkActor(args.actor_id);
+  requireRawText(args, ["assigned_to", "expected_assigned_to"]);
+  for (const field of ["assigned_to", "expected_assigned_to"] as const) {
+    const value = args[field];
+    if (field === "expected_assigned_to" && value === undefined) continue;
+    if (value !== null && (typeof value !== "string" || !value.trim())) {
+      throw new LedgerError(`${field} must be a nonblank label or null.`, { code: "INVALID_TEXT", field });
+    }
+  }
+  const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "assign_files", actor_id: args.actor_id,
+    request_id: args.request_id, payload: { paths: args.paths, assigned_to: args.assigned_to, expected_assigned_to: args.expected_assigned_to } });
+  const previous = lookupWriteReceipt<{ changed: number; unchanged: number; already_done: number; not_tracked: string[] }>(db, request);
+  if (previous !== undefined) return previous;
+  const ledger = requireOpenLedger(db, args.ledger_id, {});
+  const paths = resolveScanPaths(ledger.repo_path, args.paths);
+  const next = args.assigned_to?.trim() ?? null;
+  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+    requireOpenLedger(db, ledger.id, {});
+    const read = db.prepare("SELECT done_at,assigned_to FROM scan_targets WHERE ledger_id=? AND path=?");
+    const update = db.prepare("UPDATE scan_targets SET assigned_to=? WHERE ledger_id=? AND path=? AND done_at IS NULL");
+    let changed = 0, unchanged = 0, already_done = 0;
+    const not_tracked: string[] = [];
+    for (const path of selectScanPaths(db, ledger.id, paths)) {
+      const row = read.get(ledger.id, path) as { done_at: string | null; assigned_to: string | null } | undefined;
+      if (!row) { not_tracked.push(path); continue; }
+      if (row.done_at !== null) { already_done++; continue; }
+      if (args.expected_assigned_to !== undefined && row.assigned_to !== args.expected_assigned_to) {
+        throw new LedgerError("A pending file has a different assignee. No files changed. Refresh list_files before retrying.", {
+          code: "ASSIGNMENT_CONFLICT", field: "expected_assigned_to", retry: "after_refresh", extra: { path, assigned_to: row.assigned_to },
+        });
+      }
+      if (row.assigned_to === next) { unchanged++; continue; }
+      changed += update.run(next, ledger.id, path).changes;
+    }
+    return { changed, unchanged, already_done, not_tracked };
+  }));
+}
+
 export function markFilesScanned(db: Db, args: {
   ledger_id: string; paths: string[]; actor_id: string; assigned_to?: string; request_id?: string; capture_hashes?: boolean;
 }) {
@@ -2566,8 +2609,7 @@ export function markFilesScanned(db: Db, args: {
     // never inserted, so a nonexistent or hallucinated file cannot be marked done and
     // inflate coverage; add_files owns inventory creation (with existence validation).
     // A deleted-but-tracked file still updates (its row exists). Already-done rows are
-    // skipped below, so this only writes a first completion; COALESCE is retained as a
-    // defensive no-op (a pending row's assigned_to is always NULL).
+    // skipped below. Preserve a pending assignment unless the caller supplies one.
     const upd = db.prepare(
       "UPDATE scan_targets SET done_at = ?, done_by = ?, assigned_to = COALESCE(?, assigned_to) WHERE ledger_id = ? AND path = ?",
     );
@@ -2615,7 +2657,7 @@ export function resetScanFiles(db: Db, args: { ledger_id: string; paths: string[
 }
 
 export function listScanTargets(db: Db, args: {
-  ledger_id: string; status?: string; dir?: string; assigned_to?: string; cursor?: string; limit?: number; check_files?: boolean;
+  ledger_id: string; status?: string; dir?: string; assigned_to?: string | null; cursor?: string; limit?: number; check_files?: boolean;
 }) {
   const status = args.status ? parseEnum(args.status, ["pending", "done", "all"], "status") : "pending";
   // Existing directory aliases require filesystem canonicalization. Resolve them
@@ -2643,14 +2685,15 @@ export function listScanTargets(db: Db, args: {
       where.push("path >= ? AND path < ? AND instr(path, ?) = 1");
       params.push(dir + "/", dir + "0", dir + "/");
     }
-    if (args.assigned_to !== undefined) {
+    if (args.assigned_to === null) where.push("assigned_to IS NULL");
+    else if (args.assigned_to !== undefined) {
       const trimmed = args.assigned_to.trim();
       where.push(trimmed === args.assigned_to ? "assigned_to = ?" : "(assigned_to = ? OR assigned_to = ?)");
       params.push(args.assigned_to); if (trimmed !== args.assigned_to) params.push(trimmed);
     }
     const whereSql = where.join(" AND ");
 
-    const scope = JSON.stringify({ status, dir: dir ?? null, assigned_to: args.assigned_to ?? null });
+    const scope = JSON.stringify({ status, dir: dir ?? null, assigned_to: args.assigned_to ?? null, ...(args.assigned_to === null && { unassigned: true }) });
     let afterPath: string | undefined;
     let previousFingerprint: string | undefined;
     if (args.cursor !== undefined) {
@@ -4098,6 +4141,40 @@ function clearAttachmentReadCache(): void {
   attachmentReadCacheOwner = undefined;
 }
 
+export function verifiedAttachmentBody(db: Db, metadata: Pick<AttachmentMetadata, "attachment_id" | "hash" | "char_length" | "byte_length">,
+  encoding = db.pragma("encoding", { simple: true }) as string): string {
+  // Decode the bytes in the database's own encoding before trusting the
+  // logical UTF-8 hash. SQLite's normal TEXT conversion can replace invalid
+  // bytes with U+FFFD, concealing corruption of an original U+FFFD.
+  const stored = db.prepare("SELECT typeof(content) AS content_type, CASE WHEN typeof(content)='text' THEN CAST(content AS BLOB) END AS content_bytes FROM attachments WHERE id=?")
+    .get(metadata.attachment_id) as { content_type: string; content_bytes: unknown } | undefined;
+  let body: string | undefined;
+  let invalidEncoding = false;
+  if (stored?.content_type === "text" && Buffer.isBuffer(stored.content_bytes)) {
+    try {
+      body = new TextDecoder(encoding.toLowerCase(), { fatal: true, ignoreBOM: true }).decode(stored.content_bytes);
+    } catch {
+      invalidEncoding = true;
+    }
+  }
+  const computedHash = typeof body === "string" ? createHash("sha256").update(body, "utf8").digest("hex") : undefined;
+  const computedCharLength = typeof body === "string" ? body.length : undefined;
+  const computedByteLength = typeof body === "string" ? Buffer.byteLength(body, "utf8") : undefined;
+  if (typeof body !== "string" || computedHash !== metadata.hash
+    || computedCharLength !== metadata.char_length || computedByteLength !== metadata.byte_length) {
+    throw new LedgerError("Stored attachment content does not match its recorded integrity metadata.", {
+      code: "ATTACHMENT_INTEGRITY_ERROR", field: "attachment_id", retry: "manual_decision",
+      extra: { attachment_id: metadata.attachment_id,
+        recorded_hash: metadata.hash, recorded_char_length: metadata.char_length, recorded_byte_length: metadata.byte_length,
+        ...(typeof body === "string"
+          ? { computed_hash: computedHash, computed_char_length: computedCharLength, computed_byte_length: computedByteLength }
+          : { content_type: stored?.content_type ?? "undefined", ...(invalidEncoding ? { invalid_encoding: encoding } : {}) }),
+      },
+    });
+  }
+  return body;
+}
+
 export function readAttachment(db: Db, args: { attachment_id: string; offset?: number; max_chars?: number; expected_hash?: string }) {
   const offset = args.offset === undefined ? 0 : args.offset;
   const maxChars = args.max_chars === undefined ? 4000 : args.max_chars;
@@ -4132,37 +4209,7 @@ export function readAttachment(db: Db, args: { attachment_id: string; offset?: n
       && cached.dataVersion === dataVersion && cached.totalChanges === totalChanges) {
       content = cached.content;
     } else {
-      // Decode the bytes in the database's own encoding before trusting the
-      // logical UTF-8 hash. SQLite's normal TEXT conversion can replace invalid
-      // bytes with U+FFFD, concealing corruption of an original U+FFFD.
-      const stored = db.prepare("SELECT typeof(content) AS content_type, CASE WHEN typeof(content)='text' THEN CAST(content AS BLOB) END AS content_bytes FROM attachments WHERE id=?")
-        .get(args.attachment_id) as { content_type: string; content_bytes: unknown } | undefined;
-      const encoding = db.pragma("encoding", { simple: true }) as string;
-      let body: string | undefined;
-      let invalidEncoding = false;
-      if (stored?.content_type === "text" && Buffer.isBuffer(stored.content_bytes)) {
-        try {
-          body = new TextDecoder(encoding.toLowerCase(), { fatal: true, ignoreBOM: true }).decode(stored.content_bytes);
-        } catch {
-          invalidEncoding = true;
-        }
-      }
-      const computedHash = typeof body === "string" ? createHash("sha256").update(body, "utf8").digest("hex") : undefined;
-      const computedCharLength = typeof body === "string" ? body.length : undefined;
-      const computedByteLength = typeof body === "string" ? Buffer.byteLength(body, "utf8") : undefined;
-      if (typeof body !== "string" || computedHash !== metadata.hash
-        || computedCharLength !== metadata.char_length || computedByteLength !== metadata.byte_length) {
-        throw new LedgerError("Stored attachment content does not match its recorded integrity metadata.", {
-          code: "ATTACHMENT_INTEGRITY_ERROR", field: "attachment_id", retry: "manual_decision",
-          extra: { attachment_id: metadata.attachment_id,
-            recorded_hash: metadata.hash, recorded_char_length: metadata.char_length, recorded_byte_length: metadata.byte_length,
-            ...(typeof body === "string"
-              ? { computed_hash: computedHash, computed_char_length: computedCharLength, computed_byte_length: computedByteLength }
-              : { content_type: stored?.content_type ?? "undefined", ...(invalidEncoding ? { invalid_encoding: encoding } : {}) }),
-          },
-        });
-      }
-      content = body;
+      content = verifiedAttachmentBody(db, metadata);
       if (cacheAllowed) {
         clearAttachmentReadCache();
         if (content.length <= ATTACHMENT_READ_CACHE_BYTES / 2) {
