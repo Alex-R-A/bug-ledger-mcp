@@ -95,6 +95,13 @@ afterEach(() => {
 });
 
 describe("MCP input strictness", () => {
+  it("rejects an exact data filter whose literal would be rounded by the JSON parser", async () => {
+    const params = { name: "search_tasks", arguments: { data_filter: { path: ["weight"], equals: 1 } } };
+    const encoded = JSON.stringify(params).replace('"equals":1', '"equals":1.0000000000000001');
+    expect(expectTextError(await rpc("tools/call", params, 5000, encoded))).toContain("data_filter.equals");
+    expect(expectStructuredSuccess(await rpc("tools/call", params))).toMatchObject({ total: 0 });
+  });
+
   it("rejects unsafe integer literals on the wire before storing task data or queue receipts", async () => {
     const ledger = expectStructuredSuccess(await rpc("tools/call", { name: "create_ledger",
       arguments: { project_key: "exact-numbers", repo_path: project, name: "exact" } }));

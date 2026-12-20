@@ -5,7 +5,7 @@ import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./com
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
 import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText } from "./ops.js";
-import { assertWellFormedText, canonicalTags, formatBugId, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson } from "./util.js";
+import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, UNKNOWN_TIMESTAMP_SORT_KEY, registerTimestampSortKey, timestampSortKey } from "./timestamps.js";
@@ -261,6 +261,7 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
 }
 
 type TaskSearchArgs = { ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
+  data_filter?: { path: string[]; equals: string | number | boolean | null };
   created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
 type TaskSearchRecord = { item_id: string; list_id: string; list_revision?: number; ledger_id: string; content: string; status: "pending" | "done"; tags: string[];
   assigned_to: string | null; created_by: string; created_at: string; completed_by: string | null; completed_at: string | null; resolution?: unknown; data?: unknown };
@@ -278,6 +279,16 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     fail(`max_bytes must be a safe integer between 1 and ${COMPACT_MAX_BYTES}.`, "INVALID_MAX_BYTES", "max_bytes");
   }
   if (!["all", "pending", "done"].includes(status)) fail("status must be all, pending, or done.", "INVALID_FILTER", "status");
+  const filter = args.data_filter;
+  if (filter !== undefined) {
+    if (!filter || !Array.isArray(filter.path) || !filter.path.length || filter.path.length > MAX_JSON_DEPTH
+      || filter.path.some(key => typeof key !== "string" || key.length > MAX_FIELD_CHARS)
+      || (filter.equals !== null && !["string", "boolean", "number"].includes(typeof filter.equals))
+      || (typeof filter.equals === "string" && filter.equals.length > MAX_FIELD_CHARS)) {
+      fail("Supply a nonempty path of string keys and a scalar or null for equals.", "INVALID_FILTER", "data_filter");
+    }
+    stringifyJsonValue(filter.equals, "data_filter.equals", true);
+  }
   if (args.query !== undefined) text(args.query, "query");
   if (args.assigned_to !== undefined && args.assigned_to !== null) text(args.assigned_to, "assigned_to");
   const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
@@ -286,6 +297,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids);
     const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized,
+      ...(filter && { data_filter: createHash("sha256").update(JSON.stringify([filter.path, filter.equals])).digest("hex") }),
       assigned_to: args.assigned_to === undefined ? { omitted: true } : args.assigned_to, created_since: createdSince ?? null, completed_since: completedSince ?? null });
     const after = cursor(args.cursor, scope);
     datedCursor(after);
@@ -323,10 +335,24 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     type TaskKey = { id: string; created_at: string; list_id: string; ledger_id: string; list_revision?: number };
     const query = args.query?.toLowerCase(), matchesQuery = query === undefined ? undefined : textMatcher(query), pageKeys: TaskKey[] = [], hash = createHash("sha256");
     let total = 0, anchorFound = after === undefined;
-    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${query === undefined ? "" : ",i.content"} ${from} ORDER BY i.created_at,i.id`)
-      .iterate(...params) as Iterable<TaskKey & { content?: string }>;
+    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${query === undefined ? "" : ",i.content"}${filter ? ",i.data_json" : ""} ${from} ORDER BY i.created_at,i.id`)
+      .iterate(...params) as Iterable<TaskKey & { content?: string; data_json?: string | null }>;
     for (const row of candidates) {
       if (matchesQuery !== undefined && !matchesQuery(row.content!)) continue;
+      if (filter) {
+        if (row.data_json == null) continue;
+        let value = parseStoredJson(row.data_json, "data", { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.id }, true);
+        for (const key of filter.path) {
+          if (value === null || typeof value !== "object" || isDeferredJsonNumber(value) || !Object.hasOwn(value, key)
+            || (Array.isArray(value) && !/^(0|[1-9]\d*)$/.test(key))) {
+            value = undefined;
+            break;
+          }
+          value = (value as Record<string, unknown>)[key];
+        }
+        assertNotDeferredJsonNumber(value);
+        if (value !== filter.equals) continue;
+      }
       total++;
       hash.update(JSON.stringify([row.created_at, row.id])).update("\n");
       if (after && !anchorFound) {

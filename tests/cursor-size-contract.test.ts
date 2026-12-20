@@ -108,6 +108,7 @@ describe("compiled MCP cursor bounds", () => {
       "get_compact_bugs.cursor": 512,
       "list_files.cursor": MAX_CURSOR_CHARS,
       "list_queues.cursor": MAX_CURSOR_CHARS,
+      "find_queue_items.cursor": MAX_CURSOR_CHARS,
       "list_queue_items.cursor": MAX_CURSOR_CHARS,
       "list_items.cursor": MAX_CURSOR_CHARS,
       "list_lists.cursor": MAX_CURSOR_CHARS,

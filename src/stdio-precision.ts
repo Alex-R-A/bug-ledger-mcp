@@ -4,8 +4,9 @@ import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { Readable, Transform, type TransformCallback, Writable } from "node:stream";
 import { preservesJsonNumber } from "./util.js";
 
-// These are the tool fields whose arbitrary JSON is stored as evidence.
+// Preserve numeric input when saving evidence or testing exact equality.
 const protectedFields: Record<string, readonly string[]> = {
+  search_tasks: ["data_filter"],
   create_list: ["data"],
   add_list_item: ["data", "child_list_data"],
   mark_list_items_done: ["resolution"],
@@ -72,7 +73,7 @@ function protectFrame(frame: Buffer): Buffer {
     if (typeof value === "number" && value > 0) {
       const span = bad[value - 1];
       if (!span) throw new Error("Cannot identify a JSON numeric token.");
-      // Signed zero survives the SDK parser and is rejected by boundedJson.
+      // Signed zero survives the SDK parser and is rejected by the JSON validators.
       return Buffer.from(text.slice(0, span.start) + "-0" + text.slice(span.end), "utf8");
     }
     if (Array.isArray(value)) { for (const child of value) pending.push(child); }

@@ -27,7 +27,7 @@ import { getCompactBugs, COMPACT_BUG_FIELDS } from "./compact-reads.js";
 import { searchCompactBugs } from "./compact-search.js";
 import { searchPriorWork } from "./prior-work.js";
 import { findSimilarToBug, findSimilarToDraft, searchAttachments } from "./discovery.js";
-import { createQueue, enqueueQueueItem, enqueueQueueItems, finishQueueItem, getQueueItem, listQueueItems, listQueues, parkQueueItem, queueItemOutput, releaseQueueItem, resumeQueueItem, takeQueueItem } from "./queues.js";
+import { createQueue, enqueueQueueItem, enqueueQueueItems, findQueueItems, finishQueueItem, getQueueItem, listQueueItems, listQueues, parkQueueItem, queueItemOutput, releaseQueueItem, resumeQueueItem, takeQueueItem } from "./queues.js";
 import { appendBugLocations, APPEND_LOCATION_LIMIT, BUG_LOCATION_LIMIT } from "./bug-locations.js";
 import { addBugReference, listBugReferences, removeBugReference } from "./bug-references.js";
 import { readBugField, readBugFields, readBugNote, listBugNotes, BUG_FIELD_ROOTS, MAX_BUG_FIELD_SELECTIONS, MAX_BUG_FIELD_PATH_SEGMENTS } from "./bug-fields.js";
@@ -374,7 +374,8 @@ CHOOSE THE SMALLEST READ
 - list_lists: discover containers. list_items: page one container's direct entries. Set include_data=false to omit stored data payloads. get_list_tree: inspect the hierarchy or one subtree.
 - search_tasks: query task leaves across ledgers. For tasks currently done since a time, use completed_since; the response's total field is the count, so you need not page through the tasks.
 - list_queues: discover FIFO/LIFO queues. list_queue_items: inspect waiting, reserved, parked or finished entries without taking work.
-- search_bugs(changed_since=...): catch up on bugs filed, judged, noted, reassigned, resolved, edited or given attachments since a time, without a saved cursor. list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots. Resume with after_event_id and omit snapshots with include_values=false. Use search_bugs(commit_hash=...) for an exact saved fix reference.
+- search_bugs(changed_since=...): catch up on bugs filed, judged, noted, reassigned, resolved, edited or given attachments since a time, without a saved cursor. list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots. Resume with after_event_id and omit snapshots with include_values=false.
+- search_bugs(commit_hash=...) matches the current reference. Add include_commit_history=true for previous and corrected references. Use evidence_after_resolution=true to review closed bugs with later evidence or ambiguous timestamps.
 - find_overlapping_bugs: same-ledger location-overlap clusters. find_similar_titles: same-ledger title pairs. find_cross_ledger_duplicates: qualified pairs from different ledgers.
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
@@ -428,7 +429,7 @@ COUNTS, DATES AND MONITORING
 - Start monitoring from summarize_ledgers.change_cursor with the same ledger selection, then retain list_bug_changes.next_cursor even when a page is empty. Omit the cursor to start from recorded history. Discard feed cursors after restoring or replacing database history.
 - Case-insensitive text searches use Unicode lowercase and treat both Greek sigma forms alike; they do not apply full Unicode case folding. Bug prose search includes appended bug notes and trims leading/trailing query whitespace. whole_word=true requires query or queries and matches the literal term or phrase with Unicode word boundaries, excluding matches inside concurrency, currency_code or currencyCode when querying currency. Default substring search remains available; no stemming or semantic matching is performed.
 - search_bugs(reporter_actor=...) matches that exact literal reporter label. Use compact fields reporter_actor and created_at with severity/verdict/resolution for personal filing reports; ledger_summary totals cover the entire ledger, not one reporter.
-- search_tasks queries match leaf content only and require all requested tags. Use search_prior_work to search resolutions or nested task data. Each tag there is an independent lead. Attachment bodies are excluded.
+- search_tasks matches query against leaf content and requires all requested tags. Use data_filter={"path":["priority"],"equals":"P1"} for one exact field inside data. Use search_prior_work for text in resolutions or nested task data. Each tag there is an independent lead. Attachment bodies are excluded.
 
 READ SIZE AND SOURCE CHECKS
 - get_compact_bugs, search_prior_work, search_bugs(view="compact"), find_similar_to_bug, find_similar_to_draft and search_attachments default max_bytes=16384, maximum 1048576. The hard UTF-8 budget covers JSON.stringify of the entire successful result_data, including envelope, cursor and outcomes. MCP text duplication, wire framing and whole-call errors are excluded. BUDGET_TOO_SMALL requires a larger budget.
@@ -480,6 +481,7 @@ QUEUES
 - take_queue_item atomically reserves the next waiting entry. Only a claim with state=reserved owns work. Repeating a request_id returns that call's original outcome, so a request_id that once returned state=empty always returns empty. To check again for work, use a new request_id.
 - finish_queue_item needs the returned reservation_token and reserving actor_id. It finishes only queue work, never the linked bug/task. Pass result to save the outcome; list_queue_items returns it with the finished entry. release_queue_item returns unfinished work to its original enqueue position; To recover work from a stopped worker, another actor reads reservation.reservation_token from list_queue_items(state=reserved), makes sure the worker has really stopped, calls release_queue_item, then take_queue_item.
 - remaining_work.total counts actionable bugs and pending tasks. Its pending_queue_items counts unfinished queue entries separately. Use list_queue_items(include_bug_resolution=true) to see whether a linked report needs bug work and where duplicates point.
+- find_queue_items accepts a reference with kind, ledger_id and record_id. Omit ledger_ids to include queues owned elsewhere. Use reserved_by for active reservations or unfinished_with_resolved_bug=true to review outstanding work after bug closure. Pass queue_id and item_id to get_queue_item for the saved outcome.
 - park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
 - Reservations do not expire automatically. Actor labels and tokens coordinate cooperative clients, not authenticated access. Explicit release must be coordinated with the original worker; a token cannot stop external code edits already underway. FIFO/LIFO defines acquisition order, not completion order across workers.
 - Existing enqueue/take/finish/release outcomes remain recoverable after the queue's ledger closes. A new entry, reservation, completion or release still requires its owning ledger open.
@@ -1538,6 +1540,27 @@ server.registerTool("get_queue_item", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => getQueueItem(db, args)));
 
+server.registerTool("find_queue_items", {
+  description: "Find entries across queues by linked bug or task, active reservation owner, state or queue owner ledger. Omit ledger_ids to include cross-ledger work. Pass each queue_id and item_id to get_queue_item for instructions and saved results. This search never reserves or finishes work.",
+  inputSchema: z.strictObject({
+    reference: queueReferenceInput.optional().describe("Use the current address. Set kind to bug or item and record_id to the bug ID or task item ID."),
+    ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Restrict queue owners only. Omit to search all ledgers."),
+    state: lenientEnum(["waiting", "reserved", "parked", "done", "all"]).optional(),
+    reserved_by: nonBlank.optional().describe("Exact actor label on a current reservation. Omit state or use reserved."),
+    unfinished_with_resolved_bug: z.boolean().optional().describe("Only waiting, reserved or parked entries linked to a currently resolved bug. Check whether follow-up work remains."),
+    limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(), max_chars: queuePageBudget,
+  }),
+  outputSchema: z.strictObject({
+    total: z.number().int().min(0), returned: z.number().int().min(0), next_cursor: z.string().nullable(), serialized_chars: z.number().int().min(0),
+    items: z.array(z.strictObject({
+      ledger_id: z.string(), queue_id: z.string(), queue_name: z.string(), queue_revision: z.number().int().positive(),
+      item_id: z.string(), sequence: z.number().int().positive(), state: queueItemOutput.shape.state, reference: queueItemOutput.shape.reference,
+      reserved_by: z.string().nullable(), reserved_at: z.string().nullable(), parked_reason: z.string().nullable(),
+    })),
+  }),
+  annotations: { readOnlyHint: true, openWorldHint: false },
+}, args => run(() => findQueueItems(db, args)));
+
 server.registerTool("list_queue_items", {
   description: "Inspect queue entries in FIFO/LIFO order. For a single entry use get_queue_item. Set include_bug_resolution=true for each linked bug's actionable status, verdict, resolution and canonical reference when duplicated. Each entry's state (waiting, reserved, parked or done) is separate from the linked bug's state. On CURSOR_STALE, restart without a cursor.",
   inputSchema: z.strictObject({ queue_id: nonBlank, state: lenientEnum(["waiting", "reserved", "parked", "done", "all"]).optional(), include_data: z.boolean().optional(),
@@ -1849,6 +1872,12 @@ server.registerTool("summarize_ledgers", {
 }, (args) => run(() => summarizeLedgers(db, args)));
 
 const bugChangeOutput = {
+  commit_matches: z.array(z.enum(["current", "previous", "corrected"])).optional().describe("Labels apply only to the requested hash. Previous includes fixes cleared on reopening. Corrected means a correction removed this reference. Check get_bugs with include_history=true for the reason."),
+  post_resolution_evidence: z.strictObject({
+    closed_at: z.string(), notes: z.number().int().nonnegative(), attachments: z.number().int().nonnegative(),
+    latest_note_at: z.string().nullable(), latest_attachment_at: z.string().nullable(),
+    tied_notes: z.number().int().nonnegative(), tied_attachments: z.number().int().nonnegative(),
+  }).optional().describe("Counts and latest timestamps cover strictly later evidence. Tied timestamps have separate counts because their order is unknown."),
   changes: z.array(z.enum(BUG_CHANGES)).optional().describe("Only with changed_since: what happened to the bug since then. work_updated means assignee, work state or blocker."),
   last_changed_at: z.string().optional(),
 };
@@ -1861,7 +1890,9 @@ server.registerTool("search_bugs", {
     query: nonBlank.optional().describe("Case-insensitive literal text in bug prose or appended notes, with leading/trailing query whitespace trimmed. Unicode lowercase treats both Greek sigma forms alike; full Unicode case folding is not applied. Default substring matching; whole_word=true adds word boundaries. Attachment contents are not searched."),
     queries: z.array(nonBlank).min(1).max(MAX_SEARCH_QUERIES).optional().describe(`1 to ${MAX_SEARCH_QUERIES} search terms, each matched like query. Returns bugs containing any of them: matched_queries on each bug names the terms it contains, and query_totals gives the number of bugs per term. Use instead of query.`),
     whole_word: z.boolean().optional().describe("Default false. True requires query or queries and excludes matches adjacent to Unicode letters, numbers, combining marks or connector punctuation, including underscore. No stemming or semantic matching."),
-    commit_hash: nonBlank.optional().describe("Exact stored fix reference, including case. Use the full hash for Git-verified fixes. No prefix expansion or matches in notes."),
+    commit_hash: nonBlank.optional().describe("Exact current fix reference, including case. Use the full hash for Git-verified fixes. No prefix expansion or matches in notes."),
+    include_commit_history: z.boolean().optional().describe("With commit_hash, also search earlier references across reopenings and corrections. Inspect commit_matches. Other filters use current bug state."),
+    evidence_after_resolution: z.boolean().optional().describe("Review currently closed bugs with notes or attachments later than or tied with the latest open-to-closed event. Ties alone are ambiguous. See post_resolution_evidence."),
     reporter_actor: nonBlank.optional().describe("Exact literal reporter actor label, including case and surrounding spaces. Omit for all reporters; this filters both summary and compact views."),
     status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
     file: nonBlank.optional().describe("Absolute file path or file URL; matches primary or additional recorded locations. Within each ledger, a recorded path takes precedence over its current symlink target."), dir: nonBlank.optional().describe("Absolute directory path or file URL; includes recorded files in descendant directories."),
@@ -2182,8 +2213,12 @@ const taskSearchOutput = z.strictObject({
 });
 const taskSearchStub = z.strictObject({ list_revision:expectedRevision.optional(),item_id:z.string(),list_id:z.string(),ledger_id:z.string(),truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Search task leaves across ledgers by content, tags, dates or assignee. Set include_list_revision=true for guarded batch updates. Use search_prior_work for matches inside resolutions, data or bug notes. Use include_resolution=false for discovery without completion bodies; optional max_bytes independently bounds the complete result. Oversized tasks become explicit identity stubs; read_list_item_field retrieves their content or resolution. For currently done tasks since a time, use completed_since; the response's total field is the count. Filters combine with AND; restart stale cursors.",
+  description: "Search task leaves by content, exact data field, tags, dates or assignee. Set include_list_revision=true for guarded batch updates. Use search_prior_work for text anywhere in resolutions, data or bug notes. Use include_resolution=false to omit completion bodies. Optional max_bytes bounds the complete result. Oversized tasks become explicit identity stubs. Use read_list_item_field for their content or resolution. For tasks currently done since a time, use completed_since. Total counts all matches. Filters combine with AND. Restart stale cursors.",
   inputSchema: z.strictObject({
+    data_filter: z.strictObject({
+      path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).max(MAX_JSON_DEPTH).describe("Start inside data. Use literal keys or zero-based array indices as strings."),
+      equals: z.union([z.string().max(MAX_FIELD_CHARS), z.number(), z.boolean(), z.null()]).describe("Exact JSON scalar. Null matches explicit null only. Strings are case sensitive."),
+    }).optional().describe('Example {"path":["priority"],"equals":"P1"}. Works with include_data=false. Missing fields never match.'),
     ledger_ids:ledgerSelection,status:lenientEnum(["pending","done","all"]).optional().describe("Default all; pending includes legacy non-done tasks. Search results report those tasks as pending."),query:nonBlank.optional().describe("Case-insensitive substring of task content only; data JSON and attachments are not searched."),tags:z.array(storedTag).optional().describe("All normalized requested tags must match."),assigned_to:nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."),
     created_since:zonedTimestamp.optional().describe("Inclusive task-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."),completed_since:zonedTimestamp.optional().describe("Inclusive completion bound for tasks done now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened tasks and conflicts with status=pending."),include_data:z.boolean().optional().describe("Default false; true includes stored task data independently of include_resolution. Identity stubs omit all bodies."),
     include_list_revision:z.boolean().optional().describe("Default false. Include list_revision on every entry, even a truncated one. Read omitted fields before deciding what to change."),

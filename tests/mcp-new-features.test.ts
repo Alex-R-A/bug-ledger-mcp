@@ -145,3 +145,88 @@ describe("argument checks that only the server makes", () => {
     expect(await refused("report_bug", { ...report(), observed: "o" })).toContain("belongs inside reproduction.");
   });
 });
+
+describe("cross-session searches through the MCP client", () => {
+  it("discovers outstanding cross-ledger work after a second fix and follows the bug across a move", async () => {
+    const actor_id = "coord", bug_id = await file({ verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" });
+    const target = { ledger_id: ledger, bug_id, actor_id };
+    const owner = (await ok("create_ledger", { name: "dispatch", project_key: "wire", repo_path: repo })).ledger_id;
+    const queue_id = ((await ok("create_queue", { ledger_id: owner, name: "dispatch", mode: "fifo", actor_id })).queue as Reply).queue_id;
+    const reference = { kind: "bug", ledger_id: ledger, record_id: bug_id };
+    const added = await ok("enqueue_queue_item", { queue_id, actor_id, request_id: "dispatch", items: [
+      { reference }, { reference, content: "review" }, { content: "unrelated" },
+    ] });
+    const item_id = (added.items as Reply[])[1].item_id;
+    const find = (args: Reply) => ok("find_queue_items", args);
+    const matches = await find({ reference, limit: 1 });
+    expect(matches).toMatchObject({ total: 2, returned: 1, items: [{ ledger_id: owner, sequence: 1, state: "waiting" }] });
+    expect(await find({ reference, ledger_ids: [ledger] })).toMatchObject({ total: 0 });
+    expect(await find({ reference, cursor: matches.next_cursor })).toMatchObject({ items: [{ item_id, sequence: 2 }], next_cursor: null });
+    expect(await refused("find_queue_items", { state: "reserved", cursor: matches.next_cursor })).toContain("CURSOR_MISMATCH");
+    await ok("park_queue_item", { queue_id, item_id, expected_queue_revision: (matches.items as Reply[])[0].queue_revision,
+      reason: "await fix", actor_id });
+    expect(await refused("find_queue_items", { reference, cursor: matches.next_cursor })).toContain("CURSOR_STALE");
+    const taken = await ok("take_queue_item", { queue_id, actor_id, request_id: "pick" });
+    expect(await find({ reserved_by: actor_id })).toMatchObject({ total: 1, items: [{ state: "reserved", reserved_by: actor_id }] });
+    expect(await find({ reserved_by: "COORD" })).toMatchObject({ total: 0 });
+    const outstanding = { ledger_ids: [owner], unfinished_with_resolved_bug: true };
+    expect(await find(outstanding)).toMatchObject({ total: 0 });
+    const fix = { ...target, resolution: "fixed", verify_commit: false };
+    await ok("resolve_bug", { ...fix, commit_hash: "old-fix", expected_revision: 1 });
+    await ok("reopen_bug", { ...target, reason: "regression", expected_revision: 2 });
+    await ok("resolve_bug", { ...fix, commit_hash: "new-fix", expected_revision: 3 });
+    await ok("append_bug_note", { ...target, text: "rechecked" });
+    const moved = await ok("move_bug", { ...target, target_ledger_id: owner, expected_revision: 4 });
+    const filters = { ledger_ids: [owner], commit_hash: "old-fix", include_commit_history: true, evidence_after_resolution: true };
+    for (const view of ["summary", "compact"]) {
+      expect(await ok("search_bugs", { view, ...filters })).toMatchObject({ total: 1, bugs: [{
+        bug_id: moved.bug_id, commit_matches: ["previous"], post_resolution_evidence: { attachments: 0 },
+      }] });
+    }
+    expect(await find(outstanding)).toMatchObject({ total: 2, items: [{ state: "reserved" }, { state: "parked", parked_reason: "await fix" }] });
+    await ok("finish_queue_item", { queue_id, actor_id, item_id: (taken.item as Reply).item_id,
+      reservation_token: (taken.claim as Reply).reservation_token, result: { outcome: "verified" } });
+    expect(await find({ reserved_by: actor_id })).toMatchObject({ total: 0 });
+    const current = { kind: "bug", record_id: moved.bug_id, ledger_id: owner };
+    expect(await find({ ...outstanding, reference: current })).toMatchObject({ total: 1,
+      items: [{ item_id, state: "parked", reference: { ...current, resolution: "fixed" } }] });
+    const done = (await find({ reference: current, state: "done" })).items as Reply[];
+    expect(done).toHaveLength(1);
+    expect(done[0]).not.toHaveProperty("result");
+    expect(await ok("get_queue_item", { queue_id: done[0].queue_id, item_id: done[0].item_id }))
+      .toMatchObject({ item: { result: { outcome: "verified" } } });
+    expect(await refused("find_queue_items", { ...outstanding, state: "done" })).toContain("INVALID_FILTER");
+  });
+
+  it("matches only the selected task data value and distinguishes missing keys, types and array indexes", async () => {
+    const ledger_id = (await ok("create_ledger", { name: "filters", project_key: "wire", repo_path: repo })).ledger_id;
+    const actor_id = "dispatcher", list_id = (await ok("create_list", { name: "items", ledger_id, actor_id })).list_id;
+    const ids = [];
+    for (const data of [{ priority: "P1" }, { priority: "P10" }, { other: "P1" }, { priority: null },
+      { priority: true }, { priority: 1 }, { priority: "1" }, { priority: "P1", nested: [{ "a.b": false }] }, {}]) {
+      ids.push((await ok("add_list_item", { list_id, actor_id, content: "check", data })).item_id);
+    }
+    const search = (equals: unknown, path = ["priority"], extra = {}) => ok("search_tasks", {
+      ledger_ids: [ledger_id], status: "pending", data_filter: { path, equals }, max_bytes: 4096, ...extra,
+    });
+    const head = await search("P1", undefined, { limit: 1 });
+    expect(head).toMatchObject({ total: 2, returned: 1, next_cursor: expect.any(String) });
+    expect((head.tasks as Reply[])[0]).not.toHaveProperty("data");
+    const tail = await search("P1", undefined, { cursor: head.next_cursor });
+    expect([head, tail].map(page => (page.tasks as Reply[])[0].item_id).sort()).toEqual([ids[0], ids[7]].sort());
+    expect(await refused("search_tasks", { ledger_ids: [ledger_id], status: "pending", cursor: head.next_cursor,
+      data_filter: { path: ["other"], equals: "P1" } })).toContain("CURSOR_MISMATCH");
+    for (const [i, value] of [null, true, 1, "1"].entries()) {
+      expect(await search(value)).toMatchObject({ total: 1, tasks: [{ item_id: ids[i + 3] }] });
+    }
+    expect(await search(false, ["nested", "0", "a.b"])).toMatchObject({ total: 1, tasks: [{ item_id: ids[7] }] });
+    expect(await search(1, ["nested", "length"])).toMatchObject({ total: 0 });
+    expect(await search(false, ["nested", "00", "a.b"])).toMatchObject({ total: 0 });
+    expect(await search("p1")).toMatchObject({ total: 0 });
+    expect(await refused("search_tasks", { data_filter: { path: [], equals: null } })).toContain("path");
+    const queue_id = ((await ok("create_queue", { ledger_id: ledger, actor_id, mode: "fifo", name: "handoff" })).queue as Reply).queue_id;
+    const reference = { ledger_id, kind: "item", record_id: ids[0] };
+    await ok("enqueue_queue_item", { queue_id, actor_id, reference, request_id: "task" });
+    expect(await ok("find_queue_items", { reference })).toMatchObject({ total: 1, items: [{ queue_id, reference }] });
+  });
+});

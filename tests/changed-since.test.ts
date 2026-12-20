@@ -27,6 +27,74 @@ const ref = (bug_id: string) => ({ ledger_id: id, bug_id, actor_id: "b" });
 const since = (minute: number, extra = {}) => Object.fromEntries(searchBugs(db, { changed_since: at(minute).toISOString(), ...extra }).bugs.map(found => [found.title, (found as { changes?: string[] }).changes]));
 
 describe("search_bugs changed_since", () => {
+  it("distinguishes past fixes, corrections and live references at tied timestamps in both search views", () => {
+    const verified = { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" };
+    const old = bug("regression", verified), wrong = bug("typo", verified), current = bug("still current", verified);
+    const commit_hash = "Earlier", filters = { commit_hash, include_commit_history: true };
+    const fix = { resolution: "fixed" as const, commit_hash, verify_commit: false, expected_revision: 1 };
+    for (const key of [old, wrong, current]) resolveBug(db, { ...ref(key), ...fix });
+    reopenBug(db, { ...ref(old), expected_revision: 2, reason: "regression" });
+    correctBug(db, { ...ref(wrong), expected_revision: 2, override_reason: "typo", changes: { commit_hash: "other" } });
+    expect(searchBugs(db, { ...filters, status: "open" }).bugs).toMatchObject([{ bug_id: old, commit_matches: ["previous"] }]);
+    resolveBug(db, { ...ref(old), ...fix, expected_revision: 3, commit_hash: "replacement" });
+    for (const search of [searchBugs, searchCompactBugs]) {
+      expect(search(db, { commit_hash }).bugs).toMatchObject([{ bug_id: current }]);
+      expect(search(db, { ...filters, commit_hash: "earlier" }).total).toBe(0);
+      const first = search(db, { ...filters, limit: 1 });
+      expect(first).toMatchObject({ total: 3, bugs: [{ bug_id: old, commit_matches: ["previous"] }] });
+      expect(search(db, { ...filters, cursor: first.next_cursor! }).bugs).toMatchObject([
+        { bug_id: wrong, commit_matches: ["corrected"] }, { bug_id: current, commit_matches: ["current"] },
+      ]);
+      expect(() => search(db, { commit_hash, cursor: first.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+      expect(() => search(db, { include_commit_history: true })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
+    }
+    const dest = ledger("moved");
+    const moved = moveBug(db, { ...ref(old), target_ledger_id: dest, expected_revision: 4 });
+    expect(searchBugs(db, { ...filters, ledger_ids: [dest] }).bugs).toMatchObject([{ bug_id: moved.bug_id, commit_matches: ["previous"] }]);
+  });
+
+  it("compares evidence to the last actual close, separates ties and follows moves", () => {
+    const verified = { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" };
+    const before = bug("before", verified), after = bug("after", verified), tied = bug("ambiguous", verified);
+    const close = (key: string, expected_revision = 1) => resolveBug(db, { ...ref(key), resolution: "fixed", expected_revision });
+    appendBugNote(db, { ...ref(before), text: "before" });
+    clock(1);
+    for (const key of [before, after, tied]) close(key);
+    appendBugNote(db, { ...ref(tied), text: "same millisecond" });
+    addAttachment(db, { ...ref(tied), name: "same", content: "same" });
+    clock(2);
+    appendBugNote(db, { ...ref(after), text: "review" });
+    addAttachment(db, { ...ref(after), name: "trace", content: "body" });
+    addAttachment(db, { ledger_id: id, name: "unrelated", content: "test", actor_id: "a" });
+    db.prepare("UPDATE attachments SET subject_id='b2',created_at='2025-12-31T19:02:00-05:00' WHERE name='trace'").run();
+    clock(3);
+    appendBugNote(db, { ...ref(after), text: "second review" });
+    clock(4);
+    correctBug(db, { ...ref(after), expected_revision: 2, override_reason: "disposition", changes: { resolution: "already_fixed" } });
+    const filter = { evidence_after_resolution: true, project_key: "p", ledger_ids: [id] };
+    for (const search of [searchBugs, searchCompactBugs]) {
+      const first = search(db, { ...filter, limit: 1 });
+      expect(first).toMatchObject({ total: 2, bugs: [{ bug_id: after, post_resolution_evidence: {
+        closed_at: at(1).toISOString(), notes: 2, attachments: 1, tied_notes: 0, tied_attachments: 0,
+        latest_note_at: at(3).toISOString(), latest_attachment_at: at(2).toISOString() } }] });
+      expect(search(db, { ...filter, cursor: first.next_cursor! }).bugs).toMatchObject([{ bug_id: tied,
+        post_resolution_evidence: { notes: 0, attachments: 0, latest_note_at: null, latest_attachment_at: null, tied_notes: 1, tied_attachments: 1 } }]);
+      expect(() => search(db, { ...filter, evidence_after_resolution: false, cursor: first.next_cursor! }))
+        .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+      expect(() => search(db, { ...filter, status: "open" })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
+    }
+    clock(5);
+    reopenBug(db, { ...ref(tied), expected_revision: 2, reason: "repeat" });
+    expect(searchBugs(db, filter).total).toBe(1);
+    close(tied, 3);
+    expect(searchBugs(db, filter).total).toBe(1);
+    const dest = ledger("another");
+    moveBug(db, { ...ref(after), target_ledger_id: dest, expected_revision: 3 });
+    expect(searchBugs(db, filter).total).toBe(0);
+    expect(searchCompactBugs(db, { ...filter, ledger_ids: [dest], fields: [], changed_since: at(2).toISOString() }).bugs)
+      .toMatchObject([{ ledger_id: dest, changes: expect.arrayContaining(["moved"]), post_resolution_evidence: { notes: 2, attachments: 1 } }]);
+  });
+
   it("distinguishes one closure from a later supplement even at the same millisecond", () => {
     const verified = { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" };
     const initial = bug("initial", verified), later = bug("later", verified), reason = bug("reason", verified);

@@ -170,10 +170,17 @@ false to record an external reference without checking it. The same rules apply
 to a new `changes.commit_hash` in `correct_bug`. Put `verify_commit` at the top
 level. Ledger only checks a commit when you supply a new reference.
 
-To find every bug fixed by a particular commit, pass `commit_hash` to
-`search_bugs`. It matches the exact stored value, including case, across the
-selected ledgers. Use the full ID for Git-verified commits. A short historical
-reference matches only its stored spelling. Use `query` for mentions in prose.
+By default, `search_bugs` with `commit_hash` matches only the current reference,
+including case. Use the full ID for Git-verified commits and the exact stored
+spelling for external or short references. Use `query` for mentions in prose.
+
+To investigate a regression, also set `include_commit_history:true`. Each
+`commit_matches` label describes the requested reference alone. `current`
+means the bug still names it. `previous` includes fixes cleared by reopening.
+`corrected` means a correction replaced or cleared it. Read `get_bugs` with
+`include_history:true` to check the reason before treating it as a real fix.
+One reference can have several labels on the same bug. Other filters use the
+current bug state. Select the compact `commit_hash` field for the current value.
 
 The combined summary's **open** count includes those unresolved refuted and
 duplicate reports. Use **actionable open** for remaining bug work: open reports
@@ -199,6 +206,15 @@ appears as `resolution_edited` even if the same window includes `resolved`.
 This includes adding a missing commit or reason with a later `resolve_bug`.
 Older releases did not distinguish that second write from the initial closure,
 so older history can still show only `resolved`.
+
+Use `search_bugs` with `evidence_after_resolution:true` to review currently
+closed reports with notes or attachments added after or at the same instant
+as the last open-to-closed transition. A correction between closed dispositions
+does not restart the interval. Reports without a recorded closure are excluded.
+In `post_resolution_evidence`, `notes`, `attachments`, `latest_note_at` and
+`latest_attachment_at` cover strictly later evidence. The separate `tied_notes`
+and `tied_attachments` counts flag unknown ordering. A match with only ties is
+ambiguous. Review the evidence before deciding whether to reopen the bug.
 
 Use `ledger_summary` for a ledger's severity totals instead of reading every
 report. A reporter-filtered compact search can provide current severity and
@@ -298,6 +314,13 @@ request `include_list_revision:true` in `search_tasks`. Copy each task's
 assignment, completion or reopening. Truncated records include these keys
 too. Read any omitted fields needed for the decision before acting.
 
+To find a specific task metadata value, pass `data_filter` to `search_tasks`.
+For example, `{"path":["priority"],"equals":"P1"}` tests the top-level priority
+inside `data`. Use literal keys and zero-based array indices as strings, such
+as `["checks","0","passed"]`. Strings match exactly, including case. Numbers,
+booleans and strings stay distinct. Null matches an explicit null alone.
+Missing paths never match. Filtering works even when `include_data` is false.
+
 The optional `max_bytes` limit on `search_tasks` bounds the complete
 successful result data, including totals and the continuation cursor, from 1 to
 1048576 UTF-8 bytes. These options work independently; existing defaults remain.
@@ -349,8 +372,9 @@ establish an edit conflict. A bare legacy bug number in prose is ambiguous.
 The search covers task instructions, current resolution text, bug prose,
 judgments and bug notes across all states. It includes refuted findings
 and duplicates. Check the canonical pointer and the report's own evidence.
-`search_tasks` still searches content alone. For gaps, repeat the same
-search without a cursor and with `data_mode` set to `values`. This also
+The `query` argument of `search_tasks` searches content alone. To search task
+data without knowing its shape, repeat `search_prior_work` without a cursor
+and with `data_mode` set to `values`. This also
 searches nested strings on previously unmatched tasks. Matches inside
 data come first in this mode. Keys alone do not match. Use
 `list_work_history` for earlier decisions cleared by reopening and
@@ -413,6 +437,16 @@ A linked record has its own separate `record_id`. The reply includes any
 recorded result. Set `include_data` to true for the original data. Both
 `get_queue_item` and `list_queue_items` accept `include_bug_resolution` to
 show the current resolution of linked bugs alongside their queue states.
+
+Starting with a bug or task, use `find_queue_items` with a `reference` containing
+`kind` (`bug` or `item`), current `ledger_id` and `record_id`. Omit `ledger_ids`
+to find entries in queues owned elsewhere. Supplying it restricts queue owners.
+Use `reserved_by` for an exact active worker label or `state` for a queue state.
+`unfinished_with_resolved_bug:true` finds outstanding work linked to closed
+bugs. Follow-up checks may still be necessary. Nothing is finished automatically.
+Use the returned `queue_id` and `item_id` with `get_queue_item` for details.
+Results follow queue owner, queue ID and enqueue sequence. Restart without a
+cursor on `CURSOR_STALE`.
 
 For shorter help, use
 `how_to_use_this_mcp` with `section:index` or a section name from the index.

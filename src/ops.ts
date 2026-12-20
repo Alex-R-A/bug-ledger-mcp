@@ -4471,6 +4471,8 @@ export interface BugSearchArgs {
   project_key?: string;
   bug_id?: string;
   commit_hash?: string;
+  include_commit_history?: boolean;
+  evidence_after_resolution?: boolean;
   query?: string;
   queries?: string[];
   status?: "open" | "closed" | "all";
@@ -4499,6 +4501,12 @@ export const MAX_SEARCH_QUERIES = 50;
 export const BUG_CHANGES = ["filed", "verdict_set", "note_added", "attachment_added", "work_updated", "resolved", "reopened", "resolution_edited",
   "duplicate_updated", "location_updated", "reference_updated", "moved", "report_edited"] as const;
 export type BugChange = { changes: typeof BUG_CHANGES[number][]; last_changed_at: string };
+type CommitMatch = "current" | "previous" | "corrected";
+type LaterEvidence = {
+  closed_at: string; notes: number; attachments: number; latest_note_at: string | null; latest_attachment_at: string | null;
+  tied_notes: number; tied_attachments: number;
+};
+export type BugSearchDetails = Partial<BugChange> & { commit_matches?: CommitMatch[]; post_resolution_evidence?: LaterEvidence };
 const CHANGE_OF_FIELD: Record<string, typeof BUG_CHANGES[number]> = {
   verdict: "verdict_set", verdict_rationale: "verdict_set", counter_evidence: "verdict_set", verifier_actor: "verdict_set", verified_at: "verdict_set",
   assigned_to: "work_updated", work_state: "work_updated", blocking_reason: "work_updated",
@@ -4555,6 +4563,50 @@ function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
   }));
 }
 
+// A correction between closed dispositions can change resolver.at without
+// starting a new interval. Follow the bug UID back through any moves.
+const LAST_CLOSURE = `(SELECT e.at FROM bug_events e WHERE e.bug_uid=b.uid
+  AND e.event_type='resolved' AND e.old_resolution='open' AND e.new_resolution!='open' ORDER BY e.id DESC LIMIT 1)`;
+
+function evidenceAfterResolution(db: Db, selected: string[] | null, project: string | undefined) {
+  const found = new Map<string, LaterEvidence>();
+  // Read timestamps only. Compare instants, including legacy time zone offsets.
+  const rows = db.prepare(`WITH evidence AS (
+      SELECT ledger_id,bug_seq AS seq,created_at,'note' AS kind FROM bug_notes
+      UNION ALL
+      SELECT ledger_id,ledger_attachment_bug_seq(subject_id),created_at,'attachment' FROM attachments WHERE subject_kind='bug'
+    )
+    SELECT b.ledger_id,b.seq,v.kind,${LAST_CLOSURE} AS closed_at,
+      ledger_timestamp_millis(v.created_at,'created_at',b.ledger_id,b.seq) AS instant
+    FROM evidence v JOIN bugs b ON b.ledger_id=v.ledger_id AND b.seq=v.seq
+    WHERE b.resolution!='open'
+      ${selected ? `AND b.ledger_id IN (${selected.map(() => "?").join(",")})` : ""}
+      ${project === undefined ? "" : "AND b.ledger_id IN (SELECT id FROM ledgers WHERE project_key COLLATE BINARY=?)"}`)
+    .iterate(...(selected ?? []), ...(project === undefined ? [] : [project])) as Iterable<{
+      ledger_id: string; seq: number; kind: "note" | "attachment"; closed_at: string | null; instant: number;
+    }>;
+  for (const row of rows) {
+    if (row.closed_at === null) continue;
+    const closed = timestampMillis(row.closed_at);
+    if (closed === undefined) throw new LedgerError("Invalid stored closure timestamp.", {
+      code: "INVALID_STORED_TIMESTAMP", field: "resolved_at", extra: { ledger_id: row.ledger_id, seq: row.seq },
+    });
+    if (row.instant < closed) continue;
+    const key = `${row.ledger_id}/${row.seq}`;
+    const entry = found.get(key) ?? { closed_at: row.closed_at, notes: 0, attachments: 0, latest_note_at: null,
+      latest_attachment_at: null, tied_notes: 0, tied_attachments: 0 };
+    const note = row.kind === "note";
+    if (row.instant === closed) entry[note ? "tied_notes" : "tied_attachments"]++;
+    else {
+      entry[note ? "notes" : "attachments"]++;
+      const latest = note ? "latest_note_at" : "latest_attachment_at";
+      if (row.instant > timestampSortKey(entry[latest])) entry[latest] = new Date(row.instant).toISOString();
+    }
+    found.set(key, entry);
+  }
+  return found;
+}
+
 export function normalizeBugSearch(args: BugSearchArgs) {
   const limit = storageReadLimit(args.limit);
   const status = args.status === undefined ? "all" : args.status;
@@ -4584,6 +4636,15 @@ export function normalizeBugSearch(args: BugSearchArgs) {
       throw new LedgerError("Use the exact stored commit reference.", { code: "INVALID_FILTER", field: "commit_hash" });
     }
     assertWellFormedText(args.commit_hash, "commit_hash");
+  }
+  if (args.include_commit_history !== undefined && (typeof args.include_commit_history !== "boolean"
+    || (args.include_commit_history && args.commit_hash === undefined))) {
+    throw new LedgerError("Use include_commit_history=true with an exact commit_hash.", { code: "INVALID_FILTER", field: "include_commit_history" });
+  }
+  if (args.evidence_after_resolution !== undefined && (typeof args.evidence_after_resolution !== "boolean"
+    || (args.evidence_after_resolution && (status === "open" || args.actionable_only)))) {
+    throw new LedgerError("evidence_after_resolution=true requires currently closed bugs. Omit status=open and actionable_only=true.",
+      { code: "INVALID_FILTER", field: "evidence_after_resolution" });
   }
   if (args.reporter_actor !== undefined && (typeof args.reporter_actor !== "string" || !args.reporter_actor.trim())) {
     throw new LedgerError("reporter_actor must be a non-empty actor label.", { code: "INVALID_FILTER", field: "reporter_actor" });
@@ -4649,10 +4710,20 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     ...(args.whole_word === true ? { whole_word: true } : {}),
     ...(args.reporter_actor === undefined ? {} : { reporter_actor: args.reporter_actor }),
     ...(args.commit_hash === undefined ? {} : { commit_hash: args.commit_hash }),
+    ...(args.include_commit_history && { include_commit_history: true }),
+    ...(args.evidence_after_resolution && { evidence_after_resolution: true }),
     ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
   // A single query and a list share one path: a bug matches when any term occurs.
   const terms = queries ?? (query === undefined ? undefined : [query]);
   const changes = changedSince === undefined ? undefined : bugChangesSince(db, changedSince);
+  const evidence = args.evidence_after_resolution ? evidenceAfterResolution(db, selected, project) : undefined;
+  // Reopening forcibly clears a reference too. The preceding resolution edit
+  // distinguishes that from a correction even if timestamps are identical.
+  const order = args.include_commit_history ? editLogRowid(db) : undefined;
+  const history = order ? db.prepare(`SELECT e.forced, e.new_value IS NULL AS cleared,
+    (SELECT r.new_value FROM edit_log r WHERE r.ledger_id=e.ledger_id AND r.bug_seq=e.bug_seq
+      AND r.field='resolution' AND r.${order}<e.${order} ORDER BY r.${order} DESC LIMIT 1) AS disposition
+    FROM edit_log e WHERE e.ledger_id=? AND e.bug_seq=? AND e.field='commit_hash' AND e.old_value COLLATE BINARY=?`) : undefined;
   const matchTerms = terms === undefined ? undefined : multiTextMatcher(terms, args.whole_word === true);
   const queryTotals = queries?.map(term => ({ query: term, total: 0 }));
   function* rows(after?: readonly [string, number]) {
@@ -4668,17 +4739,23 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     if (confidence !== undefined) { where.push("b.confidence=?"); params.push(confidence); }
     if (verdict !== undefined) { where.push("b.verdict=?"); params.push(verdict); }
     if (args.reporter_actor !== undefined) { where.push("b.reporter_actor COLLATE BINARY=?"); params.push(args.reporter_actor); }
-    if (args.commit_hash !== undefined) { where.push("b.commit_hash COLLATE BINARY=?"); params.push(args.commit_hash); }
+    if (args.commit_hash !== undefined) {
+      if (history) {
+        where.push(`(b.commit_hash COLLATE BINARY=? OR EXISTS (SELECT 1 FROM edit_log h
+          WHERE h.ledger_id=b.ledger_id AND h.bug_seq=b.seq AND h.field='commit_hash'
+          AND (h.old_value COLLATE BINARY=? OR h.new_value COLLATE BINARY=?)))`);
+        params.push(args.commit_hash, args.commit_hash, args.commit_hash);
+      } else { where.push("b.commit_hash COLLATE BINARY=?"); params.push(args.commit_hash); }
+    }
     if (args.actionable_only === true) where.push("b.resolution='open' AND b.verdict!='refuted' AND b.duplicate_of_uid IS NULL");
     if (status === "open") where.push("b.resolution='open'");
-    if (status === "closed" || resolvedSince !== undefined) where.push("b.resolution!='open'");
+    if (status === "closed" || resolvedSince !== undefined || evidence) where.push("b.resolution!='open'");
     if (createdSince !== undefined) {
       where.push("ledger_timestamp_millis(b.created_at,'created_at',b.ledger_id,COALESCE(b.public_id,'B-'||printf('%03d',b.seq)))>=?");
       params.push(Date.parse(createdSince));
     }
     if (resolvedSince !== undefined) {
-      where.push(`ledger_timestamp_millis((SELECT e.at FROM bug_events e WHERE e.bug_uid=b.uid
-        AND e.event_type='resolved' AND e.old_resolution='open' AND e.new_resolution!='open' ORDER BY e.id DESC LIMIT 1),
+      where.push(`ledger_timestamp_millis(${LAST_CLOSURE},
         'resolved_at',b.ledger_id,COALESCE(b.public_id,'B-'||printf('%03d',b.seq)))>=?`);
       params.push(Date.parse(resolvedSince));
     }
@@ -4727,14 +4804,26 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     }
     const columns = compactKeys ? "b.ledger_id, b.seq" + (terms === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
     const continuation = after ? ", (b.ledger_id>? OR (b.ledger_id=? AND b.seq>?)) AS is_after_cursor" : "";
-    const candidates = db.prepare(`SELECT ${columns}${continuation}${terms === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")}`}
+    const candidates = db.prepare(`SELECT ${columns}${history ? ", b.commit_hash" : ""}${continuation}${terms === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")}`}
       FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}
       ORDER BY b.ledger_id, b.seq`);
     const notes = terms === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
-    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; matched_queries?: string[]; change?: BugChange } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
-      const change = changes?.get(`${row.ledger_id}/${row.seq}`);
+    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; matched_queries?: string[]; commit_hash?: string | null; details?: BugSearchDetails } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+      const key = `${row.ledger_id}/${row.seq}`;
+      const change = changes?.get(key);
       if (changes !== undefined && change === undefined) continue;
-      if (change !== undefined) row.change = change;
+      const later = evidence?.get(key);
+      if (evidence && !later) continue;
+      if (change || later) row.details = { ...change, ...(later && { post_resolution_evidence: later }) };
+      if (history) {
+        const matches = new Set<CommitMatch>();
+        if (row.commit_hash === args.commit_hash) matches.add("current");
+        for (const edit of history.iterate(row.ledger_id, row.seq, args.commit_hash) as Iterable<{ forced: number; cleared: number; disposition: string | null }>) {
+          matches.add(edit.forced && !(edit.cleared && edit.disposition === "open") ? "corrected" : "previous");
+        }
+        if (!matches.size) matches.add("previous");
+        row.details = { ...row.details, commit_matches: [...matches] };
+      }
       if (matchTerms !== undefined) {
         const match = matchTerms();
         // One query needs any match; several need every text until all are found.
@@ -4801,7 +4890,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         throw new LedgerError("Invalid search_bugs cursor.", { code: "INVALID_CURSOR", field: "cursor" });
       }
     }
-    const page: (Pick<CrossLedgerBugRow, "ledger_id" | "seq"> & { matched_queries?: string[]; change?: BugChange })[] = [];
+    const page: (Pick<CrossLedgerBugRow, "ledger_id" | "seq"> & { matched_queries?: string[]; details?: BugSearchDetails })[] = [];
     const membershipHash = createHash("sha256");
     let total = 0;
     for (const row of rows(after)) {
@@ -4809,7 +4898,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
       membershipHash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
       if (after && !row.is_after_cursor) continue;
       if (page.length <= limit) {
-        page.push({ ledger_id: row.ledger_id, seq: row.seq, change: row.change, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
+        page.push({ ledger_id: row.ledger_id, seq: row.seq, details: row.details, ...(row.matched_queries ? { matched_queries: row.matched_queries } : {}) });
       }
     }
     const fingerprint = membershipHash.digest("hex");
@@ -4849,7 +4938,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
         const bugId = row.public_id ?? formatBugId(row.seq);
         return {
           ledger_id: row.ledger_id, bug_id: bugId, title: row.title, created_at: row.created_at,
-          ...(key.matched_queries ? { matched_queries: key.matched_queries } : {}), ...key.change,
+          ...(key.matched_queries ? { matched_queries: key.matched_queries } : {}), ...key.details,
           resolution: row.resolution, verdict: row.verdict, severity: row.severity,
           actionable: isActionableBug(row), self_verified: row.verifier_actor !== null && row.verifier_actor === row.reporter_actor,
           ...(row.duplicate_of_uid == null ? {} : { canonical_bug_ref: (resolveCanonical ??= makeCanonicalResolver(db))(row.duplicate_of_uid).ref }),

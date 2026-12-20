@@ -107,7 +107,8 @@ function reference(db: Db, input: QueueReference): { kind: "bug" | "item"; id: s
   });
   return { kind: "item", id: input.record_id, ledger_id: input.ledger_id };
 }
-function referenceView(db: Db, row: ItemRow, includeBugResolution: boolean, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>) {
+type ReferenceRow = Pick<ItemRow, "id" | "queue_id" | "reference_kind" | "reference_id" | "reference_ledger_id">;
+function referenceView(db: Db, row: ReferenceRow, includeBugResolution: boolean, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>) {
   if (!row.reference_kind) return null;
   if (row.reference_kind === "bug") {
     const target = db.prepare(`SELECT ledger_id,seq,public_id,title${includeBugResolution ? ",resolution,verdict,duplicate_of_uid" : ""} FROM bugs WHERE uid=?`).get(row.reference_id) as {
@@ -440,6 +441,76 @@ export function listQueues(db: Db, args: { ledger_id: string; limit?: number; cu
       queues.push(value); chars += length;
     }
     return { total, returned: queues.length, queues, serialized_chars: chars, next_cursor: more ? encode({ version: 1, scope, fingerprint, after: queues.at(-1)!.name }) : null };
+  }).deferred();
+}
+
+export function findQueueItems(db: Db, args: {
+  reference?: QueueReference; ledger_ids?: string[]; state?: string; reserved_by?: string; unfinished_with_resolved_bug?: boolean;
+  limit?: number; cursor?: string; max_chars?: number;
+}) {
+  const state = parseEnum(args.state ?? "all", ["waiting", "reserved", "parked", "done", "all"], "state");
+  const limit = size(args.limit, 100, "limit", 1, 500), budget = size(args.max_chars, MAX_FIELD_CHARS, "max_chars", 1000, MAX_FIELD_CHARS);
+  if (args.reserved_by !== undefined) {
+    text(args.reserved_by, "reserved_by");
+    if (state !== "all" && state !== "reserved") fail("reserved_by requires an active reservation.", "INVALID_FILTER", "state");
+  }
+  if (args.unfinished_with_resolved_bug !== undefined && typeof args.unfinished_with_resolved_bug !== "boolean") {
+    fail("unfinished_with_resolved_bug must be boolean.", "INVALID_FILTER", "unfinished_with_resolved_bug");
+  }
+  if (args.unfinished_with_resolved_bug && (state === "done" || args.reference?.kind === "item")) {
+    fail("Select unfinished entries linked to bugs only.", "INVALID_FILTER", "unfinished_with_resolved_bug");
+  }
+  if (args.ledger_ids !== undefined && (!Array.isArray(args.ledger_ids) || !args.ledger_ids.length || args.ledger_ids.length > 500)) {
+    fail("Select 1 to 500 queue owner ledgers.", "INVALID_LEDGER_SELECTION", "ledger_ids");
+  }
+  return db.transaction(() => {
+    const owners = args.ledger_ids && [...new Set(args.ledger_ids)].sort();
+    const target = args.reference === undefined ? undefined : reference(db, args.reference);
+    const where: string[] = [], params: string[] = [];
+    if (owners) {
+      for (const owner of owners) { text(owner, "ledger_ids"); getLedger(db, owner); }
+      where.push(`q.ledger_id IN (${owners.map(() => "?").join(",")})`); params.push(...owners);
+    }
+    if (target) { where.push("i.reference_kind=? AND i.reference_id=?"); params.push(target.kind, target.id); }
+    if (state !== "all") { where.push("i.state=?"); params.push(state); }
+    if (args.reserved_by !== undefined) { where.push("c.actor_id COLLATE BINARY=?"); params.push(args.reserved_by); }
+    if (args.unfinished_with_resolved_bug) {
+      where.push(`i.state!='done' AND i.reference_kind='bug' AND EXISTS
+        (SELECT 1 FROM bugs b WHERE b.uid=i.reference_id AND b.resolution!='open')`);
+    }
+    const scope = digest(JSON.stringify(["find_queue_items", owners, target?.kind, target?.id, state, args.reserved_by, !!args.unfinished_with_resolved_bug]));
+    const cursor = decode(args.cursor, scope), start = (cursor?.after ?? 0) as number;
+    if (cursor && (!Number.isSafeInteger(cursor.after) || start < 1 || typeof cursor.fingerprint !== "string")) {
+      fail("Invalid queue search cursor.", "INVALID_CURSOR", "cursor");
+    }
+    // Only read discovery metadata. Outcomes and instructions can be large and
+    // are available separately from get_queue_item using the returned IDs.
+    type Match = ReferenceRow & { ledger_id: string; queue_name: string; queue_revision: number; sequence: number;
+      state: ItemState; reserved_by: string | null; reserved_at: string | null; parked_reason: string | null };
+    const rows = db.prepare(`SELECT q.ledger_id,q.name AS queue_name,q.revision AS queue_revision,i.queue_id,i.id,i.seq AS sequence,
+      i.state,i.reference_kind,i.reference_id,i.reference_ledger_id,c.actor_id AS reserved_by,c.reserved_at,
+      CASE WHEN i.state='parked' THEN i.parked_reason END AS parked_reason
+      FROM queue_items i JOIN queues q ON q.id=i.queue_id
+      LEFT JOIN queue_claims c ON i.state='reserved' AND c.id=i.active_claim_id AND c.state='reserved'
+      ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY q.ledger_id,i.queue_id,i.seq`).iterate(...params) as Iterable<Match>;
+    const hash = createHash("sha256"), items = [], canonical = makeCanonicalResolver(db);
+    let total = 0, chars = 0, full = false;
+    for (const row of rows) {
+      hash.update(JSON.stringify([row.id, row.queue_revision]));
+      if (total++ < start || full || items.length === limit) continue;
+      const value = { ledger_id: row.ledger_id, queue_id: row.queue_id, queue_name: row.queue_name,
+        queue_revision: row.queue_revision, item_id: row.id, sequence: row.sequence, state: row.state,
+        reserved_by: row.reserved_by, reserved_at: row.reserved_at, parked_reason: row.parked_reason,
+        reference: referenceView(db, row, true, canonical) };
+      const length = JSON.stringify(value).length;
+      if (items.length && chars + length > budget) { full = true; continue; }
+      items.push(value); chars += length;
+    }
+    const fingerprint = hash.digest("hex"), after = start + items.length;
+    if (cursor && cursor.fingerprint !== fingerprint) stale();
+    if (cursor && start >= total) fail("Invalid queue search position.", "INVALID_CURSOR", "cursor");
+    return { total, returned: items.length, items, serialized_chars: chars,
+      next_cursor: after < total ? encode({ version: 1, scope, fingerprint, after }) : null };
   }).deferred();
 }
 
