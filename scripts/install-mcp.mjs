@@ -608,6 +608,10 @@ async function verifyLedger(database, backup, deep = false) {
     writeFileSync(file, "", { flag: "wx", mode: 0o600 });
     await db.backup(file, { progress: () => 1024 });
     guard.assertPath();
+    // The copy is self-contained. Release the source WAL snapshot before
+    // verification, keeping the path guard until the backup is finalized.
+    db.close();
+    db = undefined;
     const copy = connectSqlite(file, { fileMustExist: true });
     try {
       copy.pragma("journal_mode = DELETE");

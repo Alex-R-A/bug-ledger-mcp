@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
 import { searchTasks } from "../src/extended-ops.js";
+import { appendTaskNote } from "../src/ops.js";
 
 let directory: string, db: Db;
 const ledgerId = "L-task-budget", listId = "list-root", createdAt = "2026-01-01T00:00:00.000Z", completedAt = "2026-01-02T00:00:00.000Z";
@@ -41,6 +42,20 @@ function exactPage(tasks: unknown[], total = tasks.length, nextCursor: string | 
 }
 
 describe("task search resolution projection and strict response budgets", () => {
+  it("prioritizes a note link over counts without sacrificing a fitting identity", () => {
+    task("oversize", "z".repeat(20000));
+    const { note_id } = appendTaskNote(db, { ledger_id: ledgerId, item_id: "oversize", actor_id: "review", request_id: "one", text: "matched" });
+    const identity = stub("oversize"), link = { ...identity, matching_note_id: note_id };
+    const evidence = { ...link, note_count: 1, attachment_count: 1 };
+    const search = (max_bytes: number) => searchTasks(db, { query: "matched", max_bytes });
+    for (const entry of [identity, link, evidence]) {
+      const expected = exactPage([entry]);
+      expect(search(expected.max_bytes)).toEqual(expected);
+    }
+    expect(search(exactPage([evidence]).max_bytes - 1).tasks).toEqual([link]);
+    expect(() => search(exactPage([identity]).max_bytes - 1)).toThrowError(expect.objectContaining({ code: "BUDGET_TOO_SMALL" }));
+  });
+
   it("does not fetch large payloads for tasks beyond the budgeted page", () => {
     for (let index = 0; index < 65; index++) task(`task-${String(index).padStart(3, "0")}`, "fixture", { data: { payload: "x".repeat(5000) } });
     const original = db.prepare; let hydrated: string[] = [], payloadBytes = 0;

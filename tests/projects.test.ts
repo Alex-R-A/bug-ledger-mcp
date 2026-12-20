@@ -41,13 +41,19 @@ describe("first-class project containers", () => {
     old.scope = JSON.stringify(["project_notes", p.project_id]);
     expect(() => listProjectNotes(db, { project_id: p.project_id, cursor: Buffer.from(JSON.stringify(old)).toString("base64url") }))
       .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
-    const received: string[] = []; let cursor: string | null = null;
-    do {
-      const result = listProjectNotes(db, { project_id: p.project_id, limit: 1, ...(cursor === null ? {} : { cursor }) });
-      received.push(...result.notes.map(note => note.note_id)); cursor = result.next_cursor;
-    } while (cursor !== null);
-    expect(received).toEqual([notes[4].note_id, notes[3].note_id,
-      ...[notes[0].note_id, notes[2].note_id].sort(), notes[1].note_id]);
+    const expected = [notes[4].note_id, notes[3].note_id, ...[notes[0].note_id, notes[2].note_id].sort(), notes[1].note_id];
+    for (const order of ["oldest", "newest"] as const) {
+      const received: string[] = [];
+      let result = listProjectNotes(db, { project_id: p.project_id, order, limit: 1 });
+      for (;;) {
+        received.push(...result.notes.map(note => note.note_id));
+        if (result.next_cursor === null) break;
+        result = listProjectNotes(db, { project_id: p.project_id, order, limit: 1, cursor: result.next_cursor });
+      }
+      expect(received).toEqual(order === "oldest" ? expected : [...expected].reverse());
+    }
+    expect(() => listProjectNotes(db, { project_id: p.project_id, order: "newest", cursor: first.next_cursor! }))
+      .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
     db.prepare("UPDATE project_notes SET created_at='2000-01-02T00:00:00Z' WHERE id=?").run(notes[1].note_id);
     expect(() => listProjectNotes(db, { project_id: p.project_id, cursor: first.next_cursor! }))
       .toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
@@ -78,6 +84,10 @@ describe("first-class project containers", () => {
       return statement;
     }) as Db["prepare"];
     try {
+      const index = listProjectNotes(db, { project_id: p.project_id, order: "newest", include_text: false, max_chars: 3000 });
+      expect(index.notes[0]).toMatchObject({ note_id: "N-100", actor_id });
+      expect(index.notes[0]).not.toHaveProperty("text");
+      expect(hydrated).toBe(0);
       const first = listProjectNotes(db, { project_id: p.project_id, limit: 100, max_chars: 3000 });
       expect(first).toMatchObject({ total: 101, returned: 1 }); expect(first.next_cursor).toEqual(expect.any(String));
       expect(hydrated).toBe(2); expect(active).toBe(0);

@@ -81,6 +81,40 @@ describe("bug-ledger-mcp setup", () => {
     expect(existsSync(defaultDatabase())).toBe(false);
   });
 
+  it("allows WAL checkpoints on the source while checking snapshot attachments", () => {
+    ok(run(["setup", "claude"]));
+    const db = openDb(defaultDatabase());
+    try {
+      db.exec("CREATE TABLE checkpoint_probe(id INTEGER PRIMARY KEY)");
+      db.pragma("wal_checkpoint(TRUNCATE)");
+      // Write after the copy is complete, at the real verification query.
+      const hook = join(pkg, "checkpoint.mjs");
+      writeFileSync(hook, `
+        import Database from "better-sqlite3";
+        import { connectSqlite } from "./dist/db.js";
+        const prepare = Database.prototype.prepare;
+        Database.prototype.prepare = function(sql, ...args) {
+          if (this.name.endsWith("ledger.partial") && sql.includes("FROM attachments")) {
+            const writer = connectSqlite(${JSON.stringify(defaultDatabase())}, { fileMustExist: true });
+            try {
+              writer.exec("INSERT INTO checkpoint_probe VALUES(1)");
+              const { log, checkpointed } = writer.pragma("wal_checkpoint(PASSIVE)")[0];
+              if (log > 0 && checkpointed === log) console.error("Source checkpoint complete");
+            } finally { writer.close(); }
+          }
+          return prepare.call(this, sql, ...args);
+        };
+      `);
+      const backup = run(["backup", "--deep"], { env: { NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + JSON.stringify(hook)).trim() } });
+      const path = ok(backup).trim().split("Verified Ledger backup: ")[1];
+      expect(backup.stderr).toContain("Source checkpoint complete");
+      expect(db.prepare("SELECT count(*) FROM checkpoint_probe").pluck().get()).toBe(1);
+      const snapshot = new Database(path, { fileMustExist: true, readonly: true });
+      try { expect(snapshot.prepare("SELECT count(*) FROM checkpoint_probe").pluck().get()).toBe(0); }
+      finally { snapshot.close(); }
+    } finally { db.close(); }
+  });
+
   it("checks attachment bytes on the backup only when requested and retains a failing snapshot", () => {
     ok(run(["setup", "claude"]));
     const db = openDb(defaultDatabase());

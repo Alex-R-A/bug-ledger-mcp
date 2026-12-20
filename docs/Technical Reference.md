@@ -126,10 +126,10 @@ outcome, so polling again requires a new ID. Use the reservation token to
 receipts are retained. References follow moved records, and removed list items
 remain visible as unavailable.
 
-Queue references and related links show the first line of a linked task, up to
-240 UTF-16 code units. When `title_truncated` is true, pass the reference's
-`record_id` as `item_id` to `get_list_item` for the full current task. The
-display limit leaves the stored task and historical link receipts intact.
+Queue references and related links skip leading whitespace and show up to
+240 UTF-16 code units of the first nonblank line. When `title_truncated` is
+true, pass the reference's `record_id` as `item_id` to `get_list_item` for the
+full current task. Stored tasks and historical link receipts stay intact.
 
 Recorded queue outcomes can be recovered after ledger closure without changing
 the archive. New work still requires an open ledger. Retrying JSON data permits
@@ -355,13 +355,14 @@ too. Read any omitted fields needed for the decision before acting.
 
 For `mark_list_items_done`, include `note_count` and `attachment_count` in
 each expectation to guard a review against new evidence. Copy the counts
-from the item in `get_list_item`, using zero for absent counts. Attachments
+from the first `get_list_item` page, using zero for absent counts. Attachments
 include notes. A mismatch on a pending task cancels the batch with
 `EVIDENCE_CHANGED`. Review the evidence before retrying.
 
 `remaining_work` and `list_items` return full text by default. Set `max_bytes`
-(1 to 1048576) for first-line previews up to 240 UTF-16 units. The budget
-covers the entire successful result data, including the cursor, in UTF-8.
+(1 to 1048576) for previews up to 240 UTF-16 units. Task previews skip leading
+whitespace and stop at the first line break. The budget covers the entire
+successful result data, including the cursor, in UTF-8.
 Look for `title_truncated` or `content_truncated`. Fetch the full task with
 `get_list_item`. In this mode `list_items` omits data and resolutions unless
 you set `include_data` or `include_resolution` to true. Keep preview mode
@@ -376,12 +377,13 @@ Missing paths never match. Filtering works even when `include_data` is false.
 
 The optional `max_bytes` limit on `search_tasks` bounds the complete
 successful result data, including totals and the continuation cursor, from 1 to
-1048576 UTF-8 bytes. These options work independently; existing defaults remain.
-A task that cannot fit on its own is returned as an explicit identity stub with
-`truncated:true`. Use `read_list_item_field` to read its content or resolution in
-chunks. Continue with `next_cursor`; a budget too small even for an identity and
-continuation returns `BUDGET_TOO_SMALL`. The surrounding MCP message is excluded
-from this limit.
+1048576 UTF-8 bytes. A task that cannot fit on its own gets an identity stub
+with `truncated:true`. Spare space goes first to matching note IDs, then to
+pairs of evidence counts. Missing counts on stubs are unknown. Use
+`get_list_item` for counts or `read_list_item_field` for chunks of task
+content or resolution. Continue with `next_cursor`. A budget too small for
+identity and continuation returns `BUDGET_TOO_SMALL`. The surrounding MCP
+message is excluded from this limit.
 
 ### Assign pending scans
 
@@ -459,9 +461,10 @@ refuted findings and duplicates. Check the canonical pointer and the
 report's own evidence. Set `search_task_notes:false` to skip only task notes.
 
 For tasks alone, `search_tasks` matches instructions or note text with
-`query`. Set `search_notes:false` for instructions alone. When only notes match,
-`matching_note_id` identifies the newest matching note. Pass it as
-`attachment_id` to `read_attachment`. Each task appears once.
+`query`. Set `search_notes:false` for instructions alone. Each task appears once.
+When only notes match, `matching_note_id` identifies the newest matching note
+if space permits. Search does not verify the note's stored length or hash.
+Pass the ID as `attachment_id` to `read_attachment` to verify and read it.
 
 To search nested task data, repeat `search_prior_work` without a cursor
 and set `data_mode` to `values`. This checks nested strings even on tasks
@@ -540,10 +543,13 @@ optional `ledger_project_note_receipts` table. Identical retries return the
 original note and revision. Changing the text or attribution under the same
 key returns `REQUEST_ID_CONFLICT`. Without a key, repeating a write appends
 another note. The `query` filter matches a literal substring, ignoring case.
+`list_project_notes` defaults to oldest first with text. Set `order` to
+`newest` and `limit` to 1 for the latest note. Use `include_text:false` for
+metadata only. Keep the same order and query when paging.
 
 Use `append_task_note` with `ledger_id` and `item_id` for a pending or
 completed task. Notes follow the task across moves. They leave the list
-revision, completion and work history intact. Task reads and search results
+revision, completion and work history intact. Full task reads and untruncated results
 show `attachment_count` when positive and `note_count` for the subset with
 `metadata.role` equal to `note`. This includes existing attachments with that
 role. Use `list_attachments` for other evidence. For a long existing note,
@@ -563,9 +569,18 @@ keys to the ticket. Different text or attribution under the same key in that
 scope returns `REQUEST_ID_CONFLICT`.
 
 `get_list_item`, `get_queue_item` and `get_mcp_feedback` include up to ten
-recent notes, newest first. For older notes pass `next_before_note_id`
-as `before_note_id` on the same record. Stop when the continuation is null
+recent notes, newest first. For older notes repeat the original call with
+`next_before_note_id` as `before_note_id`. Stop when the continuation is null
 or absent. Feedback status history pages independently.
+
+To detect new evidence during review, save the counts from the first detail
+page. Tasks and queue entries return counts under `item`. Feedback returns
+`note_count` at the top level. Use zero for missing counts on these reads.
+On each older page pass the original `note_count` as `expected_note_count`.
+For tasks also pass the original `attachment_count` as `expected_attachment_count`.
+On `EVIDENCE_CHANGED`, restart at the newest page without the old counts or
+`before_note_id`. Without the guards, a new note can fall outside the older
+pages even though their counts include it.
 
 On queue entries and feedback tickets, `note_query` matches a literal
 substring in any note, ignoring case. Use up to 256 UTF-16 units.
@@ -579,11 +594,10 @@ to catch up on notes. Supply an inclusive ISO timestamp with seconds and a
 timezone. Any `note_query` (or task `query`) must match a note at or after
 that time. For tasks this requires notes and conflicts with `search_notes:false`.
 
-Before finishing a queue entry or changing ticket status, read the current
-entry or ticket. Pass its `note_count` (zero if absent) as `expected_note_count`
-to `finish_queue_item` or `triage_mcp_feedback`. On `EVIDENCE_CHANGED`,
-read the new replies before deciding again. The queue reservation remains
-active. Ticket triage still requires `expected_revision`.
+Pass the first page's `note_count` as `expected_note_count` to
+`finish_queue_item` or `triage_mcp_feedback`. On `EVIDENCE_CHANGED`, restart
+the review before deciding again. The queue reservation remains active.
+Ticket triage still requires `expected_revision`.
 
 To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
@@ -592,6 +606,10 @@ recorded result. Set `include_data` to true for the original data. Both
 `get_queue_item` and `list_queue_items` accept `include_bug_resolution:true`
 to show a linked bug's resolution, verdict, actionable status and any
 canonical duplicate reference.
+
+Use `list_id` in `search_tasks` for direct tasks in one list, excluding nested
+lists. Use `queue_id` in `find_queue_items` for one queue. Both filters apply
+alongside `ledger_ids`. Keep the same filters on subsequent pages.
 
 Starting with a bug or task, use `find_queue_items` with a `reference` containing
 `kind` (`bug` or `item`), current `ledger_id` and `record_id`. Omit `ledger_ids`
@@ -850,7 +868,9 @@ Continue in the same shell. For a built source checkout, substitute
 
 For a standalone backup at any time, run `"$ledger" backup`. It includes
 committed writes in the write-ahead log and checks schema, integrity, foreign
-keys and ledger count. Keep the verified file under `~/.ledger/backups/`.
+keys and ledger count. The backup closes its source connection once copying
+finishes, so verification of the copy does not hold a read transaction on the
+source. Keep the verified file under `~/.ledger/backups/`.
 To also check the stored length and hash of every attachment, including
 task notes, run `"$ledger" backup --deep`. This reads the attachment bodies
 from the snapshot and takes extra time for large collections. A mismatch

@@ -5,7 +5,7 @@ import { timestampMillis } from "./timestamps.js";
 
 export const NOTE_CHARS = 4096;
 export const NOTE_PAGE = 10;
-export interface NotePageArgs { before_note_id?: string }
+export interface NotePageArgs { before_note_id?: string; expected_note_count?: number }
 export interface NoteInput { request_id: string; actor_id: string; text: string }
 type Kind = "queue" | "feedback";
 type Note = { note_id: string; actor_id: string; model?: string; created_at: string; text: string };
@@ -85,10 +85,9 @@ export function recordNoteCount(db: Db, kind: Kind, subject: string) {
   return count ? { note_count: count } : {};
 }
 
-export function requireNoteCount(db: Db, kind: Kind, subject: string, expected: number | undefined) {
-  if (expected === undefined) return;
-  const current = recordNoteCount(db, kind, subject).note_count ?? 0;
-  if (expected !== current) throw new LedgerError("Follow-up notes changed. Review this record before deciding again.", {
+export function requireNoteCount(count: number | undefined, expected: number | undefined) {
+  const current = count ?? 0;
+  if (expected !== undefined && expected !== current) throw new LedgerError("Follow-up notes changed. Restart from the newest notes before deciding.", {
     code: "EVIDENCE_CHANGED", field: "expected_note_count", retry: "after_refresh", extra: { note_count: current },
   });
 }

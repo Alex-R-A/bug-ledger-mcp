@@ -260,14 +260,14 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
   }).immediate();
 }
 
-type TaskSearchArgs = { ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
+type TaskSearchArgs = { list_id?: string; ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
   search_notes?: boolean; noted_since?: string;
   data_filter?: { path: string[]; equals: string | number | boolean | null };
   created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
 type TaskSearchRecord = { item_id: string; list_id: string; list_revision?: number; ledger_id: string; content: string; status: "pending" | "done"; tags: string[];
   note_count?: number; attachment_count?: number; matching_note_id?: string;
   assigned_to: string | null; created_by: string; created_at: string; completed_by: string | null; completed_at: string | null; resolution?: unknown; data?: unknown };
-type TaskSearchStub = Pick<TaskSearchRecord, "item_id" | "list_id" | "ledger_id" | "list_revision"> & { truncated: true };
+type TaskSearchStub = Pick<TaskSearchRecord, "item_id" | "list_id" | "ledger_id" | "list_revision" | "matching_note_id" | "note_count" | "attachment_count"> & { truncated: true };
 type TaskSearchResult = { total: number; returned: number; next_cursor: string | null; tasks: TaskSearchRecord[] };
 type BudgetedTaskSearchResult = Omit<TaskSearchResult, "tasks"> & { tasks: (TaskSearchRecord | TaskSearchStub)[]; budget_scope: "result_data"; max_bytes: number };
 
@@ -303,6 +303,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids);
     const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized,
+      ...(args.list_id !== undefined && { list_id: args.list_id }),
       ...(searchNotes && { search_notes: true }),
       ...(notedSince && { noted_since: notedSince }),
       ...(filter && { data_filter: createHash("sha256").update(JSON.stringify([filter.path, filter.equals])).digest("hex") }),
@@ -311,6 +312,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     datedCursor(after);
     const where = ["i.kind='task'"], params: (string | number)[] = [];
     if (selected) { where.push(`l.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
+    if (args.list_id !== undefined) { where.push("i.list_id=?"); params.push(list(db, args.list_id).id); }
     if (status === "pending") where.push("i.status IS NOT 'done'");
     else if (status === "done") where.push("i.status='done'");
     if (args.assigned_to === null) where.push("i.assigned_to IS NULL");
@@ -418,8 +420,25 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
       }
     };
     const tooSmall = (): never => fail("max_bytes cannot fit a task identity and its required continuation.", "BUDGET_TOO_SMALL", "max_bytes");
+    const counts: ReturnType<typeof taskAttachmentCounts>[] = [];
     const finish = (tasks: (TaskSearchRecord | TaskSearchStub)[], next: number) => {
       const output = result(tasks, next);
+      // Spend only the space left after choosing records and the final cursor.
+      // Prioritize note links, then keep both evidence counts together.
+      let remaining = maxBytes - pageBytes(output);
+      for (const links of [true, false]) {
+        for (const [index, task] of tasks.entries()) {
+          if (!("truncated" in task) || !counts[index]) continue;
+          const match = matches.get(task.item_id);
+          if (links && match === undefined) continue;
+          const extra = links ? { matching_note_id: match } : counts[index];
+          const added = compactJsonBytes(extra) - 1; // Replace braces with one comma.
+          if (added <= remaining) {
+            tasks[index] = { ...task, ...extra };
+            remaining -= added;
+          }
+        }
+      }
       if (compactJsonBytes(output) > maxBytes) tooSmall();
       return output;
     };
@@ -429,7 +448,9 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
       if (records[index] !== undefined) return records[index]!;
       const row = detail.get(page[index].id) as Row | undefined;
       if (!row) fail("A matching task is missing from its read snapshot.", "INVALID_STORED_DATA", "item_id", { item_id: page[index].id });
-      return records[index] = project(row);
+      const record = project(row);
+      if (record.attachment_count !== undefined) counts[index] = { note_count: record.note_count, attachment_count: record.attachment_count };
+      return records[index] = record;
     };
     const stub = (key: TaskKey): TaskSearchStub => ({ item_id: key.id, list_id: key.list_id, ledger_id: key.ledger_id,
       ...(key.list_revision === undefined ? {} : { list_revision: key.list_revision }), truncated: true });

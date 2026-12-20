@@ -16,7 +16,7 @@ import { encodeBoundedCursor } from "./cursors.js";
 import { multiTextMatcher, textMatcher } from "./text-search.js";
 import { normalizeAttachmentContext, normalizeAttachmentMetadata, readAttachmentMetadata, requireAttachmentReferences, type AttachmentContext, type AttachmentMetadataInput } from "./attachment-metadata.js";
 import { ensureLedgerProject } from "./projects.js";
-import { invalidNoteAnchor, notePage, NOTE_CHARS, NOTE_PAGE, type NoteInput, type NotePageArgs } from "./record-notes.js";
+import { invalidNoteAnchor, requireNoteCount, notePage, NOTE_CHARS, NOTE_PAGE, type NoteInput, type NotePageArgs } from "./record-notes.js";
 import { executeWriteWithReceipt, lookupWriteReceipt, prepareWriteRequest, type WriteRequest } from "./write-receipts.js";
 
 export const BATCH_CAP = 100;
@@ -2997,17 +2997,24 @@ function taskNotes(db: Db, ledgerId: string, itemId: string, before?: string) {
   }) };
 }
 
-export function getListItem(db: Db, args: NotePageArgs & { item_id: string; include_data?: boolean }) {
+export function getListItem(db: Db, args: NotePageArgs & { item_id: string; include_data?: boolean; expected_attachment_count?: number }) {
   return readSnapshot(db, () => {
     const includeData = args.include_data !== false;
     const row = getWorkItem(db, args.item_id, includeData);
+    const counts = taskAttachmentCounts(db, row.ledger_id, row.id);
+    requireNoteCount(counts.note_count, args.expected_note_count);
+    if (args.expected_attachment_count !== undefined && args.expected_attachment_count !== (counts.attachment_count ?? 0)) {
+      throw new LedgerError("Task attachments changed. Restart the review with get_list_item and list_attachments.", {
+        code: "EVIDENCE_CHANGED", field: "expected_attachment_count", retry: "after_refresh", extra: { item_id: row.id, ...counts },
+      });
+    }
     return {
       ledger_id: row.ledger_id,
       list_revision: getList(db, row.list_id, false).revision,
       ...taskNotes(db, row.ledger_id, row.id, args.before_note_id),
       item: {
         ...itemRecord(row, includeData),
-        ...taskAttachmentCounts(db, row.ledger_id, row.id),
+        ...counts,
         done: row.kind === "task" ? row.status === "done" : null,
         child_counts: row.child_list_id !== null ? taskCounts(db, row.child_list_id) : null,
       },

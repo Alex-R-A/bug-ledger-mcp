@@ -363,7 +363,7 @@ CHOOSE THE SMALLEST READ
 - server_info: confirm the running build, schema and canonical database path.
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
 - ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
-- remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. Pass assigned_to=null for unassigned work. On remaining_work and list_items, max_bytes selects first-line previews and limits the entire result_data including the cursor.
+- remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. Pass assigned_to=null for unassigned work. On remaining_work and list_items, max_bytes selects previews of the first nonblank line and limits the entire result_data including the cursor.
 - search_prior_work: compare earlier bugs and tasks before assigning work. Pass ledger_ids and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
 - search_prior_work includes bug and task notes. search_task_notes=false skips only task notes. For nested task strings repeat with data_mode=values and no cursor. Follow each excerpt's reader with expected_hash and offset 0. Read task notes with read_attachment(attachment_id=note_id) and bug notes with read_bug_note(note_id). For fields use read_list_item_field with item_id=record_id or read_bug_field with ledger_id and bug_id=record_id. Recheck current ownership.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
@@ -373,7 +373,7 @@ CHOOSE THE SMALLEST READ
 - Use get_compact_bugs for metadata on known addresses, preserving every input position. Use search_bugs with view="compact" to discover bugs within a strict byte budget. On either tool, fields=["resolution","actionable"] selects the current resolution and whether the bug is actionable. Each record already includes ledger_id, bug_id and revision. Use read_bug_fields for report text.
 - get_list_item: retrieve a known item directly, including its current owner and list_revision. read_list_item_field: one nested field, such as field_path=["data","programme"], in bounded chunks.
 - list_lists: discover containers. list_items: page one container's direct entries. Set include_data=false to omit stored data payloads. get_list_tree: inspect the hierarchy or one subtree.
-- search_tasks: query task leaves across ledgers. For tasks currently done since a time, use completed_since; the response's total field is the count, so you need not page through the tasks.
+- search_tasks: query task leaves across ledgers or pass list_id for direct tasks in one list. For tasks currently done since a time, use completed_since; the response's total field is the count, so you need not page through the tasks.
 - list_queues: discover FIFO/LIFO queues. list_queue_items: inspect waiting, reserved, parked or finished entries without taking work.
 - search_bugs(changed_since=...): catch up on bugs filed, judged, noted, reassigned, resolved, edited or given attachments since a time, without a saved cursor. list_bug_changes: poll lifecycle and separate triage edits. list_work_history: inspect task/list changes and removal snapshots. Resume with after_event_id and omit snapshots with include_values=false.
 - search_bugs(commit_hash=...) matches the current reference. Add include_commit_history=true for previous and corrected references. Use evidence_after_resolution=true to review closed bugs with later evidence or ambiguous timestamps.
@@ -431,13 +431,13 @@ COUNTS, DATES AND MONITORING
 - Case-insensitive text searches use Unicode lowercase and treat both Greek sigma forms alike; they do not apply full Unicode case folding. Bug prose search includes appended bug notes and trims leading/trailing query whitespace. whole_word=true requires query or queries and matches the literal term or phrase with Unicode word boundaries, excluding matches inside concurrency, currency_code or currencyCode when querying currency. Default substring search remains available; no stemming or semantic matching is performed.
 - search_bugs(reporter_actor=...) matches that exact literal reporter label. Use compact fields reporter_actor and created_at with severity/verdict/resolution for personal filing reports; ledger_summary totals cover the entire ledger, not one reporter.
 - append_task_note adds context to a pending or completed task in an open ledger. Use get_list_item for notes and list_attachments for other evidence.
-- search_tasks(query) searches instructions and notes. All requested tags must match. Set search_notes=false for instructions alone. Use data_filter={"path":["priority"],"equals":"P1"} for an exact value. In search_prior_work each tag adds a separate lead.
+- search_tasks(query) searches instructions and notes. A search hit does not verify a note's integrity. Pass matching_note_id as attachment_id to read_attachment before relying on it. All requested tags must match. Set search_notes=false for instructions alone. Use data_filter={"path":["priority"],"equals":"P1"} for an exact value. In search_prior_work each tag adds a separate lead.
 
 READ SIZE AND SOURCE CHECKS
 - get_compact_bugs, search_prior_work, search_bugs(view="compact"), find_similar_to_bug, find_similar_to_draft and search_attachments default max_bytes=16384, maximum 1048576. The hard UTF-8 budget covers JSON.stringify of the entire successful result_data, including envelope, cursor and outcomes. MCP text duplication, wire framing and whole-call errors are excluded. BUDGET_TOO_SMALL requires a larger budget.
 - get_compact_bugs accepts 1..100 qualified references from one or more ledgers and preserves repeats with input_index. Split larger inputs into batches of at most 100; each batch has its own cursor. fields replaces optional metadata; [] keeps identity/revision. Normal records always include ledger_id, bug_id and revision. Oversized records become explicit truncated stubs, retaining identity/revision when they fit and otherwise input_index only. Follow next_cursor with the same ordered references and projection; max_bytes may change but does not raise the input-count limit. No tail address/error arrays are returned.
 - Compact reporter_actor and created_at are opt-in fields; existing default projections stay unchanged. These are recorded actor/time metadata, not proof of identity or independent review.
-- search_tasks defaults include_resolution=true and include_data=false. For smaller discovery reads, set include_resolution=false. Optional max_bytes=1..1048576 bounds the complete UTF-8 result_data including cursor, without a mode gate or first-record overflow. Oversized tasks become identity stubs with truncated=true; read_list_item_field retrieves their omitted fields. Stubs advance next_cursor; BUDGET_TOO_SMALL requires a larger budget. Output options may change between pages; filters and matching membership must remain the same.
+- search_tasks defaults include_resolution=true and include_data=false. For smaller discovery reads, set include_resolution=false. Optional max_bytes=1..1048576 bounds the complete UTF-8 result_data including cursor, without a mode gate or first-record overflow. A truncated=true stub keeps identity, plus matching_note_id and evidence counts if space permits. Missing counts on stubs are unknown. Use get_list_item for counts, read_list_item_field for stored text. Stubs advance next_cursor; BUDGET_TOO_SMALL requires a larger budget. Output options may change between pages; filters and matching membership must remain the same.
 - Compact exact reads never access source files or body/prose columns. Contextual lookup failures are bounded per-position codes; selected-data corruption and storage failures fail the whole call. Unselected JSON is not parsed. Cursor pages each have one database snapshot and may observe later writes.
 - Compact search matches prose and notes for query and canonicalizes paths for file or directory filters. Its cursor binds normalized filters, projection and matching membership. Returned metadata may change between pages. Oversized records retain qualified identity and revision, or return BUDGET_TOO_SMALL when those cannot fit. Use view="compact" with fields or max_bytes. The default summary includes actionable status, self-verification and any canonical duplicate reference.
 - get_bugs and get_bugs_across_ledgers accept at most 100 requested IDs/addresses and return each resolved bug once, in first-request order. Do not align returned records one-to-one with repeated input positions.
@@ -484,7 +484,7 @@ QUEUES
 - take_queue_item reserves one waiting entry atomically. Only claim.state=reserved grants work. A retry returns the same claim with its current state. An empty take stays empty. Poll with a new request_id.
 - finish_queue_item requires the reservation_token and reserving actor_id. It finishes only the entry. Pass result to save an outcome for list_queue_items. To recover stalled work, confirm the worker stopped, read reservation.reservation_token from list_queue_items(state=reserved), then call release_queue_item. This restores the original position. Use take_queue_item for a new reservation.
 - remaining_work.total counts actionable bugs and pending tasks. Its pending_queue_items counts unfinished queue entries separately. Use list_queue_items(include_bug_resolution=true) to see whether a linked report needs bug work and where duplicates point.
-- find_queue_items accepts a reference with kind, ledger_id and record_id. Omit ledger_ids for all queue owners. Use reserved_by for active reservations or unfinished_with_resolved_bug=true after bug closure. Search notes with note_query. Use get_queue_item(queue_id,item_id) for results and notes. Use read_follow_up_note with note_id=matching_note_id and queue_id plus item_id, or feedback_id for a ticket.
+- find_queue_items accepts a reference with kind, ledger_id and record_id. Use queue_id for one queue. ledger_ids filters queue owners. Use reserved_by for active reservations or unfinished_with_resolved_bug=true after bug closure. Search notes with note_query. Use get_queue_item(queue_id,item_id) for results and notes. Use read_follow_up_note with note_id=matching_note_id and queue_id plus item_id, or feedback_id for a ticket.
 - park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
 - Reservations do not expire automatically. Actor labels and tokens coordinate cooperative clients, not authenticated access. Explicit release must be coordinated with the original worker; a token cannot stop external code edits already underway. FIFO/LIFO defines acquisition order, not completion order across workers.
 - Existing enqueue/take/finish/release outcomes remain recoverable after the queue's ledger closes. A new entry, reservation, completion or release still requires its owning ledger open.
@@ -511,11 +511,13 @@ MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
 
 PROJECTS AND PRODUCT FEEDBACK
 - create_project/find_projects/get_project/update_project manage named first-class projects. create_ledger automatically links its legacy key project. link_project_ledger/unlink_project_ledger support multiple memberships without rewriting ledger.project_key; project_summary(project_key) retains legacy grouping.
-- link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain project context. Use request_id for retries and query to filter notes. Project pages budget serialized records or explicit discovery stubs and have no first-record exception, except that list_project_notes with max_chars omitted always returns its first note. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
+- link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain project context. Use request_id for retries and query to filter notes. For the latest project note use order=newest and limit=1. For metadata alone use include_text=false. Project pages budget serialized records or explicit discovery stubs and have no first-record exception, except that list_project_notes with max_chars omitted always returns its first note. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
 - report_mcp_feedback submits an explicit suspected Ledger MCP bug or feature request to the shared product inbox, not a project defect. actor_id, model and request_id are mandatory. Only supplied content/references and server build context are captured; no automatic private argument or database-path capture. Do not submit secrets.
 - Reply to needs_info with append_mcp_feedback_note. Replies leave status unchanged. Repeating a status saves no new reason.
-- For task, queue entry and feedback notes, send a unique request_id. Repeat identical arguments on retry. Read older notes by passing next_before_note_id as before_note_id to the same reader.
-- Use noted_since on search_tasks, find_queue_items or list_mcp_feedback to find recent notes. Any note text filter must match the same note. Pass expected_note_count (zero if absent) to finish_queue_item or triage_mcp_feedback to catch late replies.
+- For task, queue entry and feedback notes, send a unique request_id. Repeat identical arguments on retry.
+- For older notes repeat get_list_item(item_id), get_queue_item(queue_id,item_id) or get_mcp_feedback(feedback_id) with before_note_id=next_before_note_id.
+- Keep the first page's note_count (zero if absent). Pass it as expected_note_count on older pages, finish_queue_item and triage_mcp_feedback. For get_list_item also send the original item.attachment_count as expected_attachment_count. On EVIDENCE_CHANGED restart without before_note_id or expected counts.
+- Use noted_since on search_tasks, find_queue_items or list_mcp_feedback to find recent notes. Any note text filter must match the same note.
 - list_mcp_feedback uses query for titles or descriptions. Use note_query alone for replies, or both filters to require both matches. Read replies and status history with get_mcp_feedback(feedback_id). triage_mcp_feedback requires feedback_id, expected_revision, status, reason, actor_id and model. Status labels express triage only.
 
 RESULTS, CONFLICTS AND TRUST
@@ -700,9 +702,12 @@ server.registerTool("append_project_note", {
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, args => run(() => appendProjectNote(db, args)));
 server.registerTool("list_project_notes", {
-  description: "Read attributed project notes oldest first by timestamp under a whole-record character budget. Unknown historical timestamps sort first. Restart on CURSOR_STALE or CURSOR_MISMATCH. With max_chars omitted, the first note is returned even if it exceeds the default budget; an explicit max_chars has no first-record exception.",
-  inputSchema: z.strictObject({ project_id: nonBlank, query: nonBlank.optional().describe("Case-insensitive literal substring of note text."), ...projectPageInput }),
-  outputSchema: z.strictObject({ project_id: z.string(), ...projectPageOutput, notes: z.array(projectNoteRecord) }),
+  description: "Read project notes oldest first by default. Use order=newest and limit=1 for the latest note. Unknown times sort as oldest. Restart on CURSOR_STALE or CURSOR_MISMATCH. Only omitting max_chars allows the first note to exceed the budget.",
+  inputSchema: z.strictObject({ project_id: nonBlank, ...projectPageInput,
+    query: nonBlank.optional().describe("Case-insensitive literal substring of note text, even with include_text=false."),
+    order: lenientEnum(["oldest", "newest"]).optional().describe("Default oldest. Keep order and query unchanged when paging."),
+    include_text: z.boolean().optional().describe("Default true. False returns note IDs, attribution and timestamps without text.") }),
+  outputSchema: z.strictObject({ project_id: z.string(), ...projectPageOutput, notes: z.array(projectNoteRecord.partial({ text: true })) }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => listProjectNotes(db, args)));
 server.registerTool("link_project_ledger", {
@@ -741,7 +746,7 @@ server.registerTool("list_project_ledgers", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => listProjectLedgers(db, args)));
 
-const workBudget = z.number().int().min(1).max(1048576).optional().describe("Return first-line previews up to 240 characters. Limit UTF-8 JSON bytes of result_data including cursor. Increase on BUDGET_TOO_SMALL. Omit for full text.");
+const workBudget = z.number().int().min(1).max(1048576).optional().describe("Preview the first nonblank line up to 240 UTF-16 units. Limit UTF-8 JSON bytes of result_data including cursor. Increase on BUDGET_TOO_SMALL. Omit for full text.");
 const workBudgetOutput = { max_bytes: z.number().int().positive().optional(), budget_scope: z.literal("result_data").optional() };
 
 server.registerTool("remaining_work", {
@@ -1462,11 +1467,11 @@ const followUpInput = {
 };
 const followUpReceipt = { note_id: z.string(), created_at: z.string() };
 const followUp = z.strictObject({ ...followUpReceipt, actor_id: z.string(), text: z.string() });
-const expectedNoteCount = z.number().int().nonnegative().optional().describe("Require the reviewed note_count before changing this record. Pass zero if absent. Refresh on EVIDENCE_CHANGED.");
-const beforeNote = nonBlank.optional().describe(`Returns the newest ${NOTE_PAGE} notes by default. Copy next_before_note_id here for older notes on this record.`);
+const expectedNoteCount = z.number().int().nonnegative().optional().describe("Copy note_count from the first detail page, zero if absent. Keep it through completion or triage. Restart at the newest page on EVIDENCE_CHANGED.");
+const beforeNote = nonBlank.optional().describe(`Default newest ${NOTE_PAGE} notes. For older notes repeat the original call with next_before_note_id here. Send expected_note_count to detect new notes.`);
 const nextBeforeNote = z.string().nullable().optional();
 const attachmentCounts = {
-  attachment_count: z.number().int().positive().optional().describe("All attachments including notes. Omitted when zero."),
+  attachment_count: z.number().int().positive().optional().describe("All attachments including notes. Omitted when zero or when a truncated result lacks space."),
   note_count: z.number().int().nonnegative().optional().describe("Attachments with role=note. Read with get_list_item."),
 };
 const listItemOutput = z.strictObject({
@@ -1583,7 +1588,7 @@ server.registerTool("append_queue_item_note", {
 
 server.registerTool("get_queue_item", {
   description: "Read one queue entry, its saved result and recent notes. Pass queue_id and exactly one of item_id (the queue entry ID) or sequence (its original enqueue number). Use get_list_item for the linked task.",
-  inputSchema: z.strictObject({ queue_id: nonBlank, before_note_id: beforeNote, item_id: storedWorkId.optional(), sequence: z.number().int().positive().optional(),
+  inputSchema: z.strictObject({ queue_id: nonBlank, before_note_id: beforeNote, expected_note_count: expectedNoteCount, item_id: storedWorkId.optional(), sequence: z.number().int().positive().optional(),
     include_data: z.boolean().optional().describe("Default false. Include optional entry data."),
     include_bug_resolution: z.boolean().optional().describe("Default false. Include the linked bug's verdict, resolution, actionable status and any canonical duplicate reference.") }),
   outputSchema: z.strictObject({ queue: queueRecordOutput, item: queueItemOutput,
@@ -1606,8 +1611,9 @@ server.registerTool("read_follow_up_note", {
 }, args => run(() => readFollowUpNote(db, args)));
 
 server.registerTool("find_queue_items", {
-  description: "Find queue entries by note_query, linked bug or task, reservation owner, state or ledger. Omit ledger_ids for all queues. Read notes and results with get_queue_item(queue_id,item_id). This search never reserves or finishes work.",
+  description: "Find queue entries by note_query, linked bug or task, reservation owner, state or ledger. Set queue_id for one queue. All filters must match. Read notes and results with get_queue_item(queue_id,item_id). This search never reserves or finishes work.",
   inputSchema: z.strictObject({
+    queue_id: nonBlank.optional().describe("Search only this queue, within ledger_ids if supplied."),
     note_query: noteQuery, noted_since: notedSince,
     reference: queueReferenceInput.optional().describe("Use the current address. Set kind to bug or item and record_id to the bug ID or task item ID."),
     ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Restrict queue owners only. Omit to search all ledgers."),
@@ -1665,7 +1671,8 @@ server.registerTool("append_task_note", {
 
 server.registerTool("get_list_item", {
   description: "Fetch a known task or structural item directly by item_id, including recent notes, current ledger, owning list and list_revision. Use those together for guarded moves/tag edits, or read_list_item_field for one bounded field.",
-  inputSchema: z.strictObject({ item_id: storedWorkId, include_data: includeWorkData, before_note_id: beforeNote }),
+  inputSchema: z.strictObject({ item_id: storedWorkId, include_data: includeWorkData, before_note_id: beforeNote, expected_note_count: expectedNoteCount,
+    expected_attachment_count: z.number().int().nonnegative().optional().describe("Copy item.attachment_count from the first page, zero if absent. Includes notes. Restart on EVIDENCE_CHANGED.") }),
   outputSchema: z.strictObject({ ledger_id: z.string(), list_revision: z.number().int().min(1), item: listItemOutput,
     notes: z.array(followUp.extend({ next_offset: z.number().int().optional().describe("For longer attachments, continue with read_attachment using note_id as attachment_id and next_offset as offset.") })).optional(),
     next_before_note_id: nextBeforeNote }),
@@ -2284,30 +2291,32 @@ server.registerTool("search_prior_work", {
 
 const taskSearchOutput = z.strictObject({
   ...attachmentCounts,
-  matching_note_id: z.string().optional().describe("Read the newest matching task note with read_attachment using this ID as attachment_id."),
+  matching_note_id: z.string().optional().describe("Pass this ID as attachment_id to read_attachment to verify and read the newest matching note."),
   list_revision: expectedRevision.optional(),
   item_id:z.string(),list_id:z.string(),ledger_id:z.string(),content:z.string(),status:z.enum(["pending","done"]),tags:z.array(z.string()),
   assigned_to:z.string().nullable(),created_by:z.string(),created_at:z.string(),completed_by:z.string().nullable(),completed_at:z.string().nullable(),
   resolution:z.unknown().nullable().optional(),data:z.unknown().nullable().optional(),
 });
-const taskSearchStub = z.strictObject({ list_revision:expectedRevision.optional(),item_id:z.string(),list_id:z.string(),ledger_id:z.string(),truncated:z.literal(true) });
+const taskSearchStub = taskSearchOutput.pick({ list_revision:true, item_id:true, list_id:true, ledger_id:true, matching_note_id:true,
+  note_count:true, attachment_count:true }).extend({ truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Use query for task instructions and notes, including completed tasks. Set search_notes=false for instructions alone. data_filter matches an exact JSON path and value. For unknown paths switch tools to search_prior_work. Filters combine with AND. completed_since limits results to tasks done since a time. Use include_list_revision=true for batch edits, include_resolution=false to skip completion bodies. total counts all matches. max_bytes may return stubs. Read missing text with read_list_item_field. Restart stale cursors.",
+  description: "Search task instructions and notes, including completed tasks. Use search_notes=false for instructions alone. Search does not verify note integrity. Verify a match with read_attachment(attachment_id=matching_note_id). Filter direct tasks by list_id or completions by completed_since. For unknown data paths use search_prior_work. Use include_list_revision=true for batch edits. total counts all matches. Restart stale cursors.",
   inputSchema: z.strictObject({
     data_filter: z.strictObject({
       path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).max(MAX_JSON_DEPTH).describe("Start inside data. Use literal keys or zero-based array indices as strings."),
       equals: z.union([z.string().max(MAX_FIELD_CHARS), z.number(), z.boolean(), z.null()]).describe("Exact JSON scalar. Null matches explicit null only. Strings are case sensitive."),
     }).optional().describe('Example {"path":["priority"],"equals":"P1"}. Works with include_data=false. Missing fields never match.'),
+    list_id:storedWorkId.optional().describe("Direct tasks of one list, excluding nested lists. Also applies ledger_ids if supplied."),
     ledger_ids:ledgerSelection,status:lenientEnum(["pending","done","all"]).optional().describe("Default all; pending includes legacy non-done tasks. Search results report those tasks as pending."),query:nonBlank.optional().describe("Case-insensitive substring of task content or note text. Excludes task data and other attachments."),tags:z.array(storedTag).optional().describe("All normalized requested tags must match."),assigned_to:nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."),
     created_since:zonedTimestamp.optional().describe("Inclusive task-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."),completed_since:zonedTimestamp.optional().describe("Inclusive completion bound for tasks done now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened tasks and conflicts with status=pending."),include_data:z.boolean().optional().describe("Default false; true includes stored task data independently of include_resolution. Identity stubs omit all bodies."),
     noted_since:notedSince, search_notes:z.boolean().optional().describe("Default true. Set false to match query against task content alone. False conflicts with noted_since."),
     include_list_revision:z.boolean().optional().describe("Default false. Include list_revision on every entry, even a truncated one. Read omitted fields before deciding what to change."),
     include_resolution:z.boolean().optional().describe("Default true. False omits resolution from normal records and skips reading/parsing its stored JSON. Independent of include_data; task content remains unless a byte budget requires an identity stub."),
-    max_bytes:z.number().int().min(1).max(1048576).optional().describe("Optional strict limit, 1..1048576 UTF-8 bytes over the complete successful result_data, including totals, budget metadata and cursor. Works independently of include_resolution and include_data. Omit for existing unbounded behavior. Excludes MCP text duplication, transport and whole-call errors. Oversized tasks become explicit identity stubs; BUDGET_TOO_SMALL requires a larger budget."),
+    max_bytes:z.number().int().min(1).max(1048576).optional().describe("Optional strict limit, 1..1048576 UTF-8 bytes over the complete successful result_data, including totals, budget metadata and cursor. Works independently of include_resolution and include_data. Omit for existing unbounded behavior. Excludes MCP text duplication, transport and whole-call errors. Stubs keep matching_note_id and counts when space permits. Increase on BUDGET_TOO_SMALL."),
     limit:z.number().int().min(1).max(500).optional().describe("Default 100, maximum 500 task rows. Not a character budget."),cursor:cursorInput.optional(),
   }),
   outputSchema: z.strictObject({ total:z.number().int().min(0),returned:z.number().int().min(0),next_cursor:z.string().nullable(),
-    tasks:z.array(z.union([taskSearchOutput,taskSearchStub])).describe("Normal tasks omit unrequested bodies. A truncated=true entry retains only identity; use read_list_item_field to read its omitted fields. Every returned entry advances pagination."),
+    tasks:z.array(z.union([taskSearchOutput,taskSearchStub])).describe("Truncated tasks advance the cursor. Missing counts on stubs are unknown. Use get_list_item for counts, read_list_item_field for stored text. Increase max_bytes for an omitted match ID."),
     budget_scope:z.literal("result_data").optional(),max_bytes:z.number().int().min(1).max(1048576).optional(),
   }).superRefine((result, ctx) => {
     const bounded = result.max_bytes !== undefined;
@@ -2364,7 +2373,7 @@ server.registerTool("append_mcp_feedback_note", {
 }, args => run(() => appendMcpFeedbackNote(db, args)));
 server.registerTool("get_mcp_feedback", {
   description: "Read one Ledger MCP feedback report, recent replies newest first and manual triage history oldest first. Page replies separately with before_note_id. Default history_limit=20 maximum=100. History continuation stays pinned through_revision; the returned report metadata remains current. No project bug is inferred or changed.",
-  inputSchema: z.strictObject({ feedback_id: nonBlank.max(128), before_note_id: beforeNote, history_limit: z.number().int().min(1).max(100).optional(), history_cursor: cursorInput.max(2048).optional() }),
+  inputSchema: z.strictObject({ feedback_id: nonBlank.max(128), before_note_id: beforeNote, expected_note_count: expectedNoteCount, history_limit: z.number().int().min(1).max(100).optional(), history_cursor: cursorInput.max(2048).optional() }),
   outputSchema: feedbackMetadata.extend({ request_id: z.string(), description: z.string(), observed: z.string().nullable(), expected: z.string().nullable(), reproduction_steps: z.array(z.string()).nullable(), context: feedbackContext.nullable(),
     notes: z.array(followUp.extend({ model: z.string() })).optional(), next_before_note_id: nextBeforeNote,
     history: z.strictObject({ events: z.array(feedbackHistoryEvent), next_cursor: z.string().nullable(), through_revision: z.number().int().min(1) }) }),

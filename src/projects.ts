@@ -318,35 +318,41 @@ export function findProjects(db: Db, args: PageArgs & { project_key?: string; na
   });
 }
 
-export function listProjectNotes(db: Db, args: PageArgs & { project_id: string; query?: string }) {
+export function listProjectNotes<IncludeText extends boolean = true>(db: Db, args: PageArgs & {
+  project_id: string; query?: string; order?: "oldest" | "newest"; include_text?: IncludeText;
+}) {
   const options = pageOptions(args);
   registerTimestampSortKey(db);
-  const { query } = args;
+  if (args.order !== undefined && args.order !== "oldest" && args.order !== "newest") {
+    throw new LedgerError("Use oldest or newest.", { code: "INVALID_FIELD", field: "order" });
+  }
+  const { query } = args, newest = args.order === "newest";
   if (query !== undefined) { text(query, "query"); registerTextContains(db); }
   return snapshot(db, () => {
     const project = projectRow(db, args.project_id);
-    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query])]);
+    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query]), ...(newest ? [{ newest }] : [])]);
     const previous = cursor(args.cursor, scope);
     const where = "project_id=?" + (query === undefined ? "" : " AND ledger_text_contains(text,?)=1");
     let after = "", params: unknown[] = query === undefined ? [project.id] : [project.id, query];
-    const order = `${CREATED_AT_INSTANT},${CREATED_AT_FALLBACK},id`;
+    const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "id"];
+    const order = columns.map(column => newest ? column + " DESC" : column).join(",");
     const info = fingerprint(db.prepare(`SELECT id,created_at FROM project_notes WHERE ${where} ORDER BY ${order}`).raw().iterate(...params) as Iterable<unknown[]>);
     stale(previous, info.fingerprint);
     if (previous !== undefined) {
       let pair: unknown; try { pair = JSON.parse(previous.after); } catch { pair = null; }
       if (!Array.isArray(pair) || pair.length !== 2 || pair.some(value => typeof value !== "string")) throw new LedgerError("Invalid project notes cursor.", { code: "INVALID_CURSOR", field: "cursor" });
       const instant = timestampSortKey(pair[0]);
-      after = ` AND (${order}) > (?,?,?)`;
+      after = ` AND (${columns.join(",")}) ${newest ? "<" : ">"} (?,?,?)`;
       params = [...params, instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? pair[0] : "", pair[1]];
     }
     // Sort keys only: sorting a projection containing text would materialize
     // every candidate body inside SQLite before the iterator could yield one.
     const keys = db.prepare(`SELECT id FROM project_notes
       WHERE ${where}${after} ORDER BY ${order} LIMIT ?`).iterate(...params, options.limit + 1) as Iterable<{ id: string }>;
-    const detail = db.prepare("SELECT id,project_id,actor_id,model,text,created_at FROM project_notes WHERE project_id=? AND id=?");
+    const detail = db.prepare(`SELECT id,project_id,actor_id,model,${args.include_text === false ? "" : "text,"}created_at FROM project_notes WHERE project_id=? AND id=?`);
     const projected = (function* () {
       for (const { id } of keys) {
-        const row = detail.get(project.id, id) as ProjectNoteRow | undefined;
+        const row = detail.get(project.id, id) as (IncludeText extends false ? Omit<ProjectNoteRow, "text"> : ProjectNoteRow) | undefined;
         if (!row) throw new LedgerError("A project note is missing from its read snapshot.", { code: "INVALID_STORED_DATA", extra: { project_id: project.id, note_id: id } });
         const { id: note_id, ...rest } = row;
         yield { note_id, ...rest };

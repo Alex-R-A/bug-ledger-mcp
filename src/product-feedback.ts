@@ -407,13 +407,16 @@ function storedReportJson(row: Row, field: "steps_json" | "context_json", feedba
 /** Full single report, plus a bounded page of immutable manual triage history. */
 export function getMcpFeedback(db: Db, args: GetMcpFeedbackArgs): McpFeedbackDetail {
   safeInput(args);
-  const input = object(args, "feedback", ["feedback_id", "history_limit", "history_cursor", "before_note_id"]);
+  const input = object(args, "feedback", ["feedback_id", "history_limit", "history_cursor", "before_note_id", "expected_note_count"]);
   const before = input.before_note_id === undefined ? undefined : text(input.before_note_id, "before_note_id");
+  const expected = input.expected_note_count === undefined ? undefined : integer(input.expected_note_count, "expected_note_count", 0);
   const feedbackId = text(input.feedback_id, "feedback_id"), limit = integer(input.history_limit === undefined ? 20 : input.history_limit, "history_limit", 1, 100);
   const scope = writeRequestFingerprint({ tool: "get_mcp_feedback_history", feedback_id: feedbackId });
   const continuation = readCursor(input.history_cursor, scope, "history_cursor");
   return db.transaction(() => {
     const row = requireFeedback(db, feedbackId, true), summary = metadata(row);
+    const counts = recordNoteCount(db, "feedback", feedbackId);
+    requireNoteCount(counts.note_count, expected);
     const intent = stored(row, () => normalizeReport({ request_id: row.request_id, actor_id: row.actor_id, model: row.model, kind: row.kind,
       title: row.title, description: row.description, ...(row.tool_name === null ? {} : { tool_name: row.tool_name }),
       ...(row.observed === null ? {} : { observed: row.observed }), ...(row.expected === null ? {} : { expected: row.expected }),
@@ -438,7 +441,7 @@ export function getMcpFeedback(db: Db, args: GetMcpFeedbackArgs): McpFeedbackDet
     }
     if (rows.length <= limit && ceiling === summary.revision && previous !== summary.status) storedFault("history.new_status", feedbackId);
     return { ...summary, request_id: intent.request_id, description: intent.description, observed: intent.observed ?? null,
-      ...recordNoteCount(db, "feedback", feedbackId), ...recordNotes(db, "feedback", feedbackId, before),
+      ...counts, ...recordNotes(db, "feedback", feedbackId, before),
       expected: intent.expected ?? null, reproduction_steps: intent.reproduction_steps ?? null, context: intent.context ?? null,
       history: { events, next_cursor: rows.length > limit ? nextCursor(scope, last, ceiling) : null, through_revision: ceiling } };
   })();
@@ -473,7 +476,7 @@ export function triageMcpFeedback(db: Db, args: TriageMcpFeedbackArgs): McpFeedb
     if (before.status !== status && before.revision === Number.MAX_SAFE_INTEGER) fail("Feedback revision is exhausted.", "REVISION_EXHAUSTED", "revision");
     requireCompleteHistory(db, feedbackId, before.revision, before.status);
     if (before.status === status) return { ...before, changed: false };
-    requireNoteCount(db, "feedback", feedbackId, args.expected_note_count);
+    if (args.expected_note_count !== undefined) requireNoteCount(recordNoteCount(db, "feedback", feedbackId).note_count, args.expected_note_count);
     const revision = before.revision + 1, at = nowIso();
     const result = db.prepare("UPDATE mcp_feedback SET status=?,revision=?,updated_at=? WHERE id=? AND revision=?")
       .run(status, revision, at, feedbackId, expected);

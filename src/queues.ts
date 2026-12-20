@@ -370,7 +370,7 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
     if (claim.state === "released") fail("This reservation was released. Take the item with a new request ID before finishing it.", "CLAIM_RELEASED", "reservation_token");
     if (claim.state === "done") fail("This reservation is finished and cannot be released.", "CLAIM_FINISHED", "reservation_token");
     if (current.state !== "reserved" || current.active_claim_id !== claim.id) fail("This reservation is no longer current. Read list_queue_items before deciding again.", "CLAIM_STALE", "reservation_token");
-    if (!release) requireNoteCount(db, "queue", current.id, args.expected_note_count);
+    if (!release && args.expected_note_count !== undefined) requireNoteCount(recordNoteCount(db, "queue", current.id).note_count, args.expected_note_count);
     bump(db, owner);
     const at = nowIso();
     db.prepare("UPDATE queue_claims SET state=?,finished_at=?,finished_by=? WHERE id=?").run(desired, at, args.actor_id, claim.id);
@@ -450,7 +450,7 @@ export function listQueues(db: Db, args: { ledger_id: string; limit?: number; cu
 }
 
 export function findQueueItems(db: Db, args: {
-  reference?: QueueReference; ledger_ids?: string[]; state?: string; reserved_by?: string; unfinished_with_resolved_bug?: boolean;
+  reference?: QueueReference; queue_id?: string; ledger_ids?: string[]; state?: string; reserved_by?: string; unfinished_with_resolved_bug?: boolean;
   note_query?: string; noted_since?: string; limit?: number; cursor?: string; max_chars?: number;
 }) {
   const state = parseEnum(args.state ?? "all", ["waiting", "reserved", "parked", "done", "all"], "state");
@@ -481,6 +481,10 @@ export function findQueueItems(db: Db, args: {
       for (const owner of owners) { text(owner, "ledger_ids"); getLedger(db, owner); }
       where.push(`q.ledger_id IN (${owners.map(() => "?").join(",")})`); params.push(...owners);
     }
+    if (args.queue_id !== undefined) {
+      text(args.queue_id, "queue_id");
+      where.push("i.queue_id=?"); params.push(queue(db, args.queue_id).id);
+    }
     if (target) { where.push("i.reference_kind=? AND i.reference_id=?"); params.push(target.kind, target.id); }
     if (state !== "all") { where.push("i.state=?"); params.push(state); }
     if (args.reserved_by !== undefined) { where.push("c.actor_id COLLATE BINARY=?"); params.push(args.reserved_by); }
@@ -496,7 +500,8 @@ export function findQueueItems(db: Db, args: {
       } else where.push("0");
     }
     const scope = digest(JSON.stringify(["find_queue_items", owners, target?.kind, target?.id, state, args.reserved_by,
-      !!args.unfinished_with_resolved_bug, ...(since ? [{ noted_since: since }] : []), ...(args.note_query === undefined ? [] : [args.note_query])]));
+      !!args.unfinished_with_resolved_bug, ...(args.queue_id === undefined ? [] : [{ queue_id: args.queue_id }]),
+      ...(since ? [{ noted_since: since }] : []), ...(args.note_query === undefined ? [] : [args.note_query])]));
     const cursor = decode(args.cursor, scope), start = (cursor?.after ?? 0) as number;
     if (cursor && (!Number.isSafeInteger(cursor.after) || start < 1 || typeof cursor.fingerprint !== "string")) {
       fail("Invalid queue search cursor.", "INVALID_CURSOR", "cursor");
@@ -566,7 +571,9 @@ export function getQueueItem(db: Db, args: NotePageArgs & { queue_id: string; it
     const row = db.prepare(`SELECT ${ITEM_COLUMNS}${includeData ? ",data_json" : ""} FROM queue_items WHERE queue_id=? AND ${key}=?`)
       .get(owner.id, args.sequence ?? args.item_id) as ItemRow | undefined;
     if (!row) fail("No such entry in this queue. Check list_queue_items.", "QUEUE_ITEM_NOT_FOUND", args.sequence === undefined ? "item_id" : "sequence");
-    return { queue: queueView(owner), item: itemView(db, row, includeData, args.include_bug_resolution === true),
+    const entry = itemView(db, row, includeData, args.include_bug_resolution === true);
+    requireNoteCount(entry.note_count, args.expected_note_count);
+    return { queue: queueView(owner), item: entry,
       ...recordNotes(db, "queue", row.id, args.before_note_id) };
   }).deferred();
 }

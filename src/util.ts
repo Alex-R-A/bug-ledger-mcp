@@ -6,7 +6,7 @@ export const MAX_FIELD_CHARS = 40_000;
 
 // Link and queue summaries must not repeat the entire task as its title.
 export function itemTitle(content: string) {
-  const first = content.slice(0, 240).split(/[\r\n\u2028\u2029]/, 1)[0];
+  const first = content.trimStart().slice(0, 240).split(/[\r\n\u2028\u2029]/, 1)[0];
   const title = first.replace(/[\uD800-\uDBFF]$/, "");
   return title === content ? { title } : { title, title_truncated: true as const };
 }

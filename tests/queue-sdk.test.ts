@@ -173,11 +173,14 @@ it("replays one project note across clients after later edits and scopes literal
   expect(error(await one.callTool({ name: append, arguments: { ...args, actor_id: "other" } })).code).toBe("REQUEST_ID_CONFLICT");
   expect(await call(one, list, { project_id })).toMatchObject({ total: 3 });
   const search = { project_id, query: "ALPHA %_", limit: 1 };
-  const page = await call<{ next_cursor: string }>(two, list, search);
+  const page = await call<{ notes: { note_id: string }[]; next_cursor: string }>(two, list, search);
   expect(page).toMatchObject({ total: 2, returned: 1 });
   const cursor = page.next_cursor;
   expect(await call(one, list, { ...search, cursor })).toMatchObject({ returned: 1, next_cursor: null });
   expect(error(await one.callTool({ name: list, arguments: { ...search, query: "alpha", cursor } })).code).toBe("CURSOR_MISMATCH");
+  const latest = await call<typeof page>(one, list, { ...search, order: "newest", include_text: false });
+  expect(latest.notes[0]).not.toHaveProperty("text");
+  expect(latest.notes[0].note_id).not.toBe(page.notes[0].note_id);
   const again = openDb(join(work, "ledger.db"));
   try { expect(again.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION); } finally { again.close(); }
 });
@@ -193,6 +196,81 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(error(await clients[1].callTool({ name, arguments: { ...args, text: "different" } })).code).toBe("REQUEST_ID_CONFLICT");
     return saved;
   }
+
+  it("uses the original counts to detect evidence added between pages of a review", async () => {
+    const [reader, writer] = clients, actor_id = "worker", ledger_id = ledger, model = "test/model";
+    await reader.listTools();
+    const { list_id } = createList(db, { ledger_id, name: "Tasks", actor_id });
+    const { item_id } = addListItem(db, { list_id, actor_id, content: "Review" });
+    const { queue_id } = createQueue(db, { ledger_id, name: "Review", actor_id, mode: "fifo" }).queue;
+    const entry = enqueueQueueItem(db, { queue_id, actor_id, content: "Review", request_id: "add" }).item;
+    const { feedback_id } = await call<{ feedback_id: string }>(reader, "report_mcp_feedback",
+      { actor_id, model, request_id: "submit", kind: "feature", title: "Review", description: "Example" });
+    for (const [name, owner, append, extra] of [
+      ["get_list_item", { item_id }, "append_task_note", { ledger_id }],
+      ["get_queue_item", { queue_id, item_id: entry.item_id }, "append_queue_item_note", {}],
+      ["get_mcp_feedback", { feedback_id }, "append_mcp_feedback_note", { model }],
+    ] as const) {
+      const add = (n: number) => call<Receipt>(writer, append, { ...owner, ...extra, ...note, request_id: "n" + n });
+      await call(reader, name, { ...owner, expected_note_count: 0 });
+      expect((await reader.callTool({ name, arguments: { ...owner, expected_note_count: -1 } })).isError).toBe(true);
+      for (let n = 1; n <= 11; n++) await add(n);
+      const first = await call<Page>(reader, name, owner);
+      expect(first.notes).toHaveLength(10);
+      const older = { ...owner, before_note_id: first.next_before_note_id };
+      const guarded = { ...older, expected_note_count: 11 };
+      expect((await call<Page>(reader, name, guarded)).notes).toHaveLength(1);
+      if (name === "get_list_item") {
+        const both = { ...guarded, expected_attachment_count: 11 };
+        await call(reader, name, both);
+        await call(writer, "add_attachment", { ledger_id, item_id, actor_id, name: "log", content: "Trace" });
+        expect(error(await reader.callTool({ name, arguments: both })).code).toBe("EVIDENCE_CHANGED");
+        await call(reader, name, guarded);
+      }
+      await add(12);
+      expect(error(await reader.callTool({ name, arguments: guarded })).code).toBe("EVIDENCE_CHANGED");
+      expect((await call<Page>(reader, name, older)).notes).toHaveLength(1);
+      await call(reader, name, { ...owner, expected_note_count: 12 });
+    }
+  });
+
+  it("keeps a scoped search usable after another team's matching notes change", async () => {
+    const [reader, writer] = clients, actor_id = "worker", ledger_id = ledger;
+    await reader.listTools();
+    const teams = [];
+    for (const name of ["A", "B"]) {
+      const { list_id } = createList(db, { ledger_id, name, actor_id });
+      const { queue_id } = createQueue(db, { ledger_id, name, actor_id, mode: "fifo" }).queue;
+      const tasks = [], items = [];
+      for (let i = 0; i < 2; i++) {
+        const request_id = name + i;
+        const task = addListItem(db, { list_id, actor_id, content: "x".repeat(10000) }).item_id;
+        const item = enqueueQueueItem(db, { queue_id, actor_id, content: "Review", request_id }).item.item_id;
+        await call(writer, "append_task_note", { ledger_id, item_id: task, ...note, request_id });
+        await call(writer, "append_queue_item_note", { queue_id, item_id: item, ...note, request_id });
+        tasks.push(task);
+        items.push(item);
+      }
+      teams.push({ list_id, queue_id, tasks, items });
+    }
+    const [a, b] = teams;
+    for (const [name, field, key, filter, append, other] of [
+      ["search_tasks", "list_id", "tasks", { query: "staged", max_bytes: 4096 }, "append_task_note", { ledger_id }],
+      ["find_queue_items", "queue_id", "items", { note_query: "staged" }, "append_queue_item_note", { queue_id: b.queue_id }],
+    ] as const) {
+      type Results = { next_cursor: string | null; tasks: { item_id: string }[]; items: { item_id: string }[] };
+      const args = { ...filter, ledger_ids: [ledger_id], noted_since: "2020-01-01T00:00:00Z", limit: 1, [field]: a[field] };
+      const first = await call<Results>(reader, name, args);
+      expect(first).toMatchObject({ total: 2, next_cursor: expect.any(String), [key]: [{ [field]: a[field], matching_note_id: expect.any(String) }] });
+      if (key === "tasks") expect(first.tasks[0]).toMatchObject({ truncated: true, note_count: 1, attachment_count: 1 });
+      const next = { ...args, cursor: first.next_cursor };
+      expect(error(await reader.callTool({ name, arguments: { ...next, [field]: b[field] } })).code).toBe("CURSOR_MISMATCH");
+      await call(writer, append, { ...note, ...other, item_id: b[key][0], request_id: "later" });
+      const second = await call<Results>(reader, name, next);
+      expect(second.next_cursor).toBeNull();
+      expect([first[key][0].item_id, second[key][0].item_id].sort()).toEqual(a[key].sort());
+    }
+  });
 
   it("checks late task evidence across the whole batch and finds the newest qualifying note", async () => {
     const [worker, reviewer] = clients, actor_id = "worker", ledger_id = ledger;
@@ -456,8 +534,15 @@ describe("compiled queue MCP tools", () => {
     const list_id = createList(db, { ledger_id, name: "Tasks", actor_id }).list_id;
     const task = (content: string) => ({ kind: "item" as const, ledger_id,
       record_id: addListItem(db, { list_id, actor_id, content }).item_id });
-    const content = "Investigate\r\n" + "details".repeat(4000);
-    const left = task(content), right = task("a".repeat(239) + "\uD834\uDD1E");
+    const content = "\n   \r\n" + " ".repeat(260) + "Investigate\r\n" + "details".repeat(4000);
+    const left = task("placeholder"), right = task("a".repeat(239) + "\uD834\uDD1E");
+    const taskId = left.record_id;
+    const { list_revision } = await call<{ list_revision: number }>(client, "get_list_item", { item_id: taskId });
+    await call(client, "edit_task", { actor_id, item_id: taskId, list_id, expected_list_revision: list_revision, content });
+    const list = await call<{ items: unknown[] }>(client, "list_items", { list_id, max_bytes: 4096 });
+    expect(list.items).toContainEqual(expect.objectContaining({ item_id: taskId, content: "Investigate", content_truncated: true }));
+    const work = await call<{ records: unknown[] }>(client, "remaining_work", { ledger_id, max_bytes: 4096 });
+    expect(work.records).toContainEqual(expect.objectContaining({ record_id: taskId, title: "Investigate", title_truncated: true }));
     const args = { left, right, actor_id, request_id: "link" };
     const link = await call<{ left: typeof left; right: typeof right }>(client, "add_related_link", args);
     const titles = [link.left, link.right];
