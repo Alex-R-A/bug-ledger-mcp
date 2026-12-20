@@ -141,15 +141,18 @@ export function appendLedgerNote(db: Db, args: { ledger_id: string; actor_id: st
   }).immediate());
 }
 
-export function listLedgerNotes(db: Db, args: { ledger_id: string; cursor?: string; limit?: number; max_chars?: number }) {
+export function listLedgerNotes(db: Db, args: { ledger_id: string; cursor?: string; limit?: number; max_chars?: number; order?: "oldest" | "newest"; include_text?: boolean }) {
   const pageLimit = limit(args.limit), budget = args.max_chars ?? MAX_FIELD_CHARS;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > MAX_FIELD_CHARS) fail(`max_chars must be between 1 and ${MAX_FIELD_CHARS}.`, "INVALID_MAX_CHARS", "max_chars");
-  const scope = JSON.stringify({ ledger_id: args.ledger_id });
+  if (args.order !== undefined && args.order !== "oldest" && args.order !== "newest") fail("Use oldest or newest.", "INVALID_FIELD", "order");
+  const newest = args.order === "newest";
+  const scope = JSON.stringify({ ledger_id: args.ledger_id, order: newest ? "newest" : undefined });
   registerTimestampSortKey(db);
   return db.transaction(() => {
     ledger(db, args.ledger_id);
     const hash = createHash("sha256");
-    const order = `${CREATED_AT_INSTANT},${CREATED_AT_FALLBACK},id`;
+    const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "id"];
+    const order = columns.map(column => newest ? column + " DESC" : column).join(",");
     const keys = db.prepare(`SELECT created_at,id FROM ledger_notes WHERE ledger_id=? ORDER BY ${order}`)
       .raw().iterate(args.ledger_id) as Iterable<unknown[]>;
     let total = 0;
@@ -159,10 +162,11 @@ export function listLedgerNotes(db: Db, args: { ledger_id: string; cursor?: stri
     if (after && !db.prepare("SELECT 1 FROM ledger_notes WHERE ledger_id=? AND created_at=? AND id=?")
       .get(args.ledger_id, after[0], after[1])) fail("Invalid ledger-note cursor position.", "INVALID_CURSOR", "cursor");
     const instant = after ? timestampSortKey(after[0]) : undefined;
-    const rows = db.prepare(`SELECT id AS note_id,ledger_id,actor_id,text,created_at FROM ledger_notes WHERE ledger_id=?
-      ${after ? `AND (${order}) > (?,?,?)` : ""} ORDER BY ${order} LIMIT ?`)
-      .iterate(args.ledger_id, ...(after ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? after[0] : "", after[1]] : []), pageLimit + 1) as Iterable<{ note_id: string; ledger_id: string; actor_id: string; text: string; created_at: string }>;
-    const notes: { note_id: string; ledger_id: string; actor_id: string; text: string; created_at: string }[] = [];
+    type Note = { note_id: string; ledger_id: string; actor_id: string; text?: string; created_at: string };
+    const rows = db.prepare(`SELECT id AS note_id,ledger_id,actor_id,${args.include_text === false ? "" : "text,"}created_at FROM ledger_notes WHERE ledger_id=?
+      ${after ? `AND (${columns.join(",")}) ${newest ? "<" : ">"} (?,?,?)` : ""} ORDER BY ${order} LIMIT ?`)
+      .iterate(args.ledger_id, ...(after ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? after[0] : "", after[1]] : []), pageLimit + 1) as Iterable<Note>;
+    const notes: Note[] = [];
     let chars = 0, more = false;
     for (const row of rows) {
       const size = JSON.stringify(row).length;
@@ -251,10 +255,10 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
 }
 
 type TaskSearchArgs = { ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
-  created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; limit?: number; cursor?: string; max_bytes?: number };
-type TaskSearchRecord = { item_id: string; list_id: string; ledger_id: string; content: string; status: "pending" | "done"; tags: string[];
+  created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
+type TaskSearchRecord = { item_id: string; list_id: string; list_revision?: number; ledger_id: string; content: string; status: "pending" | "done"; tags: string[];
   assigned_to: string | null; created_by: string; created_at: string; completed_by: string | null; completed_at: string | null; resolution?: unknown; data?: unknown };
-type TaskSearchStub = Pick<TaskSearchRecord, "item_id" | "list_id" | "ledger_id"> & { truncated: true };
+type TaskSearchStub = Pick<TaskSearchRecord, "item_id" | "list_id" | "ledger_id" | "list_revision"> & { truncated: true };
 type TaskSearchResult = { total: number; returned: number; next_cursor: string | null; tasks: TaskSearchRecord[] };
 type BudgetedTaskSearchResult = Omit<TaskSearchResult, "tasks"> & { tasks: (TaskSearchRecord | TaskSearchStub)[]; budget_scope: "result_data"; max_bytes: number };
 
@@ -302,17 +306,18 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
       params.push(JSON.stringify(normalized));
     }
     const from = `FROM list_items i JOIN lists l ON l.id=i.list_id WHERE ${where.join(" AND ")}`;
-    type Row = { item_id: string; list_id: string; ledger_id: string; content: string; status: "pending" | "done"; tags: string;
+    type Row = { item_id: string; list_id: string; list_revision?: number; ledger_id: string; content: string; status: "pending" | "done"; tags: string;
       assigned_to: string | null; created_by: string; created_at: string; completed_by: string | null; completed_at: string | null;
       resolution_json?: string | null; data_json?: string | null };
-    const columns = `i.id AS item_id,i.list_id,l.ledger_id,i.content,CASE WHEN i.status='done' THEN 'done' ELSE 'pending' END AS status,i.tags,i.assigned_to,i.created_by,i.created_at,i.completed_by,i.completed_at${args.include_resolution === false ? "" : ",i.resolution_json"}${args.include_data === true ? ",i.data_json" : ""}`;
+    const revision = args.include_list_revision === true ? ",l.revision AS list_revision" : "";
+    const columns = `i.id AS item_id,i.list_id,l.ledger_id${revision},i.content,CASE WHEN i.status='done' THEN 'done' ELSE 'pending' END AS status,i.tags,i.assigned_to,i.created_by,i.created_at,i.completed_by,i.completed_at${args.include_resolution === false ? "" : ",i.resolution_json"}${args.include_data === true ? ",i.data_json" : ""}`;
     // Stream ordered matching keys for the cursor guard, retaining at most one
     // page plus a continuation marker. Content is read only for text filtering;
     // JavaScript case folding preserves the existing Unicode search behavior.
-    type TaskKey = { id: string; created_at: string; list_id: string; ledger_id: string };
+    type TaskKey = { id: string; created_at: string; list_id: string; ledger_id: string; list_revision?: number };
     const query = args.query?.toLowerCase(), matchesQuery = query === undefined ? undefined : textMatcher(query), pageKeys: TaskKey[] = [], hash = createHash("sha256");
     let total = 0, anchorFound = after === undefined;
-    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${query === undefined ? "" : ",i.content"} ${from} ORDER BY i.created_at,i.id`)
+    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${query === undefined ? "" : ",i.content"} ${from} ORDER BY i.created_at,i.id`)
       .iterate(...params) as Iterable<TaskKey & { content?: string }>;
     for (const row of candidates) {
       if (matchesQuery !== undefined && !matchesQuery(row.content!)) continue;
@@ -322,7 +327,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
         if (row.created_at === after[0] && row.id === after[1]) anchorFound = true;
         continue;
       }
-      if (pageKeys.length <= pageLimit) pageKeys.push({ id: row.id, created_at: row.created_at, list_id: row.list_id, ledger_id: row.ledger_id });
+      if (pageKeys.length <= pageLimit) pageKeys.push({ id: row.id, created_at: row.created_at, list_id: row.list_id, ledger_id: row.ledger_id, list_revision: row.list_revision });
     }
     const fingerprint = hash.digest("hex");
     cursor(args.cursor, scope, fingerprint);
@@ -366,7 +371,8 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
       if (!row) fail("A matching task is missing from its read snapshot.", "INVALID_STORED_DATA", "item_id", { item_id: page[index].id });
       return records[index] = project(row);
     };
-    const stub = (key: TaskKey): TaskSearchStub => ({ item_id: key.id, list_id: key.list_id, ledger_id: key.ledger_id, truncated: true });
+    const stub = (key: TaskKey): TaskSearchStub => ({ item_id: key.id, list_id: key.list_id, ledger_id: key.ledger_id,
+      ...(key.list_revision === undefined ? {} : { list_revision: key.list_revision }), truncated: true });
     // A terminal tail may fit because it needs no cursor. Keep any record that
     // fits a fresh page complete, even when that makes the tail impossible.
     const terminalPage = () => {

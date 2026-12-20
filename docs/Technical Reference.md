@@ -166,7 +166,9 @@ For `fixed` or `already_fixed`, `resolve_bug` accepts an optional `commit_hash`.
 In a Git repository, supply `HEAD` or an unambiguous hexadecimal commit ID.
 Ledger checks it locally and saves the full ID. Outside Git, the default is
 to preserve the supplied text. Set `verify_commit` to true to require Git or
-false to record an external reference without checking it.
+false to record an external reference without checking it. The same rules apply
+to a new `changes.commit_hash` in `correct_bug`. Put `verify_commit` at the top
+level. Ledger only checks a commit when you supply a new reference.
 
 The combined summary's **open** count includes those unresolved refuted and
 duplicate reports. Use **actionable open** for remaining bug work: open reports
@@ -184,6 +186,11 @@ To monitor changes, take a cursor from `summarize_ledgers` and poll
 edits, and moves between ledgers, alongside the separate filing and resolution
 stream. A bug filed as refuted appears there as a refutation. A move is reported
 to monitors of both ledgers.
+
+To catch evidence and corrections, use `search_bugs` with `changed_since`.
+The cutoff is inclusive. Both summary and compact results report
+`attachment_added` for uploads to the bug itself. A later commit correction
+appears as `resolution_edited` even if the same window includes `resolved`.
 
 Use `ledger_summary` for a ledger's severity totals instead of reading every
 report. A reporter-filtered compact search can provide current severity and
@@ -250,6 +257,14 @@ Whole-word search distinguishes currency from concurrency but does not stem
 words or judge meaning. Location-based similarity compares physical paths;
 matching relative names in different repositories do not establish a shared file.
 
+Before reviewing a bug, request `fields=["evidence_counts"]` in either compact
+reader. Save the returned `revision` and `evidence_counts` (notes and attachments)
+together. Pass them to `verify_bug` or `resolve_bug` as `expected_revision` and
+`expected_evidence_counts`. New bug notes and attachments do not advance the
+revision. Only the optional counts guard detects those additions. On
+`EVIDENCE_CHANGED`, refresh the compact record and review the new evidence
+with `list_bug_notes` and `list_attachments` before deciding again.
+
 `get_compact_bugs` accepts 1-100 known bug references across one or more ledgers.
 Split larger inputs into batches of at most 100; keep each batch's ordered
 references and fields unchanged when following its cursor. A larger byte budget
@@ -261,8 +276,14 @@ For stored-only bug reads, use `get_bugs` with both `include_excerpts:false` and
 excerpts alone still permits current-file reads and hashes. Work-list reads
 support `include_data:false` to omit their structured data payloads.
 
-For task discovery, `search_tasks` also accepts `include_resolution:false` to
-omit completion bodies. Its optional `max_bytes` limit bounds the complete
+Both `list_items` and `search_tasks` accept `include_resolution:false` to omit
+completion bodies independently of `include_data`. To guard a batch update,
+request `include_list_revision:true` in `search_tasks`. Copy each task's
+`item_id`, `list_id` and `list_revision` together into `expected_items` for
+assignment, completion or reopening. Truncated records include these keys
+too. Read any omitted fields needed for the decision before acting.
+
+The optional `max_bytes` limit on `search_tasks` bounds the complete
 successful result data, including totals and the continuation cursor, from 1 to
 1048576 UTF-8 bytes. These options work independently; existing defaults remain.
 A task that cannot fit on its own is returned as an explicit identity stub with
@@ -348,6 +369,10 @@ note by its current position. New `append_bug_note` calls return a stable ID
 that follows the bug on a move. An old retry can still return its original
 response without that ID.
 
+For the latest ledger handoff, call `list_ledger_notes` with `order:"newest"`
+and `limit:1`. Use `include_text:false` for IDs, authors and timestamps only.
+The default is oldest first with text. Keep the same order when paging.
+
 To read one entry without paging, call `get_queue_item` with `queue_id` and
 either the queue entry's `item_id` or its original one-based enqueue `sequence`.
 A linked record has its own separate `record_id`. The reply includes any
@@ -357,6 +382,13 @@ show the current resolution of linked bugs alongside their queue states.
 
 For shorter help, use
 `how_to_use_this_mcp` with `section:index` or a section name from the index.
+
+Use `search_attachments` with `ledger_ids` and `browse:true` to page through
+metadata across owners, including removed tasks. To narrow the results, use
+`created_since` (inclusive, with timezone), `created_by` (exact actor ID),
+`query` (name), `hash` or `role`. Any of these filters works without `browse`.
+Language and owner can narrow the results further. Use `read_attachment` for
+the body.
 
 Attachment reads verify the body against its recorded hash and lengths when
 loading it. Unchanged continuation reads may reuse a validated body cache;

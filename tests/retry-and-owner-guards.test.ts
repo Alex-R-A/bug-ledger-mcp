@@ -69,6 +69,70 @@ afterEach(async () => {
 });
 
 describe("retry receipts and task owner guards", () => {
+  it("guards verdicts and resolutions against another client's late evidence", async () => {
+    const ledger_id = await ledger("evidence"), bug_id = await report(ledger_id, "late evidence");
+    const address = { ledger_id, bug_id }, selected = { ledger_ids: [ledger_id] };
+    const read = () => call(first, "get_compact_bugs", { references: [address], fields: ["evidence_counts", "verdict", "resolution", "assigned_to"] });
+    const empty = { notes: 0, attachments: 0 }, noted = { notes: 1, attachments: 0 }, both = { notes: 1, attachments: 1 };
+    expect(await read()).toMatchObject({ outcomes: [{ evidence_counts: empty, revision: 1 }] });
+    const verify = { ...address, actor_id: "first", expected_revision: 1, verdict: "confirmed",
+      rationale: "Observed the defect.", counter_evidence: "Checked callers.", expected_evidence_counts: empty };
+    await call(second, "append_bug_note", { ...address, text: "Another case", actor_id: "second" });
+    expect(await error(first, "verify_bug", verify)).toMatchObject({ code: "EVIDENCE_CHANGED", current_evidence_counts: noted });
+    expect(await read()).toMatchObject({ outcomes: [{ verdict: "pending", revision: 1, evidence_counts: noted }] });
+    expect(await call(first, "verify_bug", { ...verify, expected_evidence_counts: noted })).toMatchObject({ revision: 2 });
+    const resolve = { ...address, actor_id: "first", expected_revision: 2, resolution: "fixed",
+      work_patch: { assigned_to: "worker" }, expected_evidence_counts: noted };
+    const evidence = await call<{ created_at: string; attachment_id: string }>(second, "add_attachment",
+      { ...address, name: "trace", actor_id: "second", content: "raw trace" });
+    expect(await error(first, "resolve_bug", resolve)).toMatchObject({ code: "EVIDENCE_CHANGED", current_evidence_counts: both });
+    expect(await read()).toMatchObject({ outcomes: [{ revision: 2, resolution: "open", assigned_to: null, evidence_counts: both }] });
+    const hits = await call<{ bugs: { changes: string[] }[] }>(first, "search_bugs",
+      { ...selected, changed_since: evidence.created_at, view: "compact", fields: ["evidence_counts"] });
+    expect(hits.bugs).toMatchObject([{ bug_id, evidence_counts: both }]);
+    expect(hits.bugs[0].changes).toContain("attachment_added");
+    for (const filter of [{ browse: true }, { created_since: evidence.created_at }, { created_by: "second" }]) {
+      expect(await call(first, "search_attachments", { ...selected, ...filter }))
+        .toMatchObject({ total: 1, attachments: [{ attachment_id: evidence.attachment_id }] });
+    }
+    expect(await call(first, "resolve_bug", { ...resolve, expected_evidence_counts: both })).toMatchObject({ revision: 3, resolution: "fixed" });
+    const correction = { ...address, actor_id: "first", expected_revision: 3, override_reason: "External fix", changes: { commit_hash: "external" } };
+    expect(await error(first, "correct_bug", { ...correction, verify_commit: true }))
+      .toMatchObject({ code: "GIT_UNAVAILABLE", field: "changes.commit_hash" });
+    expect(await call(first, "correct_bug", { ...correction, verify_commit: false })).toMatchObject({ revision: 4 });
+  });
+
+  it("reads a ledger handoff with and without the text", async () => {
+    const ledger_id = await ledger("handoff");
+    const note = await call<{ note_id: string }>(second, "append_ledger_note", { ledger_id, text: "Investigate", actor_id: "second" });
+    const page = await call<{ notes: object[] }>(first, "list_ledger_notes", { ledger_id, order: "newest", limit: 1, include_text: false });
+    expect(page.notes).toMatchObject([{ note_id: note.note_id, actor_id: "second" }]);
+    expect(page.notes[0]).not.toHaveProperty("text");
+    expect(await call(first, "list_ledger_notes", { ledger_id })).toMatchObject({ notes: [note] });
+  });
+
+  it("uses task search revisions for guarded batches and omits completion bodies on request", async () => {
+    const ledger_id = await ledger("discover"), list_id = await list(ledger_id, "work");
+    const { item_id } = await task(list_id, "x".repeat(3000));
+    const selected = { ledger_ids: [ledger_id], include_list_revision: true };
+    const read = () => call<{ tasks: { item_id: string; list_id: string; list_revision: number }[] }>(first, "search_tasks", selected);
+    const guard = async () => {
+      const [{ item_id, list_id, list_revision }] = (await read()).tasks;
+      return { item_ids: [item_id], actor_id: "first", expected_items: [{ item_id, list_id, list_revision }] };
+    };
+    const stale = await guard();
+    const truncated = await call(first, "search_tasks", { ...selected, max_bytes: 500 });
+    expect(truncated).toMatchObject({ tasks: [{ ...stale.expected_items[0], truncated: true }] });
+    await call(second, "assign_list_items", { item_ids: [item_id], assigned_to: "second", actor_id: "second" });
+    expect(await error(first, "mark_list_items_done", stale)).toMatchObject({ code: "REVISION_CONFLICT" });
+    expect(await call(first, "mark_list_items_done", { ...await guard(), resolution: { result: "found" } })).toMatchObject({ marked_done: 1 });
+    const page = (opts: object) => call<{ items: object[] }>(first, "list_items", { list_id, ...opts });
+    expect((await page({ include_data: false })).items[0]).toMatchObject({ resolution: { result: "found" } });
+    const lean = (await page({ include_resolution: false })).items[0];
+    expect(lean).not.toHaveProperty("resolution");
+    expect(lean).toMatchObject({ item_id, status: "done", data: null });
+  });
+
   it("replays a keyed file reset without erasing a later completion", async () => {
     const ledger_id = await ledger("reset-retry");
     await call(first, "add_files", { ledger_id, paths: ["app.js"], actor_id: "first" });

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
 import { compactJsonBytes, compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer, readCompactBug, type CompactBugField } from "./compact-reads.js";
 import { resolveBugSeq } from "./identity.js";
-import { getLedger, jaccard, makeCanonicalResolver, titleTokens } from "./ops.js";
+import { getLedger, jaccard, makeCanonicalResolver, queryTimestamp, titleTokens } from "./ops.js";
 import { formatBugId, LedgerError, MAX_FIELD_CHARS, assertWellFormedText, parseBugId } from "./util.js";
 import { ABSOLUTE_LOCATION_SQL, registerLocationPath, toProjectRelative, type LocationInput } from "./locations.js";
 import { resolve } from "node:path";
@@ -305,6 +305,7 @@ export function findSimilarToDraft(db: Db, args: SimilarToDraftArgs) {
 export interface AttachmentSearchOwner { ledger_id: string; kind: "ledger" | "bug" | "item"; record_id?: string }
 export interface SearchAttachmentsArgs {
   ledger_ids: string[]; query?: string; hash?: string; role?: string; language?: string;
+  browse?: boolean; created_since?: string; created_by?: string;
   owner?: AttachmentSearchOwner; limit?: number; cursor?: string; max_bytes?: number;
 }
 interface AttachmentMetadata {
@@ -326,8 +327,14 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
   const contentHash = args.hash === undefined ? undefined : normalizeAttachmentHash(args.hash, "hash");
   const role = args.role === undefined ? undefined : attachmentMetadataLabel(args.role, "role");
   const language = args.language === undefined ? undefined : attachmentMetadataLabel(args.language, "language");
-  if (query === undefined && contentHash === undefined && role === undefined) {
-    throw new LedgerError("Provide at least one attachment name query, hash, or role filter.", { code: "INVALID_FILTER", field: "query" });
+  const since = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
+  const creator = args.created_by;
+  if (creator !== undefined && (typeof creator !== "string" || !creator.trim() || creator.length > MAX_FIELD_CHARS)) {
+    throw new LedgerError("Use a nonblank actor ID.", { code: "INVALID_FILTER", field: "created_by" });
+  }
+  if (creator !== undefined) assertWellFormedText(creator, "created_by");
+  if (query === undefined && contentHash === undefined && role === undefined && since === undefined && creator === undefined && args.browse !== true) {
+    throw new LedgerError("Provide query, hash, role, created_since or created_by, or set browse=true.", { code: "INVALID_FILTER", field: "query" });
   }
   const owner = args.owner;
   if (owner !== undefined && (!owner || typeof owner !== "object" || Array.isArray(owner)
@@ -355,7 +362,7 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
     const subject = owner ? { ledger_id: owner.ledger_id, kind: owner.kind,
       id: owner.kind === "bug" ? bugOwnerId! : owner.kind === "ledger" ? owner.ledger_id : owner.record_id! } : undefined;
     const scope = compactScope({ ledger_ids: selected, query: query ?? null, hash: contentHash ?? null,
-      role: role ?? null, language: language ?? null, owner: subject ?? null });
+      role: role ?? null, language: language ?? null, owner: subject ?? null, since, creator, browse: args.browse || undefined });
     // Do not join live items: attachments survive removal of their item owner.
     // Project public bug IDs only for page rows, using indexed owner lookups.
     const metadataColumns = `a.id AS attachment_id,a.ledger_id,a.subject_kind,a.subject_id,
@@ -363,10 +370,13 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
     const rows = db.prepare(`SELECT ${metadataColumns} FROM attachments a
       WHERE a.ledger_id IN (${selected.map(() => "?").join(",")})
       ${subject ? `AND a.ledger_id=? AND a.subject_kind=? AND ${subject.kind === "bug" ? "ledger_attachment_bug_seq(a.subject_id)=?" : "a.subject_id=?"}` : ""}
+      ${creator === undefined ? "" : "AND a.created_by COLLATE BINARY=?"}
+      ${since === undefined ? "" : "AND ledger_timestamp_millis(a.created_at,'created_at',a.ledger_id,a.id)>=?"}
       ${contentHash === undefined ? "" : "AND a.content_hash=?"}
       ${role === undefined ? "" : "AND CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json,'$.role') END=?"}
       ${language === undefined ? "" : "AND CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json,'$.language') END=?"} ORDER BY a.id`);
     const params = [...selected, ...(subject ? [subject.ledger_id, subject.kind, subject.kind === "bug" ? bugOwnerSeq! : subject.id] : []),
+      ...(creator === undefined ? [] : [creator]), ...(since === undefined ? [] : [Date.parse(since)]),
       ...(contentHash === undefined ? [] : [contentHash]), ...(role === undefined ? [] : [role]), ...(language === undefined ? [] : [language])];
     const storedFault = (field: string): never => { throw new LedgerError("Invalid stored attachment metadata.", {
       code: "INVALID_STORED_DATA", field,

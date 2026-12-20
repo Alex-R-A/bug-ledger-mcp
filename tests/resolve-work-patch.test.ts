@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { openDb, type Db } from "../src/db.js";
 import { gitReadEnvironment } from "../src/git.js";
 import { addListItem, addScanTargets, createList } from "../src/ops.js";
-import { closeLedgerIntent, createLedgerIntent, markDuplicate, reportBug, resolveBug, setBugWork } from "../src/workflow.js";
+import { closeLedgerIntent, correctBug, createLedgerIntent, markDuplicate, reportBug, resolveBug, setBugWork } from "../src/workflow.js";
 import { MAX_FIELD_CHARS } from "../src/util.js";
 
 let db: Db;
@@ -81,6 +81,23 @@ describe("atomic resolution and advisory work patch", () => {
     expect(resolveBug(db, { ...args(), commit_hash: "HEAD" }).commit_hash).toBe(hash);
     expect(resolveBug(db, { ...args(), bug_id: report(), commit_hash: hash.slice(0, 9) })).toMatchObject({ commit_hash: hash, revision: 2 });
     expect(resolveBug(db, { ...args(), bug_id: report(), commit_hash: "a,b", verify_commit: false }).commit_hash).toBe("a,b");
+
+    const change = (expected_revision: number, commit_hash: string, verify_commit?: boolean) => correctBug(db, {
+      ledger_id: ledgerId, bug_id: bugId, actor_id: "editor", override_reason: "Follow-up fix",
+      expected_revision, changes: { commit_hash }, verify_commit,
+    });
+    const resolved = state();
+    for (const invalid of ["HEAD~1", "0".repeat(hash.length)]) {
+      expect(() => change(2, invalid)).toThrowError(expect.objectContaining({ code: "INVALID_COMMIT", field: "changes.commit_hash" }));
+    }
+    expect(state()).toEqual(resolved);
+    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "--allow-empty", "-qm", "Follow-up");
+    change(2, "HEAD");
+    expect(bug()).toMatchObject({ revision: 3, commit_hash: git("rev-parse", "HEAD"), resolver_actor: "resolver" });
+    change(3, hash.slice(0, 9), true);
+    expect(bug()).toMatchObject({ revision: 4, commit_hash: hash });
+    change(4, "external", false);
+    expect(bug()).toMatchObject({ revision: 5, commit_hash: "external" });
   });
 
   it("applies canonical work values with the closure in one revision and leaves other records unchanged", () => {

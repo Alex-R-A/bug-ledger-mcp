@@ -6,8 +6,8 @@ import { openDb, type Db } from "../src/db.js";
 import { appendBugLocations } from "../src/bug-locations.js";
 import { searchCompactBugs } from "../src/compact-search.js";
 import { moveBug } from "../src/extended-ops.js";
-import { addBug, appendBugNote, closeBug, createLedger, searchBugs, type AddBugArgs } from "../src/ops.js";
-import { reopenBug, setBugWork, verifyBug } from "../src/workflow.js";
+import { addAttachment, addBug, appendBugNote, closeBug, createLedger, searchBugs, type AddBugArgs } from "../src/ops.js";
+import { correctBug, reopenBug, setBugWork, verifyBug } from "../src/workflow.js";
 
 let db: Db, work: string, id: string;
 const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
@@ -27,6 +27,37 @@ const ref = (bug_id: string) => ({ ledger_id: id, bug_id, actor_id: "b" });
 const since = (minute: number, extra = {}) => Object.fromEntries(searchBugs(db, { changed_since: at(minute).toISOString(), ...extra }).bugs.map(found => [found.title, (found as { changes?: string[] }).changes]));
 
 describe("search_bugs changed_since", () => {
+  it("includes bug attachments at the cutoff and follows the owner across moves", () => {
+    const attached = bug("attached"), other = ledger("other");
+    clock(10);
+    addAttachment(db, { ...ref(attached), name: "trace", content: "body" });
+    addAttachment(db, { ledger_id: id, actor_id: "b", name: "ledger trace", content: "body" });
+    expect(since(10)).toEqual({ attached: ["attachment_added"] });
+    expect(since(11)).toEqual({});
+    db.prepare("UPDATE attachments SET subject_id='b1' WHERE subject_kind='bug'").run();
+    clock(20);
+    const moved = moveBug(db, { ...ref(attached), target_ledger_id: other, expected_revision: 1 });
+    expect(since(10, { ledger_ids: [id] })).toEqual({});
+    const result = searchCompactBugs(db, { ledger_ids: [other], changed_since: at(10).toISOString(), fields: ["evidence_counts"] });
+    expect(result.bugs).toMatchObject([{ bug_id: moved.bug_id, changes: ["attachment_added", "moved"],
+      last_changed_at: at(20).toISOString(), evidence_counts: { notes: 0, attachments: 1 } }]);
+  });
+
+  it("keeps commit corrections distinct from the original closure and reopening clears", () => {
+    const verified = { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" };
+    const corrected = bug("corrected", verified), reopened = bug("reopened", verified);
+    clock(10);
+    for (const key of [corrected, reopened]) closeBug(db, { ...ref(key), resolution: "fixed", commit_hash: "initial" });
+    const revision = (title: string) => db.prepare("SELECT revision FROM bugs WHERE title=?").pluck().get(title) as number;
+    clock(20);
+    correctBug(db, { ...ref(corrected), expected_revision: revision("corrected"), override_reason: "follow-up", changes: { commit_hash: "next" } });
+    reopenBug(db, { ...ref(reopened), expected_revision: revision("reopened"), reason: "regression" });
+    expect(since(5)).toEqual({ corrected: ["resolved", "resolution_edited"], reopened: ["resolved", "reopened"] });
+    expect(since(15)).toEqual({ corrected: ["resolution_edited"], reopened: ["reopened"] });
+    expect(searchCompactBugs(db, { changed_since: at(5).toISOString(), bug_id: corrected }).bugs)
+      .toMatchObject([{ changes: ["resolved", "resolution_edited"], last_changed_at: at(20).toISOString() }]);
+  });
+
   it("names each kind of change and leaves untouched bugs out", () => {
     const judged = bug("judged"), noted = bug("noted"), worked = bug("worked"), closed = bug("closed", { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" });
     const cycled = bug("cycled", { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" }), placed = bug("placed"), moved = bug("moved"); bug("untouched");

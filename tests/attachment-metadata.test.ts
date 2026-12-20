@@ -212,6 +212,28 @@ describe("attachment provenance context", () => {
 });
 
 describe("metadata-only attachment discovery", () => {
+  it("browses across owners and filters by exact creator and inclusive creation instant", () => {
+    const old = attach(undefined, { actor_id: "Reviewer" });
+    const recent = attach(undefined, { actor_id: "Reviewer", item_id: item().item_id });
+    const otherCase = attach(undefined, { actor_id: "reviewer" });
+    attach(undefined, { ledger_id: other, actor_id: "Reviewer" });
+    const date = db.prepare("UPDATE attachments SET created_at=? WHERE id=?");
+    date.run("2026-01-01T09:59:59.999Z", old.attachment_id);
+    for (const row of [recent, otherCase]) date.run("2026-01-01T11:00:00+01:00", row.attachment_id);
+    const selected = { ledger_ids: [ledger] }, browse = { ...selected, browse: true, limit: 1 };
+    const first = searchAttachments(db, browse);
+    expect(first.total).toBe(3);
+    const second = searchAttachments(db, { ...browse, cursor: first.next_cursor! });
+    expect(second.attachments[0].attachment_id).not.toBe(first.attachments[0].attachment_id);
+    const filters = { created_since: "2026-01-01T10:00:00Z", created_by: "Reviewer" };
+    expect(searchAttachments(db, { ...selected, ...filters }).attachments.map(row => row.attachment_id)).toEqual([recent.attachment_id]);
+    expect(() => searchAttachments(db, { ...browse, ...filters, cursor: first.next_cursor! }))
+      .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    expect(() => searchAttachments(db, selected)).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
+    expect(() => searchAttachments(db, { ...browse, created_by: " " })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
+    expect(() => searchAttachments(db, { ...browse, created_since: "today" })).toThrowError(expect.objectContaining({ code: "INVALID_TIMESTAMP" }));
+  });
+
   it("combines exact hash, role, language, name, ledger and owner filters without hydrating content", () => {
     const task = item();
     const found = attach({ role: "reproducer", language: "typescript" }, { item_id: task.item_id, name: "Proof target" });

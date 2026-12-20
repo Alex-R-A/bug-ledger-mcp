@@ -6,7 +6,7 @@ import {
   type FileReadCache, type LocationAnchorInput, type CapturedLocation,
 } from "./locations.js";
 import {
-  addBug, prepareBugWriteRequest, appendBugNote, closeBug, closeLedger, createLedger, editBug,
+  addBug, prepareBugWriteRequest, appendBugNote, bugEvidenceCounts, closeBug, closeLedger, createLedger, editBug,
   getBug, getBugsBatch, getLedger, makeCanonicalResolver, requireBugRevision, incrementBugRevision, reopenLedger, requireOpenLedger, requireEditLogCapacity, requireWorkActor, setBugWorkFields,
   type AddBugArgs, type EditBugArgs, type ReproductionInput, type ReportedBugResult,
 } from "./ops.js";
@@ -187,7 +187,21 @@ export function reportBug(db: Db, args: {
   };
 }
 
+type EvidenceCounts = ReturnType<typeof bugEvidenceCounts>;
+
+function requireEvidence(db: Db, ledgerId: string, seq: number, expected?: EvidenceCounts) {
+  if (expected === undefined) return;
+  const current = bugEvidenceCounts(db, ledgerId, seq);
+  if (expected.notes !== current.notes || expected.attachments !== current.attachments) {
+    throw new LedgerError("Evidence changed. Review list_bug_notes and list_attachments before deciding again.", {
+      code: "EVIDENCE_CHANGED", field: "expected_evidence_counts", retry: "after_refresh",
+      extra: { current_evidence_counts: current, suggested_tools: ["list_bug_notes", "list_attachments"] },
+    });
+  }
+}
+
 export function verifyBug(db: Db, args: {
+  expected_evidence_counts?: EvidenceCounts;
   ledger_id: string;
   bug_id: string;
   expected_revision: number;
@@ -198,7 +212,8 @@ export function verifyBug(db: Db, args: {
   severity?: string;
   categories?: string[];
 }) {
-  return revisioned(db, args.ledger_id, args.bug_id, args.expected_revision, () => {
+  return revisioned(db, args.ledger_id, args.bug_id, args.expected_revision, (seq) => {
+    requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts);
     const edited = editBug(db, {
       ledger_id: args.ledger_id,
       bug_id: args.bug_id,
@@ -252,6 +267,7 @@ export function resolveBug(db: Db, args: {
   expected_revision: number;
   actor_id: string;
   verify_commit?: boolean;
+  expected_evidence_counts?: EvidenceCounts;
   work_patch?: {
     assigned_to?: string | null;
     work_state?: string | null;
@@ -267,6 +283,7 @@ export function resolveBug(db: Db, args: {
     // Checked before the verdict gate so a sealed ledger keeps reporting
     // LEDGER_CLOSED; closeBug re-checks under the same transaction.
     requireOpenLedger(db, args.ledger_id, {});
+    requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts);
     const bug = db.prepare("SELECT uid, verdict, duplicate_of_uid FROM bugs WHERE ledger_id = ? AND seq = ?")
       .get(args.ledger_id, seq) as { uid: string; verdict: string; duplicate_of_uid: string | null };
     if (bug.duplicate_of_uid !== null) {
@@ -554,7 +571,18 @@ export function correctBug(db: Db, args: {
   actor_id: string;
   override_reason: string;
   changes: CorrectionChanges;
+  verify_commit?: boolean;
 }) {
+  // Only pin a newly supplied commit. Leave historical references untouched.
+  let commit = args.changes.commit_hash;
+  if (typeof commit === "string" && args.verify_commit !== false) {
+    try {
+      commit = resolutionCommit(getLedger(db, args.ledger_id).repo_path, commit, args.verify_commit);
+    } catch (error) {
+      if (error instanceof LedgerError && error.field === "commit_hash") error.field = "changes.commit_hash";
+      throw error;
+    }
+  }
   return db.transaction(() => {
     const ledger = getLedger(db, args.ledger_id);
     const seq = resolveBugSeq(db, args.ledger_id, args.bug_id);
@@ -585,7 +613,7 @@ export function correctBug(db: Db, args: {
       smallest_safe_fix,
       resolution,
       resolution_reason,
-      commit_hash,
+      commit_hash: _rawCommit,
       ...generalChanges
     } = args.changes;
     // Resetting to pending makes no assertion, so it carries no reasoning. Reject rather than
@@ -621,7 +649,7 @@ export function correctBug(db: Db, args: {
     changed.push(...applyResolutionCorrection(db, args.ledger_id, seq, args.actor_id, args.override_reason, {
       resolution,
       resolution_reason,
-      commit_hash,
+      commit_hash: commit,
     }));
     changed.push(...applyStructuredCorrections(db, args.ledger_id, seq, args.actor_id, args.override_reason, {
       code_path,

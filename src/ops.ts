@@ -2045,6 +2045,16 @@ export function closeBug(db: Db, args: CloseBugArgs) {
   });
 }
 
+// Notes and attachments are append-only for a bug and follow it on moves.
+// The compact reader and guarded mutations call this inside their own snapshot.
+export function bugEvidenceCounts(db: Db, ledgerId: string, seq: number) {
+  return db.prepare(`SELECT
+    (SELECT count(*) FROM bug_notes WHERE ledger_id=? AND bug_seq=?) AS notes,
+    (SELECT count(*) FROM attachments WHERE ledger_id=? AND subject_kind='bug'
+      AND ledger_attachment_bug_seq(subject_id)=?) AS attachments`)
+    .get(ledgerId, seq, ledgerId, seq) as { notes: number; attachments: number };
+}
+
 // ---------- append_bug_note ----------
 
 export function appendBugNote(db: Db, args: { ledger_id: string; bug_id: string; text: string; actor_id: string; request_id?: string } & ForceOpts) {
@@ -2683,7 +2693,11 @@ interface WorkItemRow {
 }
 
 const WORK_LIST_WITHOUT_DATA = "id, ledger_id, name, NULL AS data_json, assigned_to, created_by, parent_item_id, created_at, revision";
-const WORK_ITEM_WITHOUT_DATA = "i.id, i.list_id, i.kind, i.content, NULL AS data_json, i.position, i.status, i.resolution_json, i.assigned_to, i.created_by, i.created_at, i.completed_by, i.completed_at, i.child_list_id, i.tags";
+function workItemColumns(includeData: boolean, includeResolution = true) {
+  if (includeData && includeResolution) return "i.*";
+  return `i.id, i.list_id, i.kind, i.content, ${includeData ? "i.data_json" : "NULL AS data_json"}, i.position, i.status,
+    ${includeResolution ? "i.resolution_json" : "NULL AS resolution_json"}, i.assigned_to, i.created_by, i.created_at, i.completed_by, i.completed_at, i.child_list_id, i.tags`;
+}
 
 function getList(db: Db, id: string, includeData = true): WorkListRow {
   const columns = includeData ? "*" : WORK_LIST_WITHOUT_DATA;
@@ -2693,7 +2707,7 @@ function getList(db: Db, id: string, includeData = true): WorkListRow {
 }
 
 function getWorkItem(db: Db, id: string, includeData = true): WorkItemRow & { ledger_id: string } {
-  const columns = includeData ? "i.*" : WORK_ITEM_WITHOUT_DATA;
+  const columns = workItemColumns(includeData);
   const row = db.prepare(`SELECT ${columns}, l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?`)
     .get(id) as (WorkItemRow & { ledger_id: string }) | undefined;
   if (!row) throw new LedgerError(`Item ${id} not found.`, { code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh" });
@@ -2765,18 +2779,22 @@ function listSnapshot(row: WorkListRow, includeData = true) {
   };
 }
 
-function itemSnapshot(row: WorkItemRow, includeData = true) {
+function itemSnapshot(row: WorkItemRow, includeData = true, includeResolution = true) {
   return {
     item_id: row.id, list_id: row.list_id, kind: row.kind, content: row.content,
     tags: parseJsonArray(row.tags, "tags", { list_id: row.list_id, item_id: row.id }),
     ...(includeData ? { data: parseOptionalJson(row.data_json, "data", { list_id: row.list_id, item_id: row.id }) } : {}), position: row.position, status: row.status,
-    resolution: parseOptionalJson(row.resolution_json, "resolution", { list_id: row.list_id, item_id: row.id }), assigned_to: row.assigned_to,
+    ...(includeResolution ? { resolution: parseOptionalJson(row.resolution_json, "resolution", { list_id: row.list_id, item_id: row.id }) } : {}),
+    assigned_to: row.assigned_to,
     created_by: row.created_by, created_at: row.created_at, completed_by: row.completed_by,
     completed_at: row.completed_at, child_list_id: row.child_list_id,
   };
 }
 
-function itemRecord(row:WorkItemRow,includeData=true){const {position:_,...record}=itemSnapshot(row,includeData);return record;}
+function itemRecord(row: WorkItemRow, includeData = true, includeResolution = true) {
+  const { position: _, ...record } = itemSnapshot(row, includeData, includeResolution);
+  return record;
+}
 
 export function getListItem(db: Db, args: { item_id: string; include_data?: boolean }) {
   return readSnapshot(db, () => {
@@ -3556,7 +3574,7 @@ export function getListTree(db: Db, args: { ledger_id: string; root_list_id?: st
       if (!include(listEntry, listPosition)) return false;
 
       const queryLimit = Math.max(1, LIST_TREE_ENTRY_LIMIT - entries.length + 1);
-      const items = db.prepare(`SELECT ${includeData ? "i.*" : WORK_ITEM_WITHOUT_DATA}
+      const items = db.prepare(`SELECT ${workItemColumns(includeData)}
         FROM list_items i WHERE i.list_id=? ORDER BY i.position,i.id LIMIT ?`)
         .iterate(list.id, queryLimit) as IterableIterator<WorkItemRow>;
       for (const item of items) {
@@ -3597,9 +3615,9 @@ export function getListTree(db: Db, args: { ledger_id: string; root_list_id?: st
   });
 }
 
-export function listItems(db: Db, args: { list_id: string; status?: string; limit?:number; cursor?:string; include_data?:boolean }) {
+export function listItems(db: Db, args: { list_id: string; status?: string; limit?:number; cursor?:string; include_data?:boolean; include_resolution?: boolean }) {
   return readSnapshot(db,()=>{
-  const includeData = args.include_data !== false;
+  const includeData = args.include_data !== false, includeResolution = args.include_resolution !== false;
   const list = getList(db,args.list_id,includeData); const status = args.status ?? "all";
   if (!["pending","done","all"].includes(status)) throw new LedgerError("status must be pending, done, or all.");
   const scope=JSON.stringify({list_id:list.id,status,...(status==="pending"?{unfinished:"non-done"}:{})});let afterPos:number|undefined,afterId:string|undefined;
@@ -3638,10 +3656,10 @@ export function listItems(db: Db, args: { list_id: string; status?: string; limi
   // SQLite value belonging to its checked anchor, never that JS approximation.
   const pageParams=[...baseParams];let after="";if(afterId!==undefined){after=" AND (i.position,i.id)>((SELECT position FROM list_items WHERE id=?),?)";pageParams.push(afterId,afterId);}
   const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);pageParams.push(limit+1);
-  const rows=db.prepare(`SELECT ${includeData ? "i.*" : WORK_ITEM_WITHOUT_DATA} FROM list_items i WHERE i.list_id=?${statusSql}${after} ORDER BY i.position,i.id LIMIT ?`).all(...pageParams) as WorkItemRow[];
+  const rows=db.prepare(`SELECT ${workItemColumns(includeData, includeResolution)} FROM list_items i WHERE i.list_id=?${statusSql}${after} ORDER BY i.position,i.id LIMIT ?`).all(...pageParams) as WorkItemRow[];
   const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
   return {list:listSnapshot(list,includeData),total,returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,revision:list.revision,after:stringifyJsonValue([last.position,last.id],"cursor")!}):null,
-    counts,items:page.map(r=>({...itemRecord(r,includeData),done:r.kind==="task"?r.status==="done":null,
+    counts,items:page.map(r=>({...itemRecord(r,includeData,includeResolution),done:r.kind==="task"?r.status==="done":null,
       child_counts:r.child_list_id !== null ? taskCounts(db,r.child_list_id):null}))};});
 }
 
@@ -4396,7 +4414,7 @@ export interface BugSearchArgs {
 
 export const MAX_SEARCH_QUERIES = 50;
 
-export const BUG_CHANGES = ["filed", "verdict_set", "note_added", "work_updated", "resolved", "reopened", "resolution_edited",
+export const BUG_CHANGES = ["filed", "verdict_set", "note_added", "attachment_added", "work_updated", "resolved", "reopened", "resolution_edited",
   "duplicate_updated", "location_updated", "reference_updated", "moved", "report_edited"] as const;
 export type BugChange = { changes: typeof BUG_CHANGES[number][]; last_changed_at: string };
 const CHANGE_OF_FIELD: Record<string, typeof BUG_CHANGES[number]> = {
@@ -4412,28 +4430,45 @@ function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
   const found = new Map<string, { kinds: Set<typeof BUG_CHANGES[number]>; latest: number; at: string }>();
   const millis = (column: string, alias: string) => `ledger_timestamp_millis(${alias}.${column},'${column}',${alias}.ledger_id,${alias}.bug_seq)`;
   const bound = Date.parse(since);
-  const add = (row: { ledger_id: string; seq: number; at: string; millis: number }, kind: typeof BUG_CHANGES[number]) => {
+  type ChangeRow = { ledger_id: string; seq: number; at: string; millis: number };
+  const add = (row: ChangeRow, kind: typeof BUG_CHANGES[number]) => {
     const key = `${row.ledger_id}/${row.seq}`;
     let entry = found.get(key);
     if (!entry) { entry = { kinds: new Set(), latest: -Infinity, at: row.at }; found.set(key, entry); }
     entry.kinds.add(kind);
     if (row.millis > entry.latest) { entry.latest = row.millis; entry.at = row.at; }
   };
-  type Row = { ledger_id: string; seq: number; at: string; millis: number; kind: string };
+  type Row = ChangeRow & { kind: string };
   // Events keep the ledger they happened in, so a moved bug is found by its stable identity.
   for (const row of db.prepare(`SELECT b.ledger_id,b.seq,e.at,e.event_type AS kind,${millis("at", "e")} AS millis
     FROM bug_events e JOIN bugs b ON b.uid=e.bug_uid WHERE ${millis("at", "e")}>=?`).iterate(bound) as IterableIterator<Row>) {
     add(row, row.kind as typeof BUG_CHANGES[number]);
   }
-  for (const row of db.prepare(`SELECT e.ledger_id,e.bug_seq AS seq,e.at,e.field AS kind,${millis("at", "e")} AS millis
-    FROM edit_log e WHERE e.field<>'created' AND ${millis("at", "e")}>=?`).iterate(bound) as IterableIterator<Row>) {
+  // A normal close writes metadata too. Corrections are forced edits, as are
+  // the clears on reopen. Use audit order to distinguish those even at tied times.
+  const corrected = new Set<string>(), reopened = new Set<string>();
+  for (const row of db.prepare(`SELECT e.ledger_id,e.bug_seq AS seq,e.at,e.field AS kind,${millis("at", "e")} AS millis,
+      e.forced, CASE WHEN e.field='resolution' THEN e.new_value END AS disposition
+    FROM edit_log e WHERE e.field<>'created' AND ${millis("at", "e")}>=? ORDER BY e.${editLogRowid(db)}`)
+    .iterate(bound) as IterableIterator<Row & { forced: number; disposition: string | null }>) {
+    const key = `${row.ledger_id}/${row.seq}`;
+    if (row.kind === "resolution") {
+      if (row.disposition === "open") reopened.add(key);
+      else reopened.delete(key);
+    } else if (row.forced && (row.kind === "commit_hash" || row.kind === "resolution_reason") && !reopened.has(key)) {
+      corrected.add(key);
+    }
     add(row, CHANGE_OF_FIELD[row.kind] ?? "report_edited");
   }
-  for (const row of db.prepare(`SELECT n.ledger_id,n.bug_seq AS seq,n.created_at AS at,'' AS kind,${millis("created_at", "n")} AS millis
-    FROM bug_notes n WHERE ${millis("created_at", "n")}>=?`).iterate(bound) as IterableIterator<Row>) add(row, "note_added");
+  for (const row of db.prepare(`SELECT n.ledger_id,n.bug_seq AS seq,n.created_at AS at,${millis("created_at", "n")} AS millis
+    FROM bug_notes n WHERE ${millis("created_at", "n")}>=?`).iterate(bound) as IterableIterator<ChangeRow>) add(row, "note_added");
+  // Attachments follow the bug's current ledger and sequence, including legacy ID spellings.
+  for (const row of db.prepare(`SELECT a.ledger_id,ledger_attachment_bug_seq(a.subject_id) AS seq,
+      a.created_at AS at,ledger_timestamp_sort_key(a.created_at) AS millis
+    FROM attachments a WHERE a.subject_kind='bug' AND ledger_timestamp_sort_key(a.created_at)>=?`)
+    .iterate(bound) as IterableIterator<ChangeRow>) add(row, "attachment_added");
   return new Map([...found].map(([key, { kinds, at }]) => {
-    // Closing and reopening also write these fields; only a later correction is news.
-    if (kinds.has("resolved") || kinds.has("reopened")) kinds.delete("resolution_edited");
+    if (!corrected.has(key) && (kinds.has("resolved") || kinds.has("reopened"))) kinds.delete("resolution_edited");
     return [key, { changes: BUG_CHANGES.filter(kind => kinds.has(kind)), last_changed_at: at }];
   }));
 }

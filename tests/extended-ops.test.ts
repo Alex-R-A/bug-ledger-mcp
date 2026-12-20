@@ -64,6 +64,21 @@ describe("ledger notes and task discovery", () => {
     }
     expect(notes.map(note => note.note_id)).toEqual(["N-unknown", "N-early-1", "N-early-2", "N-late"]);
     expect(notes[1].created_at).toBe("2026-11-01T10:00:00+02:00");
+    expect(() => listLedgerNotes(db, { ledger_id: a, order: "latest" as never }))
+      .toThrowError(expect.objectContaining({ code: "INVALID_FIELD", field: "order" }));
+    const reverse = { ledger_id: a, order: "newest" as const, include_text: false, limit: 1 };
+    expect(() => listLedgerNotes(db, { ...reverse, cursor: first.next_cursor! }))
+      .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    const ids: string[] = [];
+    for (let i = 0; i < notes.length; i++) {
+      const page = listLedgerNotes(db, { ...reverse, cursor: cursor ?? undefined });
+      expect(page.notes[0]).not.toHaveProperty("text");
+      expect(page.serialized_chars).toBe(JSON.stringify(page.notes[0]).length);
+      ids.push(page.notes[0].note_id);
+      cursor = page.next_cursor;
+    }
+    expect(cursor).toBeNull();
+    expect(ids).toEqual(["N-late", "N-early-2", "N-early-1", "N-unknown"]);
   });
   it("bounds new task tags while allowing searches and unchanged edits for oversized older sets", () => {
     const listId = createList(db, { ledger_id: a, actor_id: "finder", name: "large tags" }).list_id;
