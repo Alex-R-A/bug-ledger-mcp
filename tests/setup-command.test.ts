@@ -350,6 +350,23 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
   });
 
+  it("warns when matching commit labels cannot distinguish local builds and identifies an unstamped rollback", () => {
+    ok(run(["setup", "claude"]));
+    const file = join(pkg, "dist/build-info.json"), info = JSON.parse(readFileSync(file, "utf8"));
+    for (const commit of ["abc1234", "abc1234-dirty", "abc1234-status-unknown", "unknown"]) {
+      writeFileSync(file, JSON.stringify({ ...info, commit }));
+      const check = run(["doctor", "--running-commit", commit]);
+      expect(JSON.parse(ok(check))).toMatchObject({ configured_commit: commit, running_commit: commit });
+      if (commit === "abc1234") expect(check.stderr).not.toContain("unverified");
+      else expect(check.stderr).toMatch(/unverified.*built_at/);
+    }
+    expect(refused(run(["doctor", "--running-commit", "abc1234"]))).toContain("differs");
+    const other = copyPackage("next"), target = join(pkg, "dist/index.js");
+    ok(run(["upgrade"], { from: other }));
+    expect(ok(run(["rollback", "--server", target], { from: other }))).toContain(JSON.stringify(target) + " (commit unknown)");
+    expect(claude().args[0]).toBe(target);
+  });
+
   it("blocks creation inside npm packages and warns without blocking legacy backups", () => {
     const database = join(pkg, "operator.db"), alias = join(home, "package");
     symlinkSync(pkg, alias);

@@ -824,7 +824,10 @@ async function maintenance(action, args, all, registered, shared) {
     if (disabled.length) stop("Ledger is disabled in " + disabled.join(", ") + ". Enable it there if intended, then rerun doctor.");
     if (problems.length) stop("Repair the missing database guard with upgrade --server " + shellQuote(shared.server));
     if (running && running !== info.commit) stop("Running build differs from saved build. Restart the client and recheck server_info.");
-    if (!running) console.error("Running build unverified. Compare server_info or pass --running-commit.");
+    if (/^unknown$|-dirty$|-status-unknown$/.test(info.commit)) {
+      console.error("Running build unverified. Local builds can share this commit label. Compare server_info version and built_at with " +
+        JSON.stringify(join(dirname(shared.server), "build-info.json")) + ".");
+    } else if (!running) console.error("Running build unverified. Compare server_info or pass --running-commit.");
     return;
   }
   if (action === "backup") {
@@ -865,7 +868,8 @@ async function maintenance(action, args, all, registered, shared) {
   const current = statSync(shared.database, { bigint: true });
   if (current.dev !== original.dev || current.ino !== original.ino) stop("Database replaced during upgrade. No clients changed.");
   const changed = updateClients(all, registered, target);
-  console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + info.commit + "." + restart);
+  const release = info.commit === "unknown" ? JSON.stringify(target) + " (commit unknown)" : info.commit;
+  console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + release + "." + restart);
   if (action === "upgrade") console.log("To switch back, run rollback --server " + shellQuote(shared.server));
 }
 

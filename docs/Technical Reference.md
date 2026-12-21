@@ -1187,7 +1187,10 @@ database guard keeps each client's saved server path, including symlinks.
    Selecting the current path only repairs missing database safeguards.
 3. Restart each client. Compare its `server_info` database path with doctor
    and run `"$ledger" doctor --running-commit COMMIT` using the reported
-   commit. Restart any client still running the old build.
+   commit. If the commit is `unknown` or ends in `-dirty` or `-status-unknown`,
+   doctor warns even on a match. Local builds can share those labels.
+   Compare `version` and `built_at` with the configured server's
+   `dist/build-info.json`. Restart any client still running the old build.
 4. If you must switch back, close clients and run
    `"$ledger" rollback --server /absolute/old/dist/index.js` with the saved
    path. Rollback checks compatibility with current data and keeps newer

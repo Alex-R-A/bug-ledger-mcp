@@ -573,7 +573,7 @@ server.registerTool("how_to_use_this_mcp", {
 });
 
 server.registerTool("server_info", {
-  description: "Return the running server's version, schema version, build commit, and database path, to confirm exactly which build and data file are in use.",
+  description: "Check the running version, schema, commit, build time and database path. Local builds can share a commit label. Compare built_at too.",
   inputSchema: z.strictObject({}),
   outputSchema: z.strictObject({
     name: z.string(),
@@ -1801,7 +1801,7 @@ server.registerTool("list_lists", {
 }, (args) => run(() => listLists(db, args)));
 
 server.registerTool("get_list_tree", {
-  description: "Preview a ledger or subtree depth-first, up to the character budget or 500 entries. If truncated, start from root_list_id or page list_lists for all roots (parent_item_id=null). Page list_items with status=all for each root and recursively for every child_list_id.",
+  description: "Preview a ledger or subtree depth-first. Soft character budget, hard 500-entry cap. If truncated, start from root_list_id or page list_lists for all roots (parent_item_id=null). Page list_items with status=all for each root and recursively for every child_list_id.",
   inputSchema:z.strictObject({
     ledger_id:nonBlank,
     root_list_id:storedWorkId.optional().describe("List ID of one subtree to inspect; omit for all root lists. Returned display depth restarts at 0 here."),
