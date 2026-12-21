@@ -249,14 +249,18 @@ describe("database hard-link safety", () => {
     const legacy = new Database(source);
     legacy.exec(readFileSync(new URL("./fixtures/ledger-v13.sql", import.meta.url), "utf8")); legacy.close();
     const backup = Database.prototype.backup;
-    vi.spyOn(Database.prototype, "backup").mockImplementation(async function(this: Db, path, options) {
-      linkSync(destination, alias); unlinkSync(destination);
+    const attempt = vi.spyOn(Database.prototype, "backup").mockImplementation(async function(this: Db, path, options) {
+      expect(existsSync(destination)).toBe(false);
+      linkSync(path, alias); unlinkSync(path);
       try { expect(() => openDb(alias, { initialize: false })).toThrow("already open under a different path"); }
-      finally { linkSync(alias, destination); unlinkSync(alias); }
+      finally { linkSync(alias, path); unlinkSync(alias); }
       return backup.call(this, path, options);
     });
-    try { expect(await copyUpgradeDb({ source, destination, writers_paused: true })).toMatchObject({ source_version: 13 }); }
-    finally { vi.restoreAllMocks(); }
+    try {
+      expect(await copyUpgradeDb({ source, destination, writers_paused: true })).toMatchObject({ source_version: 13 });
+      expect(attempt).toHaveBeenCalledOnce();
+      expect(existsSync(destination)).toBe(true);
+    } finally { vi.restoreAllMocks(); }
   });
   it("removes a failed upgrade destination's identity marker before deleting the copy", async () => {
     work = mkdtempSync(join(tmpdir(), "ledger-guard-upgrade-cleanup-"));
