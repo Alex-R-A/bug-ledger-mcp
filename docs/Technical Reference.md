@@ -637,6 +637,14 @@ or completion metadata can invalidate a cursor. Restart without a cursor on
 `CURSOR_STALE`. During active scans, filter by `dir` or `assigned_to` to
 reduce restarts. The `counts` summary still covers the whole ledger.
 
+For active workers, set `live:true` on every page of `list_files`,
+`list_queue_items`, `remaining_work` or `search_tasks`. Each page continues
+after the last path, queue sequence, work key or task creation time and ID,
+even if that entry stopped matching. Totals reflect the current selection.
+New entries behind the cursor can be missed. A moved record can appear
+twice. Keep the filters unchanged. For a final audit, restart without
+`live` or a cursor and handle any stale pages.
+
 If a path disappears before review, leave it pending. Use `append_ledger_note`
 to record the rename or deletion before closing the ledger. Pending paths
 count toward `remaining` but allow closure. Without hash checks,

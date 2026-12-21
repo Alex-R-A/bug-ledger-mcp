@@ -590,7 +590,7 @@ export function getQueueItem(db: Db, args: NotePageArgs & { queue_id: string; it
   }).deferred();
 }
 
-export function listQueueItems(db: Db, args: { queue_id: string; state?: string; include_data?: boolean; include_bug_resolution?: boolean; limit?: number; cursor?: string; max_chars?: number }) {
+export function listQueueItems(db: Db, args: { queue_id: string; live?: boolean; state?: string; include_data?: boolean; include_bug_resolution?: boolean; limit?: number; cursor?: string; max_chars?: number }) {
   text(args.queue_id, "queue_id");
   const state = parseEnum(args.state ?? "all", ["waiting", "reserved", "parked", "done", "all"], "state");
   if (args.include_data !== undefined && typeof args.include_data !== "boolean") fail("include_data must be boolean.", "INVALID_FILTER", "include_data");
@@ -599,12 +599,12 @@ export function listQueueItems(db: Db, args: { queue_id: string; state?: string;
   }
   const limit = size(args.limit, 100, "limit", 1, 500), budget = size(args.max_chars, MAX_FIELD_CHARS, "max_chars", 1000, MAX_FIELD_CHARS);
   const includeData = args.include_data === true, includeBugResolution = args.include_bug_resolution === true;
-  const scope = JSON.stringify({ queue_id: args.queue_id, state, include_data: includeData,
+  const scope = JSON.stringify({ queue_id: args.queue_id, state, include_data: includeData, ...(args.live && { live: true }),
     ...(includeBugResolution ? { include_bug_resolution: true } : {}) });
   return db.transaction(() => {
     const owner = queue(db, args.queue_id), cursor = decode(args.cursor, scope);
     if (cursor && (!Number.isSafeInteger(cursor.after) || (cursor.after as number) < 1 || !Number.isSafeInteger(cursor.revision))) fail("Invalid queue cursor position.", "INVALID_CURSOR", "cursor");
-    if (cursor && cursor.revision !== owner.revision) stale();
+    if (!args.live && cursor && cursor.revision !== owner.revision) stale();
     const counts = db.prepare(`SELECT COUNT(*) AS total,COALESCE(SUM(state='waiting'),0) AS waiting,COALESCE(SUM(state='reserved'),0) AS reserved,COALESCE(SUM(state='parked'),0) AS parked,COALESCE(SUM(state='done'),0) AS done FROM queue_items WHERE queue_id=?`).get(owner.id) as { total: number; waiting: number; reserved: number; parked: number; done: number };
     const ascending = owner.mode === "fifo";
     const rows = db.prepare(`SELECT ${ITEM_COLUMNS}${includeData ? ",data_json" : ""} FROM queue_items WHERE queue_id=? ${state === "all" ? "" : "AND state=?"} ${cursor ? `AND seq${ascending ? ">" : "<"}?` : ""} ORDER BY seq ${ascending ? "ASC" : "DESC"} LIMIT ?`)

@@ -520,6 +520,52 @@ describe("retry receipts and task owner guards", () => {
 });
 
 describe("paging while other clients write", () => {
+  it("continues after the previous work key stops matching, including LIFO and mixed task timestamps", async () => {
+    const ledger_id = await ledger("busy"), actor_id = "worker";
+    const paths = ["a.js", "b.js", "c.js"];
+    for (const path of paths) writeFileSync(join(project, path), "example");
+    await call(first, "add_files", { ledger_id, paths, actor_id });
+    type Page = { next_cursor: string | null; total: number } & Partial<Record<"files" | "records" | "items" | "tasks", Record<string, string>[]>>;
+    async function traverse(method: string, scope: Record<string, unknown>, key: "files" | "records" | "items" | "tasks", id: string, finish: (id: string) => Promise<unknown>) {
+      const args = { ...scope, limit: 1 }, live = { ...args, live: true };
+      const original = (await call<Page>(first, method, scope))[key]!.map(row => row[id]);
+      expect(original).toHaveLength(3);
+      const strict = await call<Page>(first, method, args);
+      let page = await call<Page>(first, method, live);
+      expect(page.next_cursor).toEqual(expect.any(String));
+      expect(await error(first, method, { ...args, cursor: page.next_cursor })).toMatchObject({ code: "CURSOR_MISMATCH" });
+      expect(await error(first, method, { ...live, cursor: strict.next_cursor })).toMatchObject({ code: "CURSOR_MISMATCH" });
+      for (const [index, value] of original.entries()) {
+        expect(page.total).toEqual(original.length - index);
+        expect(page[key]!.map(row => row[id])).toEqual([value]);
+        await finish(value);
+        if (index === 0) expect(await error(first, method, { ...args, cursor: strict.next_cursor })).toMatchObject({ code: "CURSOR_STALE" });
+        if (index < 2) {
+          expect(page.next_cursor).toEqual(expect.any(String));
+          page = await call<Page>(first, method, { ...live, cursor: page.next_cursor });
+        }
+      }
+      expect(page.next_cursor).toBeNull();
+    }
+    await traverse("list_files", { ledger_id }, "files", "path", path => call(second, "mark_files_done", { ledger_id, paths: [path], actor_id }));
+    for (const mode of ["fifo", "lifo"]) {
+      const { queue: { queue_id } } = await call<{ queue: { queue_id: string } }>(first, "create_queue", { name: mode, mode, ledger_id, actor_id });
+      await call(first, "enqueue_queue_item", { queue_id, items: paths.map(content => ({ content })), actor_id, request_id: "add" });
+      await traverse("list_queue_items", { queue_id, state: "waiting" }, "items", "item_id", request_id =>
+        call(second, "take_queue_item", { queue_id, actor_id, request_id }));
+    }
+    const list_id = await list(ledger_id, "busy");
+    const finish = (id: string) => call(second, "mark_list_items_done", { item_ids: [id], actor_id });
+    for (const path of paths) await task(list_id, path);
+    await traverse("remaining_work", { ledger_id, kind: "task", max_bytes: 4096 }, "records", "record_id", finish);
+    for (const path of paths) await task(list_id, path);
+    const db = openDb(database);
+    try {
+      db.prepare("UPDATE list_items SET created_at='2001-01-01T03:00:00+03:00' WHERE content='a.js'").run();
+    } finally { db.close(); }
+    await traverse("search_tasks", { list_id, status: "pending", query: ".js", max_bytes: 4096 }, "tasks", "item_id", finish);
+  });
+
   it("finishes the original notes despite matching, backdated and unrelated appends", async () => {
     const ledger_id = await ledger("feeds"), bug_id = await report(ledger_id, "notes");
     const { project_id } = await call<{ project_id: string }>(first, "create_project", { project_key: "feed", name: "feed", actor_id: "first" });

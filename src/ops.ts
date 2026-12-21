@@ -799,7 +799,7 @@ function workPage<T, R extends object>(rows: T[], entries: readonly unknown[], m
 
 export function remainingWork(db: Db, args: {
   ledger_id?: string; project_key?: string; kind?: string; created_by?: string; assigned_to?: string | null;
-  limit?: number; cursor?: string; max_bytes?: number;
+  live?: boolean; limit?: number; cursor?: string; max_bytes?: number;
 }) {
   return readSnapshot(db, () => {
     if ((args.ledger_id === undefined) === (args.project_key === undefined)) {
@@ -814,14 +814,14 @@ export function remainingWork(db: Db, args: {
     if (kind !== "task") requireKnownResolutions(db, args.ledger_id === undefined ? { project_key: key } : { ledger_id: args.ledger_id });
     const scope = JSON.stringify({ledger_id:args.ledger_id??null,project_key:key??null,kind:kind??null,
       created_by:args.created_by??null,assigned_to:args.assigned_to??null, ...(args.assigned_to === null && { unassigned: true }),
-      ...(args.max_bytes !== undefined && { compact: true }) });
+      ...(args.max_bytes !== undefined && { compact: true }), ...(args.live && { live: true }) });
     let after: [string,string,string] | undefined;
     let previousFingerprint: string | undefined;
     if (args.cursor !== undefined) {
       const decoded=decodeWorkCursor(args.cursor,"remaining_work");
       if(decoded.scope!==scope)throw new LedgerError("The remaining_work cursor does not match these filters.",{code:"CURSOR_MISMATCH",field:"cursor",retry:"after_refresh"});
-      if(decoded.fingerprint===undefined)throw new LedgerError("This cursor was made by an older server version. Restart remaining_work without a cursor.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
-      previousFingerprint=decoded.fingerprint;
+      if(!args.live && decoded.fingerprint===undefined)throw new LedgerError("This cursor was made by an older server version. Restart remaining_work without a cursor.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
+      if (!args.live) previousFingerprint=decoded.fingerprint;
       try {
         const parsed: unknown = JSON.parse(decoded.after);
         if (!Array.isArray(parsed) || parsed.length !== 3 || parsed.some(value => typeof value !== "string") || !parsed[0]
@@ -855,7 +855,9 @@ export function remainingWork(db: Db, args: {
       WHERE i.kind='task' AND i.status IS NOT 'done'
     )`;
     const baseWhere=where.join(" AND ");
-    const { fingerprint, total }=metadataFingerprint(db.prepare(`${work} SELECT ledger_id,kind,sort_id FROM work WHERE ${baseWhere}
+    const { fingerprint, total } = args.live
+      ? { fingerprint: undefined, total: db.prepare(work + " SELECT count(*) FROM work WHERE " + baseWhere).pluck().get(...params) as number }
+      : metadataFingerprint(db.prepare(`${work} SELECT ledger_id,kind,sort_id FROM work WHERE ${baseWhere}
       ORDER BY ledger_id,kind,sort_id`).raw().iterate(...params) as IterableIterator<unknown[]>);
     if(previousFingerprint!==undefined&&previousFingerprint!==fingerprint)throw new LedgerError("The matching work records changed. Restart without a cursor.",{
       code:"CURSOR_STALE",field:"cursor",retry:"after_refresh"});
@@ -2608,7 +2610,7 @@ export function findDuplicateCandidates(db: Db, args: DuplicateScanArgs) {
 // out," so a long dispatch loop never relies on the model's own memory. Advisory:
 // it tracks, it does not enforce exclusivity. done_at IS NULL means still to scan.
 
-interface ScanCursor { version: 1; ledger_id: string; scope: string; after_path: string; fingerprint: string }
+interface ScanCursor { version: 1; ledger_id: string; scope: string; after_path: string; fingerprint?: string }
 
 function encodeScanCursor(cursor: ScanCursor): string {
   return encodeBoundedCursor(cursor);
@@ -2622,7 +2624,7 @@ function decodeScanCursor(input: string): ScanCursor {
       typeof parsed.ledger_id !== "string" ||
       typeof parsed.scope !== "string" ||
       typeof parsed.after_path !== "string" || !parsed.after_path ||
-      typeof parsed.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(parsed.fingerprint)
+      (parsed.fingerprint !== undefined && (typeof parsed.fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(parsed.fingerprint)))
     ) {
       throw new Error("invalid shape");
     }
@@ -2999,7 +3001,7 @@ const scanPageMetadata = new WeakMap<Db, {
 }>();
 
 export function listScanTargets(db: Db, args: {
-  ledger_id: string; status?: string; dir?: string; assigned_to?: string | null; cursor?: string; limit?: number; check_files?: boolean;
+  ledger_id: string; status?: string; dir?: string; assigned_to?: string | null; cursor?: string; limit?: number; live?: boolean; check_files?: boolean;
 }) {
   const status = args.status ? parseEnum(args.status, ["pending", "done", "all"], "status") : "pending";
   // Existing directory aliases require filesystem canonicalization. Resolve them
@@ -3009,7 +3011,7 @@ export function listScanTargets(db: Db, args: {
   const fallback = input === undefined ? undefined : normalizeFilterPath(repoPath!, input, true);
   const exact = input === undefined ? undefined : exactProjectPath(repoPath!, input);
   // An enclosing transaction can expose changes that later roll back.
-  const cacheAllowed = !db.inTransaction;
+  const cacheAllowed = !args.live && !db.inTransaction;
 
   const { repo, ...result } = readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
@@ -3039,7 +3041,7 @@ export function listScanTargets(db: Db, args: {
     }
     const whereSql = where.join(" AND ");
 
-    const scope = JSON.stringify({ status, dir: dir ?? null, assigned_to: args.assigned_to ?? null, ...(args.assigned_to === null && { unassigned: true }) });
+    const scope = JSON.stringify({ status, dir: dir ?? null, assigned_to: args.assigned_to ?? null, ...(args.assigned_to === null && { unassigned: true }), ...(args.live && { live: true }) });
     let afterPath: string | undefined;
     let previousFingerprint: string | undefined;
     if (args.cursor !== undefined) {
@@ -3050,7 +3052,10 @@ export function listScanTargets(db: Db, args: {
         });
       }
       afterPath = cursor.after_path;
-      previousFingerprint = cursor.fingerprint;
+      if (!args.live) {
+        if (!cursor.fingerprint) throw new LedgerError("Invalid list_files cursor. Restart without a cursor.", { code: "INVALID_CURSOR", field: "cursor" });
+        previousFingerprint = cursor.fingerprint;
+      }
     }
     // The ledger read pinned this snapshot. data_version covers other
     // connections, total_changes covers writes on this connection.
@@ -3065,7 +3070,9 @@ export function listScanTargets(db: Db, args: {
     const counts = cached?.counts ?? db.prepare(
       "SELECT COUNT(*) AS total, COUNT(done_at) AS done FROM scan_targets WHERE ledger_id = ?",
     ).get(ledger.id) as { total: number; done: number };
-    const { fingerprint, total } = cached ?? metadataFingerprint(db.prepare(`SELECT path, done_at, done_by, assigned_to
+    const { fingerprint, total } = args.live
+      ? { fingerprint: undefined, total: db.prepare("SELECT count(*) FROM scan_targets WHERE " + whereSql).pluck().get(...params) as number }
+      : cached ?? metadataFingerprint(db.prepare(`SELECT path, done_at, done_by, assigned_to
       FROM scan_targets WHERE ${whereSql} ORDER BY path`).raw().iterate(...params) as IterableIterator<unknown[]>);
     if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
       throw new LedgerError("The matching scan files changed. Restart without a cursor. During an active scan, narrow the selection with dir or assigned_to.", {
@@ -3076,13 +3083,13 @@ export function listScanTargets(db: Db, args: {
     const limit = boundedReadLimit(args.limit, LIST_LIMIT_DEFAULT);
     const pageParams = [...params];
     let sql = `SELECT path, done_at, done_by, assigned_to FROM scan_targets WHERE ${whereSql}`;
-    if (afterPath !== undefined) { sql += " AND path >= ?"; pageParams.push(afterPath); }
+    if (afterPath !== undefined) { sql += args.live ? " AND path > ?" : " AND path >= ?"; pageParams.push(afterPath); }
     sql += " ORDER BY path LIMIT ?";
-    pageParams.push(limit + (afterPath === undefined ? 1 : 2)); // lookahead plus the cursor row
+    pageParams.push(limit + (args.live || afterPath === undefined ? 1 : 2)); // lookahead plus the cursor row
     const fetched = db.prepare(sql).all(...pageParams) as {
       path: string; done_at: string | null; done_by: string | null; assigned_to: string | null;
     }[];
-    if (afterPath !== undefined && (fetched.shift()?.path !== afterPath || !fetched.length)) {
+    if (!args.live && afterPath !== undefined && (fetched.shift()?.path !== afterPath || !fetched.length)) {
       throw new LedgerError("Invalid list_files cursor. Use the next_cursor returned by the previous page.", {
         code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
       });
@@ -3092,7 +3099,7 @@ export function listScanTargets(db: Db, args: {
     const nextCursor = hasNext && page.length > 0
       ? encodeScanCursor({ version: 1, ledger_id: ledger.id, scope, after_path: page[page.length - 1].path, fingerprint })
       : null;
-    if (version && nextCursor && !cached) {
+    if (version && nextCursor && fingerprint && !cached) {
       scanPageMetadata.set(db, { ledgerId: ledger.id, scope, ...version, fingerprint, total, counts });
     }
 

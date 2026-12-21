@@ -273,7 +273,7 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
   }).immediate();
 }
 
-type TaskSearchArgs = { list_id?: string; ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
+type TaskSearchArgs = { live?: boolean; list_id?: string; ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
   search_notes?: boolean; noted_since?: string;
   data_filter?: { path: string[]; equals: string | number | boolean | null };
   created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
@@ -315,7 +315,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   if (searchNotes) registerTextContains(db);
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids);
-    const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized,
+    const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized, ...(args.live && { live: true }),
       ...(args.list_id !== undefined && { list_id: args.list_id }),
       ...(searchNotes && { search_notes: true }),
       ...(notedSince && { noted_since: notedSince }),
@@ -329,7 +329,10 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     // The writer's fixed-width UTC timestamps already sort in index order.
     // Probe only keys in this snapshot. Any other spelling (or invalid date)
     // requires the instant comparator for both the cursor and the page.
-    const mixed = db.prepare(`SELECT 1 FROM list_items i ${selected ? "JOIN lists l ON l.id=i.list_id" : ""}
+    const liveAfter = args.live ? after : undefined;
+    const instant = liveAfter && timestampSortKey(liveAfter[0]);
+    const legacyAnchor = liveAfter && (instant === UNKNOWN_TIMESTAMP_SORT_KEY || new Date(instant!).toISOString() !== liveAfter[0]);
+    const mixed = legacyAnchor || db.prepare(`SELECT 1 FROM list_items i ${selected ? "JOIN lists l ON l.id=i.list_id" : ""}
       WHERE ${where.join(" AND ")} AND (typeof(i.created_at)<>'text' OR
       i.created_at COLLATE BINARY IS NOT strftime('%Y-%m-%dT%H:%M:%fZ',i.created_at,'+0 seconds')) LIMIT 1`).get(...params);
     const order = mixed
@@ -365,7 +368,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     // page plus a continuation marker. Content is read only for text filtering;
     // JavaScript case folding preserves the existing Unicode search behavior.
     type TaskKey = { id: string; created_at: string; list_id: string; ledger_id: string; list_revision?: number };
-    const query = args.query?.toLowerCase(), pageKeys: TaskKey[] = [], hash = createHash("sha256");
+    const query = args.query?.toLowerCase(), pageKeys: TaskKey[] = [], hash = args.live ? undefined : createHash("sha256");
     const matchesContent = !searchNotes && query !== undefined ? textMatcher(query) : undefined;
     // With a cutoff, the same note must meet both the time and text filters.
     // Otherwise preserve the instruction-first shortcut.
@@ -381,9 +384,13 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
       : matchesContent ? ",i.content" : "";
     const matchParams = notedSince ? [Date.parse(notedSince), ...(searchNotes ? [query] : [])] : searchNotes ? [query, query] : [];
     const matches = new Map<string, string>();
-    let total = 0, anchorFound = after === undefined;
-    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${matchColumn}${filter ? ",i.data_json" : ""} ${from} ORDER BY ${order}`)
-      .iterate(...matchParams, ...params) as Iterable<TaskKey & { content?: string; hit?: 1 | string | null; data_json?: string | null }>;
+    // Use SQLite's own collation and instant ordering even if the anchor
+    // was removed or stopped matching. Count matches on both sides.
+    const boundary = liveAfter && (mixed ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? liveAfter[0] : "", liveAfter[1]] : liveAfter);
+    const beyond = boundary ? ",(" + order + ") > (" + boundary.map(() => "?").join(",") + ") AS beyond" : "";
+    let total = 0, anchorFound = !!args.live || after === undefined;
+    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${matchColumn}${beyond}${filter ? ",i.data_json" : ""} ${from} ORDER BY ${order}`)
+      .iterate(...matchParams, ...(boundary ?? []), ...params) as Iterable<TaskKey & { beyond?: number; content?: string; hit?: 1 | string | null; data_json?: string | null }>;
     for (const row of candidates) {
       if (row.hit === null || (matchesContent && !matchesContent(row.content!))) continue;
       if (filter) {
@@ -401,7 +408,8 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
         if (value !== filter.equals) continue;
       }
       total++;
-      hash.update(JSON.stringify([row.created_at, row.id, ...(typeof row.hit === "string" ? [row.hit] : [])])).update("\n");
+      if (row.beyond === 0) continue;
+      hash?.update(JSON.stringify([row.created_at, row.id, ...(typeof row.hit === "string" ? [row.hit] : [])])).update("\n");
       if (after && !anchorFound) {
         if (row.created_at === after[0] && row.id === after[1]) anchorFound = true;
         continue;
@@ -411,8 +419,8 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
         pageKeys.push({ id: row.id, created_at: row.created_at, list_id: row.list_id, ledger_id: row.ledger_id, list_revision: row.list_revision });
       }
     }
-    const fingerprint = hash.digest("hex");
-    cursor(args.cursor, scope, fingerprint);
+    const fingerprint = hash?.digest("hex");
+    if (fingerprint) cursor(args.cursor, scope, fingerprint);
     if (!anchorFound) fail("The cursor position is not a matching task. Restart without a cursor.", "INVALID_CURSOR", "cursor");
     const page = pageKeys.slice(0, pageLimit);
     const project = ({ tags: encoded, data_json, resolution_json, ...row }: Row): TaskSearchRecord => {
