@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 // Bound pathological stored or returned text without claiming a transport-byte
 // guarantee or a total-record budget.
 export const MAX_FIELD_CHARS = 40_000;
+export const ATTACHMENT_LIMIT_BYTES = 16 * 1024 * 1024;
 
 // Link and queue summaries must not repeat the entire task as its title.
 export function itemTitle(content: string) {

@@ -1,8 +1,8 @@
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { serializeMessage } from "@modelcontextprotocol/sdk/shared/stdio.js";
+import { serializeMessage, STDIO_DEFAULT_MAX_BUFFER_SIZE } from "@modelcontextprotocol/sdk/shared/stdio.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { Readable, Transform, type TransformCallback, Writable } from "node:stream";
-import { preservesJsonNumber } from "./util.js";
+import { ATTACHMENT_LIMIT_BYTES, preservesJsonNumber } from "./util.js";
 
 // Preserve numeric input when saving evidence or testing exact equality.
 const protectedFields: Record<string, readonly string[]> = {
@@ -135,7 +135,9 @@ export class PrecisionStdioTransport extends StdioServerTransport {
 
   constructor(source: Readable = process.stdin, private readonly destination: Writable = process.stdout) {
     const input = new PrecisionInput();
-    super(input, destination);
+    // A single UTF-8 byte can take six bytes as a JSON escape. Keep the SDK
+    // allowance for the envelope and metadata in addition to the encoded text.
+    super(input, destination, { maxBufferSize: STDIO_DEFAULT_MAX_BUFFER_SIZE + 6 * ATTACHMENT_LIMIT_BYTES });
     this.source = source; this.precisionInput = input;
     this.sourceError = error => input.destroy(error);
   }

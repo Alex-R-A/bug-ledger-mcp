@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { normalizeAttachmentMetadata } from "./attachment-metadata.js";
 import { BUG_NOTE_ID_PATTERN, isCanonicalPublicBugId } from "./identity.js";
 import { timestampMillis } from "./timestamps.js";
-import { LedgerError, MAX_FIELD_CHARS, assertWellFormedText, formatBugId, nowIso, parseBugId, parseStoredJson } from "./util.js";
+import { ATTACHMENT_LIMIT_BYTES, LedgerError, MAX_FIELD_CHARS, assertWellFormedText, formatBugId, nowIso, parseBugId, parseStoredJson } from "./util.js";
 
 export type WriteOperation = "report_bug" | "append_bug_note" | "append_ledger_note" | "append_task_note" | "add_attachment" | "add_attachment_from_file"
   | "close_ledger" | "reopen_ledger" | "add_bug_reference" | "add_related_link" | "assign_files" | "mark_files_done" | "reset_files" | "add_list_item";
@@ -222,7 +222,7 @@ function validateResult(request: WriteRequest, result: Record<string, unknown>):
     if (result.subject_kind === "ledger" && result.subject_id !== result.ledger_id) fail("subject_id");
     if (result.subject_kind === "bug") bug(result.subject_id, "subject_id");
     integer(result.char_length, "char_length"); integer(result.byte_length, "byte_length");
-    if ((result.char_length as number) > (result.byte_length as number) || (result.byte_length as number) > 16 * 1024 * 1024
+    if ((result.char_length as number) > (result.byte_length as number) || (result.byte_length as number) > ATTACHMENT_LIMIT_BYTES
       || (result.char_length === 0 && result.byte_length !== 0)) fail("byte_length");
     if (typeof result.hash !== "string" || !/^[a-f0-9]{64}$/.test(result.hash)) fail("hash");
     timestamp(result.created_at, "created_at");

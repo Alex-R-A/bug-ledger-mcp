@@ -5,7 +5,7 @@ import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublic
 import { captureTreeState, trackedFiles } from "./git.js";
 import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
 import {
-  CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
+  ATTACHMENT_LIMIT_BYTES, CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
   assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
 } from "./util.js";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
@@ -4211,7 +4211,7 @@ export function findSimilarBugs(db: Db, args: SimilarBugsArgs) {
   };
 }
 
-export const ATTACHMENT_LIMIT_BYTES = 16 * 1024 * 1024;
+export { ATTACHMENT_LIMIT_BYTES };
 
 interface AttachmentOwnerArgs {
   ledger_id: string;

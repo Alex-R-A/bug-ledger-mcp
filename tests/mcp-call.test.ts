@@ -120,9 +120,10 @@ describe("mcp-call.mjs process exit codes", () => {
     finally { decoy.close(); }
   });
 
-  it("uploads a large UTF-8 file through the installed-style entry and prints metadata only", async () => {
+  it("uploads and retries 16 MiB of UTF-8 through the CLI even when JSON escaping expands it", async () => {
     const path = join(work, "evidence.txt");
-    const bytes = Buffer.from(`\ufeffFixture-only proof.\n${"\u00e9\n".repeat(180000)}`);
+    const bytes = Buffer.alloc(16 * 1024 * 1024, "line\n");
+    bytes.write("\ufeffFixture-only proof.\n\u00e9\n");
     const hash = createHash("sha256").update(bytes).digest("hex");
     writeFileSync(path, bytes);
     const base = ["add_attachment", JSON.stringify({ ledger_id: "L-missing", name: "evidence", actor_id: "cli", request_id: "same-upload" }), "--content-file", path];
