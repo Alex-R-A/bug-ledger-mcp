@@ -334,7 +334,10 @@ To monitor changes, take a cursor from `summarize_ledgers` and poll
 `list_bug_changes`. Its `triage_changes` stream shows duplicate and refutation
 edits, and moves between ledgers, alongside the separate filing and resolution
 stream. A bug filed as refuted appears there as a refutation. A move is reported
-to monitors of both ledgers.
+to monitors of both ledgers. Each stream uses its own event IDs. Timestamps
+can go backward. When upgrading schema 13, Ledger records the original
+filings before adding the resolution history in edit order. Resume with
+`next_cursor` even if the most recent timestamp was on an earlier page.
 
 To catch evidence and corrections, use `search_bugs` with `changed_since`.
 Changing a duplicate target or directed reference counts on the source bug
@@ -1310,6 +1313,13 @@ successful verification before switching every app to the new build and
 database together. Never restore an old backup merely to install new features.
 Once new writes have reached an upgraded copy, the old database no longer
 contains all current work.
+
+If the command stops before reporting success, keep the destination and
+its SQLite sidecars together. Do not activate the copy. It can already show
+schema 20 before Ledger finishes comparing the records. If the original
+is still current, keep writers paused and retry with a new destination.
+If any client wrote to the copy, pause all writers and reconcile the two
+databases before switching clients.
 
 Ledger uses SQLite transactions, stale-revision checks and durable commit
 settings to reduce lost updates and preserve acknowledged writes. These do not

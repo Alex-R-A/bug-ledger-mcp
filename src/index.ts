@@ -1952,7 +1952,7 @@ server.registerTool("list_bug_changes", {
       current_ledger_id: z.string().nullable(), current_bug_id: z.string().nullable(),
       event_type: z.enum(["filed", "resolved", "reopened"]), at: z.string(), actor_id: z.string(),
       old_resolution: outputResolution.nullable(), new_resolution: outputResolution.nullable(),
-    })).describe("Event addresses are historical; current_ledger_id/current_bug_id identify current ownership, or null when unavailable."),
+    })).describe("Lifecycle events follow event_id order. Timestamps can go backward, especially after an upgrade. Addresses are historical. current_ledger_id and current_bug_id identify current owners or are null if unavailable."),
     triage_changes: z.array(z.strictObject({
       event_id: z.string().regex(/^(0|-?[1-9][0-9]*)$/), ledger_id: z.string(), from_ledger_id: z.string().nullable(), current_ledger_id: z.string().nullable(), current_bug_id: z.string().nullable(),
       event_type: z.enum(["duplicate_marked", "duplicate_cleared", "duplicate_retargeted", "refuted", "refutation_cleared", "moved"]), at: z.string(), actor_id: z.string(),

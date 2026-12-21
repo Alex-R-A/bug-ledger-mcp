@@ -290,7 +290,8 @@ describe("schema-13 copy upgrade", () => {
     expect(readFileSync(destinationPath, "utf8")).toBe("valuable existing target");
     const fresh = join(work, "other.db");
     writeFileSync(`${fresh}-wal`, "valuable sidecar");
-    await expect(copyUpgradeDb({ source: sourcePath, destination: fresh, writers_paused: true })).rejects.toThrow("already exists");
+    await expect(copyUpgradeDb({ source: sourcePath, destination: fresh, writers_paused: true }))
+      .rejects.toThrow(/already exists.*-wal.*sidecars.*Do not activate.*new destination/);
     expect(readFileSync(`${fresh}-wal`, "utf8")).toBe("valuable sidecar");
     expect(existsSync(fresh)).toBe(false);
     await expect(copyUpgradeDb({ source: sourcePath, destination: sourcePath, writers_paused: true })).rejects.toThrow("must differ");
@@ -455,6 +456,7 @@ describe("schema-13 copy upgrade", () => {
     const help = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("--confirm-writers-paused");
+    expect(help.stdout).toContain("interrupted");
     expect(help.stderr).toBe("");
     const refused = spawnSync(process.execPath, [script, sourcePath, destinationPath], { encoding: "utf8" });
     expect(refused.status).not.toBe(0);
@@ -464,6 +466,12 @@ describe("schema-13 copy upgrade", () => {
     const result = spawnSync(process.execPath, [script, "--confirm-writers-paused", sourcePath, destinationPath], { encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ source: realpathSync(sourcePath), destination: realpathSync(destinationPath), source_version: 13, schema_version: SCHEMA_VERSION });
+    const kept = readFileSync(destinationPath);
+    const retry = spawnSync(process.execPath, [script, "--confirm-writers-paused", sourcePath, destinationPath], { encoding: "utf8" });
+    expect(retry.status).toBe(1);
+    expect(retry.stdout).toBe("");
+    expect(retry.stderr).toMatch(/already exists.*sidecars.*Do not activate.*new destination/);
+    expect(readFileSync(destinationPath).equals(kept)).toBe(true);
   });
 });
 

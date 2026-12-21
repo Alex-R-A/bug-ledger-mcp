@@ -244,7 +244,9 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
   if (!sourceIdentity.isFile()) throw new Error("The upgrade source must be an existing database file.");
   if (sourceIdentity.nlink !== 1) throw new Error("The upgrade source has multiple hard links. Stop all writers and inspect the source and its sidecars before proceeding; different names can use different WALs.");
   for (const suffix of ["", ...SQLITE_SIDECAR_SUFFIXES]) {
-    if (entryExists(`${destinationPath}${suffix}`)) throw new Error(`Upgrade destination already exists: "${destinationPath}${suffix}".`);
+    if (entryExists(`${destinationPath}${suffix}`)) {
+      throw new Error(`Upgrade destination already exists: "${destinationPath}${suffix}". Keep the file and its SQLite sidecars. Do not activate an interrupted or unverified copy. If the original is still current, retry with a new destination.`);
+    }
   }
 
   let source: Db | undefined;

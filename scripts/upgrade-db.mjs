@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 const usage = `Usage: node scripts/upgrade-db.mjs --confirm-writers-paused /absolute/current.db /absolute/new.db
 Run npm run build first. Stop all writers. Choose a new destination and keep
-the original. Use the copy only after the command reports success.`;
+the original. Use the copy only after the command reports success.
+If interrupted, keep the files and sidecars. Check that the original is
+still current before retrying with a new destination.`;
 const [confirmation, source, destination, ...extra] = process.argv.slice(2);
 if (confirmation === "--help" || confirmation === "-h") {
   console.log(usage);
