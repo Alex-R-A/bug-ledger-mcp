@@ -5008,6 +5008,7 @@ export function summarizeLedgers(db: Db, args: { ledger_ids?: string[]; since?: 
 
 const SEARCH_PROSE_FIELDS = ["code_path", "invariant", "failure", "evidence", "reproduction", "smallest_safe_fix",
   "false_positive_risk", "possible_duplicate_note", "verdict_rationale", "counter_evidence", "resolution_reason"] as const;
+const SEARCH_TEXT_FIELDS = ["title", "blocking_reason", ...SEARCH_PROSE_FIELDS.filter(field => field !== "reproduction")] as const;
 
 interface CrossLedgerBugRow {
   ledger_id: string; seq: number; public_id?: string | null; title: string; created_at: string; resolution: string; verdict: string; severity: string;
@@ -5378,11 +5379,13 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     }
     const columns = compactKeys ? "b.ledger_id, b.seq" + (terms === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
     const continuation = after ? ", (b.ledger_id>? OR (b.ledger_id=? AND b.seq>?)) AS is_after_cursor" : "";
-    const candidates = db.prepare(`SELECT ${columns}${history ? ", b.commit_hash" : ""}${continuation}${terms === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")}`}
+    const prose = terms === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")},
+      EXISTS (SELECT 1 FROM bug_notes n WHERE n.ledger_id=b.ledger_id AND n.bug_seq=b.seq) AS has_notes`;
+    const candidates = db.prepare(`SELECT ${columns}${history ? ", b.commit_hash" : ""}${continuation}${prose}
       FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}
       ORDER BY b.ledger_id, b.seq`);
     const notes = terms === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
-    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; matched_queries?: string[]; commit_hash?: string | null; details?: BugSearchDetails } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; has_notes?: number; matched_queries?: string[]; commit_hash?: string | null; details?: BugSearchDetails } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
       const key = `${row.ledger_id}/${row.seq}`;
       const change = changes?.get(key);
       if (changes !== undefined && change === undefined) continue;
@@ -5402,21 +5405,25 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
         const match = matchTerms();
         // One query needs any match; several need every text until all are found.
         const search = (): void => {
-          for (const value of [row.title, row.blocking_reason, ...SEARCH_PROSE_FIELDS.filter(field => field !== "reproduction").map(field => row[field])]) {
+          for (const field of SEARCH_TEXT_FIELDS) {
+            const value = row[field];
             if (typeof value === "string" && match.add(value)) return;
           }
           if (typeof row.reproduction === "string") {
-            let done = false;
-            try {
-              JSON.parse(row.reproduction, (_key, value: unknown) => {
-                if (typeof value === "string" && match.add(value)) done = true;
-                return value;
-              });
-            } catch {
-              done = match.add(row.reproduction);
+            // A JSON reviver can overflow on deeply nested stored values and
+            // accidentally search the raw keys and escapes instead.
+            const pending: unknown[] = [];
+            try { pending.push(JSON.parse(row.reproduction)); }
+            catch { pending.push(row.reproduction); }
+            while (pending.length) {
+              const value = pending.pop();
+              if (typeof value === "string" && match.add(value)) return;
+              if (value && typeof value === "object") {
+                for (const child of Object.values(value)) pending.push(child);
+              }
             }
-            if (done) return;
           }
+          if (!row.has_notes) return;
           for (const note of notes!.iterate(row.ledger_id, row.seq) as IterableIterator<{ note_id: string; text: unknown }>) {
             if (typeof note.text !== "string") throw new LedgerError("Stored note text is not a string.", {
               code: "INVALID_STORED_FIELD", field: "text", retry: "manual_decision",

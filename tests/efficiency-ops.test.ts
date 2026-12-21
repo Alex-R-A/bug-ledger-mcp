@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
 import { moveBug } from "../src/extended-ops.js";
-import { addAttachment, addBug, addListItem, addScanTargets, createLedger, createList,
+import { addAttachment, addBug, addListItem, addScanTargets, appendBugNote, createLedger, createList,
   findCrossLedgerDuplicates, findDuplicateCandidates, findSimilarBugs, getBugsBatch, getListTree,
   listAttachments, listBugChanges, listBugs, listLists, listScanTargets, moveListItem,
   remainingWork, removeListItem, searchBugs } from "../src/ops.js";
@@ -79,6 +79,18 @@ it("rejects a stale search cursor before issuing page-identity queries", () => {
       .toThrowError(expect.objectContaining({ code: "CURSOR_STALE", field: "cursor" }));
   } finally { tracked.restore(); }
   expect(tracked.calls.filter(call => call.sql.startsWith("SELECT b.ledger_id,b.seq,b.public_id,b.title"))).toHaveLength(0);
+});
+
+it("reads note bodies only for candidates with notes that still need a text match", () => {
+  const hit = bug(ledger, "title match"), noted = bug();
+  for (let i = 0; i < 12; i++) bug();
+  for (const bug_id of [hit, noted]) appendBugNote(db, { ledger_id: ledger, bug_id, actor_id: "writer", text: "note match" });
+  const tracked = trace();
+  const page = searchBugs(db, { query: "match" });
+  tracked.restore();
+  expect(page.bugs.map(row => row.bug_id)).toEqual([hit, noted]);
+  expect(tracked.calls.filter(call => call.sql.startsWith("SELECT note_id,text FROM bug_notes")).map(call => call.args))
+    .toEqual([[ledger, 2]]);
 });
 
 it("does not hydrate identities when a search returns no records", () => {

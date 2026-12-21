@@ -129,6 +129,13 @@ describe("whole-word bug search", () => {
     expect(read("currency", true)).toEqual([evidence, reproduction, malformed, note]);
   });
 
+  it.each(readers)("searches decoded values and skips keys in deeply nested stored reproductions in %s", (_name, read) => {
+    const nested = "[".repeat(12000) + '{"propertyOnly":"decoded\\u0056alue"}' + "]".repeat(12000);
+    const id = finding("deep", { reproduction: nested });
+    expect(read("decodedValue", false)).toEqual([id]);
+    expect(read("propertyOnly", false)).toEqual([]);
+  });
+
   it.each(readers)("uses Unicode word boundaries and escapes regex characters in %s reads", (_name, read) => {
     for (const title of ["\u{10400}currency", "currency\u{10400}", "currency\u0301", "currency\u203f"]) finding(title);
     const word = finding("currency"), literal = finding("Use c++ here.");
