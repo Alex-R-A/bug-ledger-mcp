@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 const usage = `Usage: node scripts/upgrade-db.mjs --confirm-writers-paused /absolute/current.db /absolute/new.db
-Run npm run build first. Stop all writers. Choose a new destination and keep
-the original. Use the copy only after the command reports success.
+In a fresh checkout, run npm ci and npm run build. Stop all writers.
+Make and verify a backup with a compatible Ledger release or SQLite's
+.backup to a new file. Copying just the .db can miss committed writes.
+Keep the original and backup. Choose a separate new destination for the
+upgrade. Use it only after the command reports success.
 If interrupted, keep the files and sidecars. Check that the original is
 still current before retrying with a new destination.`;
 const [confirmation, source, destination, ...extra] = process.argv.slice(2);

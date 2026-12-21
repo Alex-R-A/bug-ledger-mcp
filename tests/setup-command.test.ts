@@ -588,6 +588,29 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     }
   });
 
+  it("reports the guard repair and stale running build even with a disabled client", () => {
+    ok(run(["setup", "opencode"]));
+    ok(run(["setup", "claude"]));
+    const config = join(home, ".claude.json"), entry = claude();
+    delete entry.env.LEDGER_REQUIRE_EXISTING_DB;
+    const saved = JSON.stringify({ mcpServers: { ledger: entry } });
+    writeFileSync(config, saved);
+    const other = join(home, ".config/opencode/opencode.jsonc");
+    const disabled = JSON.stringify({ mcp: { ledger: { ...opencode(), enabled: false } } });
+    writeFileSync(other, disabled);
+    const result = run(["doctor", "--running-commit", "different"]);
+    const error = refused(result);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      disabled_clients: ["opencode"], missing_existing_db_guard: ["claude"], running_commit: "different",
+    });
+    expect(error).toContain("missing database guard for claude");
+    expect(error).toContain("upgrade --server '" + join(pkg, "dist/index.js") + "'");
+    expect(error).toContain("Running build differs");
+    expect(error).toContain("disabled in opencode");
+    expect(readFileSync(config, "utf8")).toBe(saved);
+    expect(readFileSync(other, "utf8")).toBe(disabled);
+  });
+
   it("detects and repairs only the missing guard, then refuses a missing database", () => {
     ok(run(["setup", "claude"]));
     const config = join(home, ".claude.json"), entry = claude();

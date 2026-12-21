@@ -1269,7 +1269,10 @@ database guard keeps each client's saved server path, including symlinks.
    `--probe` with `--running-commit`. With or without a probe, doctor warns
    on stderr if a client's saved `LEDGER_ATTACHMENT_DIR` fails to resolve to
    an existing absolute directory. A successful startup does not test file
-   uploads. Only the client can confirm its live connection.
+   uploads. Only the client can confirm its live connection. Once doctor
+   prints its JSON report, it lists missing database guards, mismatched
+   running builds and disabled clients together on stderr. Any of these
+   makes doctor exit with status 2, even if a client is disabled on purpose.
 2. Close clients and stop writers. Keep the old installation. Run
    `"$ledger" upgrade` to switch registered clients in the active profiles.
    A switch makes a verified backup and tests the new server on a disposable
@@ -1340,11 +1343,21 @@ your PATH differs from the registered release, run that release's `doctor`
 to check compatibility before backing up or switching clients. Neither
 `upgrade` nor `rollback` converts a database.
 
-To upgrade an older file, back it up with the matching release. A source
-checkout can copy identified schemas 13 through 19 into a new schema-20
-file. The copy script is only in the source checkout. Run
-`npm run build` and read `node scripts/upgrade-db.mjs --help`. Pause all
-writers before running the copy command. Use a new destination and wait for
+Before upgrading an older file, pause all writers and keep them paused
+through the switch. Make a backup with a compatible release if available.
+Otherwise, open the existing database in the [SQLite CLI](https://www.sqlite.org/cli.html)
+and use `.backup` with a new filename in a private directory. Copying the
+`.db` alone can lose committed records still in the
+[write-ahead log](https://www.sqlite.org/wal.html).
+
+Open the backup separately. Check that `PRAGMA integrity_check` returns
+`ok`, `PRAGMA foreign_key_check` returns no rows, and `PRAGMA user_version`
+and known recent records match the original. Stop if any check fails.
+
+Only a [source checkout](#install-from-source) includes the copy script
+for identified schemas 13 through 19. Build it and read
+`node scripts/upgrade-db.mjs --help`. Use the original as the source and
+a separate new path for the schema-20 database. Keep the backup and wait for
 successful verification before switching every app to the new build and
 database together. Never restore an old backup merely to install new features.
 Once new writes have reached an upgraded copy, the old database no longer

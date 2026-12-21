@@ -834,9 +834,12 @@ async function maintenance(action, args, all, registered, shared) {
     console.log(JSON.stringify({ clients: registered.map(item => item.harness), nodes, database: shared.database, schema, ledgers,
       server: shared.server, configured_commit: info.commit, running_commit: running ?? null, startup_probe: probe ? "passed" : "skipped",
       disabled_clients: disabled, missing_existing_db_guard: problems }, null, 2));
-    if (disabled.length) stop("Ledger is disabled in " + disabled.join(", ") + ". Enable it there if intended, then rerun doctor.");
-    if (problems.length) stop("Repair the missing database guard with upgrade --server " + shellQuote(shared.server));
-    if (running && running !== info.commit) stop("Running build differs from saved build. Restart the client and recheck server_info.");
+    const issues = [];
+    if (problems.length) issues.push("Close clients. Repair the missing database guard for " + problems.join(", ") +
+      " with bug-ledger-mcp upgrade --server " + shellQuote(shared.server));
+    if (running && running !== info.commit) issues.push("Running build differs from saved build. Restart the client and recheck server_info.");
+    if (disabled.length) issues.push("Ledger is disabled in " + disabled.join(", ") + ". Enable it there if intended, then rerun doctor.");
+    if (issues.length) stop(issues.join("\n"));
     if (/^unknown$|-dirty$|-status-unknown$/.test(info.commit)) {
       console.error("Running build unverified. Local builds can share this commit label. Compare server_info version and built_at with " +
         JSON.stringify(join(dirname(shared.server), "build-info.json")) + ".");

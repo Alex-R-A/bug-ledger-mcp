@@ -415,7 +415,7 @@ describe("configuration regressions", () => {
       candidate.pragma(`user_version = ${version}`);
       candidate.close();
       expectRejectedUnchanged(path, new RegExp(`unsupported schema version ${version}.*${direction}`));
-      if (version < SCHEMA_VERSION) expectRejectedUnchanged(path, /back up.*source checkout.*upgrade-db/);
+      if (version < SCHEMA_VERSION) expectRejectedUnchanged(path, /back up.*\.backup.*new file.*source checkout.*upgrade-db/);
       else expectRejectedUnchanged(path, /release that supports this newer schema/);
     },
   );

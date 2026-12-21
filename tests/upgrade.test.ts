@@ -456,6 +456,8 @@ describe("schema-13 copy upgrade", () => {
     const help = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("--confirm-writers-paused");
+    expect(help.stdout).toContain(".backup to a new file");
+    expect(help.stdout).toContain("separate new destination");
     expect(help.stdout).toContain("interrupted");
     expect(help.stderr).toBe("");
     const refused = spawnSync(process.execPath, [script, sourcePath, destinationPath], { encoding: "utf8" });

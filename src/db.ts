@@ -1168,7 +1168,7 @@ function schemaMismatch(path: string, version: number, applicationId: number, ex
   else if (expected === SCHEMA_VERSION && version > expected) {
     advice = "Keep the file. Use a Ledger release that supports this newer schema.";
   } else if (expected === SCHEMA_VERSION && version >= 13 && version < expected) {
-    advice = "Use a release matching this older schema to back up first. For a copy upgrade, see the source checkout's scripts/upgrade-db.mjs --help.";
+    advice = "Stop writers and back up this older schema with a compatible release or SQLite's .backup to a new file. Verify the backup before upgrading. See the source checkout's scripts/upgrade-db.mjs --help.";
   }
   return Object.assign(new Error(`${label} at "${path}" has unsupported schema version ${version}. This check requires ${expected}. ${advice}`),
     { code: "LEDGER_SCHEMA_MISMATCH" });
