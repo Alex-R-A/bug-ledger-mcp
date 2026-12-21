@@ -66,7 +66,7 @@ describe("bug-ledger-mcp setup", () => {
     ok(run(["setup", "claude", "--database", database], { env }));
     ok(run(["setup", "gemini"], { env }));
     expect(JSON.parse(ok(run(["doctor"], { env })))).toMatchObject({ clients: ["claude", "gemini"], database });
-    expect(refused(run(["doctor"]))).toContain("No registered");
+    expect(refused(run(["doctor"]))).toMatch(/No registered.*profile switch/);
     expect(ok(run(["backup"], { env }))).toContain("Verified Ledger backup");
     const other = copyPackage("second");
     for (const [action, release] of [["upgrade", other], ["rollback", pkg]]) {
@@ -79,12 +79,18 @@ describe("bug-ledger-mcp setup", () => {
     }
   });
 
-  it.each(["claude", "gemini"])("does not lose sight of a previous %s registration when its profile changes", client => {
+  it.each([
+    ["claude", ".claude.json", "CLAUDE_CONFIG_DIR", "second"],
+    ["gemini", ".gemini/settings.json", "GEMINI_CLI_HOME", "second"],
+    ["opencode", ".config/opencode/opencode.jsonc", "XDG_CONFIG_HOME", "second"],
+    ["opencode", ".config/opencode/opencode.jsonc", "LEDGER_OPENCODE_CONFIG", "second/custom.json"],
+    ["antigravity", ".gemini/config/mcp_config.json", "LEDGER_AGY_CONFIG", "second/custom.json"],
+  ])("keeps the previous %s registration at %s visible when %s changes", (client, name, key, selected) => {
     const database = join(home, "shared.db");
     ok(run(["setup", client, "--database", database]));
-    const prior = join(home, client === "claude" ? ".claude.json" : ".gemini/settings.json");
+    const prior = join(home, name);
     const before = readFileSync(prior);
-    const env = client === "claude" ? { CLAUDE_CONFIG_DIR: join(home, "second") } : { GEMINI_CLI_HOME: join(home, "second") };
+    const env = { [key]: join(home, selected) };
     const message = refused(run(["setup", client], { env }));
     expect(message).toContain(prior);
     expect(message).toContain("--database");
@@ -93,6 +99,60 @@ describe("bug-ledger-mcp setup", () => {
     ok(run(["setup", client, "--database", database], { env }));
     expect(JSON.parse(ok(run(["doctor"], { env }))).database).toBe(database);
     expect(readFileSync(prior)).toEqual(before);
+  });
+
+  it("checks inactive Codex settings on a copy and ignores an unrelated profile", () => {
+    const prior = join(home, ".codex/config.toml"), source = '[mcp_servers.ledger]\ncommand = "node"\n';
+    mkdirSync(dirname(prior));
+    writeFileSync(prior, source);
+    const env = { CODEX_HOME: join(home, "second"), PATH: home };
+    const unavailable = refused(run(["setup", "claude"], { env }));
+    expect(unavailable).toContain("codex CLI");
+    expect(unavailable).toContain("--database");
+    expect(existsSync(defaultDatabase())).toBe(false);
+    const command = join(home, "codex");
+    writeFileSync(command, `#!${node}
+      const fs = require('node:fs'), { join } = require('node:path');
+      if (process.argv.slice(2).join(' ') !== 'mcp get ledger --json') process.exit(9);
+      const file = join(process.env.CODEX_HOME, 'config.toml');
+      if (file === ${JSON.stringify(prior)}) process.exit(10);
+      if (fs.readFileSync(file, 'utf8') !== ${JSON.stringify(source)}) {
+        console.error("Error: No MCP server named 'ledger' found.");
+        process.exit(1);
+      }
+      console.log(JSON.stringify({name: 'ledger', transport: {command: 'node'}}));
+    `, { mode: 0o700 });
+    const message = refused(run(["setup", "claude"], { env }));
+    expect(message).toContain("registered in an inactive profile at " + prior);
+    expect(readFileSync(prior, "utf8")).toBe(source);
+    expect(existsSync(defaultDatabase())).toBe(false);
+    expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    writeFileSync(prior, '[mcp_servers.other]\ncommand = "node"\n');
+    ok(run(["setup", "claude"], { env }));
+  });
+
+  it("prepares a new Codex profile and identifies the database if registration fails", () => {
+    const database = join(home, "my work.db"), env = { PATH: home, CODEX_HOME: join(home, "new profile/codex") };
+    writeFileSync(join(home, "codex"), `#!${node}
+      if (!require("node:fs").existsSync(process.env.CODEX_HOME)) process.exit(8);
+      if (process.argv[3] === "get") {
+        console.error("Error: No MCP server named 'ledger' found.");
+        process.exit(1);
+      }
+      console.error("private client diagnostic");
+      process.exit(process.argv[3] === "add" ? 3 : 9);
+    `, { mode: 0o700 });
+    const message = refused(run(["setup", "codex", "--database", database], { env }));
+    expect(message).toContain("codex mcp add failed (exit 3)");
+    expect(statSync(env.CODEX_HOME).mode & 0o777).toBe(0o700);
+    expect(existsSync(join(home, ".codex"))).toBe(false);
+    expect(message).not.toContain("private client diagnostic");
+    expect(message).toContain(database);
+    expect(message).toContain("--database");
+    openDb(database, { initialize: false }).close();
+    ok(run(["setup", "claude", "--database", database], { env }));
+    expect(claude().env.LEDGER_DB).toBe(database);
+    expect(existsSync(defaultDatabase())).toBe(false);
   });
 
   it("allows explicit recovery when the old inactive profile cannot be parsed", () => {
@@ -122,6 +182,37 @@ describe("bug-ledger-mcp setup", () => {
     expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["claude"]);
   });
 
+  it("leaves a new path available for retry when the native lock helper cannot load", () => {
+    const helper = join(pkg, "dist/native-capture.node"), path = join(home, "work.db");
+    const args = ["setup", "claude", "--database", path];
+    rmSync(helper);
+    expect(refused(run(args))).toContain(join(pkg, "scripts/cli.mjs"));
+    expect(existsSync(path)).toBe(false);
+    writeFileSync(helper, "incompatible fixture");
+    const error = refused(run(args));
+    expect(error).toContain("database locks");
+    expect(error).toContain("build-native using the full path");
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    copyFileSync(resolve("dist/native-capture.node"), helper);
+    ok(run(args));
+    expect(JSON.parse(ok(run(["doctor"]))).database).toBe(path);
+  });
+
+  it.each(process.getuid?.() === 0 ? [0o755] : [0o755, 0o500])("can retry first setup after fixing guard directory mode %i", mode => {
+    const env = { VITEST_ACCOUNT_HOME: join(home, "account") };
+    const guard = join(env.VITEST_ACCOUNT_HOME, ".ledger/inode-guards");
+    mkdirSync(guard, { recursive: true });
+    chmodSync(guard, mode);
+    try {
+      expect(refused(run(["setup", "claude"], { env }))).toContain(guard);
+      expect(existsSync(defaultDatabase())).toBe(false);
+      expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    } finally { chmodSync(guard, 0o700); }
+    ok(run(["setup", "claude"], { env }));
+    expect(JSON.parse(ok(run(["doctor"], { env }))).database).toBe(defaultDatabase());
+  });
+
   it("rejects ambiguous existing-only settings before setup or direct startup can create a database", () => {
     const path = join(home, "missing.db");
     for (const value of ["true", "false", "", " 1", "2"]) {
@@ -142,10 +233,21 @@ describe("bug-ledger-mcp setup", () => {
     ok(run(["setup", "claude"], { env }));
   });
 
+  it("uses the default client directories for empty directory overrides", () => {
+    const env = { XDG_CONFIG_HOME: "", CODEX_HOME: "", CLAUDE_CONFIG_DIR: "", GEMINI_CLI_HOME: "" };
+    ok(run(["setup", "opencode"], { env }));
+    expect(opencode().environment.LEDGER_DB).toBe(defaultDatabase());
+    expect(JSON.parse(ok(run(["doctor"], { env }))).clients).toEqual(["opencode"]);
+    expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["opencode"]);
+  });
+
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
-    for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"]) {
+    for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
       expect(refused(run(["setup", "claude"], { env: { [key]: "relative" } }))).toContain(key);
+    }
+    for (const key of ["LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
+      expect(refused(run(["setup", "claude"], { env: { [key]: "" } }))).toContain(key);
     }
     for (const value of ["--server", "", "  ", "missing/", "missing/.", "~/ledger.db"]) refused(run(["setup", "claude", "--database", value]));
     expect(refused(run(["setup", "claude"], { env: { LEDGER_DB: "~/ledger.db" } }))).toContain("$HOME");
@@ -153,8 +255,18 @@ describe("bug-ledger-mcp setup", () => {
       ".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"]) {
       expect(refused(run(["setup", "claude", "--database", join(home, path)]))).toContain("settings file");
     }
-    expect(refused(run(["setup", "codex"], { env: { PATH: home } }))).toContain("codex CLI");
+    expect(refused(run(["setup", "codex"], { env: { PATH: home } }))).toMatch(/codex CLI.*PATH/);
     expect(readdirSync(home)).toEqual(["first"]);
+  });
+
+  it("explains how to build an unbuilt upgrade target without touching the active install", () => {
+    ok(run(["setup", "claude"]));
+    const before = claude(), checkout = copyPackage("source checkout");
+    mkdirSync(join(checkout, "src"));
+    rmSync(join(checkout, "dist"), { recursive: true });
+    expect(refused(run(["upgrade"], { from: checkout }))).toMatch(/Missing dist\/index.js.*npm run build.*upgrade --server/);
+    expect(claude()).toEqual(before);
+    expect(existsSync(join(home, ".ledger/backups"))).toBe(false);
   });
 
   it("reports invalid maintenance syntax before suggesting first setup", () => {
@@ -419,6 +531,12 @@ describe("bug-ledger-mcp setup", () => {
     expect(JSON.parse(readFileSync(config, "utf8")).other).toBe("keep");
     expect(refused(run(["doctor", "--running-commit", "different"]))).toContain("Restart");
     rmSync(defaultDatabase());
+    for (const args of [["doctor"], ["backup"], ["upgrade"], ["setup", "gemini"]]) {
+      const error = refused(run(args));
+      expect(error).toContain(defaultDatabase());
+      expect(error).toContain(config);
+      expect(error).toContain("stop writers");
+    }
     const result = spawnSync(node, claude().args, { input: "", encoding: "utf8", timeout: 5000,
       env: { HOME: home, ...claude().env, NODE_OPTIONS: process.env.NODE_OPTIONS, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME } });
     expect(result.stderr).toContain("does not exist");
@@ -447,6 +565,19 @@ describe("bug-ledger-mcp setup", () => {
     symlinkSync(path, alias);
     writeFileSync(config, readFileSync(config, "utf8").replace(path, alias));
     expect(refused(run(["backup"]))).toContain("sidecar");
+  });
+
+  it("names an unusable backup directory before changing clients", () => {
+    ok(run(["setup", "claude"]));
+    const before = claude(), base = join(home, ".ledger/backups");
+    writeFileSync(base, "existing file");
+    for (const args of [["backup"], ["upgrade", "--server", join(copyPackage("next"), "dist/index.js")]]) {
+      const error = refused(run(args));
+      expect(error).toContain(base);
+      expect(error).toContain("No clients changed");
+      expect(readFileSync(base, "utf8")).toBe("existing file");
+      expect(claude()).toEqual(before);
+    }
   });
 
   it("retains the copy without claiming success if the backup directory cannot be synced", () => {
@@ -548,9 +679,15 @@ describe("bug-ledger-mcp setup", () => {
       const copy = new Database(path, { fileMustExist: true, readonly: true });
       try { expect(copy.prepare("SELECT id FROM example").pluck().get()).toBe(7); }
       finally { copy.close(); }
-      ok(run(["upgrade"], { from: other }));
+      expect(ok(run(["upgrade"], { from: other }))).toContain("rollback --server '" + join(pkg, "dist/index.js") + "'");
       expect(opencode().command[1]).toBe(join(other, "dist/index.js"));
       expect(claude().args[0]).toBe(opencode().command[1]);
+      const stale = run(["doctor"]);
+      expect(JSON.parse(ok(stale)).server).toBe(join(other, "dist/index.js"));
+      expect(stale.stderr).toContain("This copy may be older");
+      const matching = run(["doctor"], { from: other });
+      ok(matching);
+      expect(matching.stderr).not.toContain("This copy may be older");
       db.exec("INSERT INTO example VALUES(9)");
       ok(run(["rollback", "--server", join(pkg, "dist/index.js")], { from: other }));
       expect(claude().args[0]).toBe(join(pkg, "dist/index.js"));
@@ -613,6 +750,32 @@ describe("bug-ledger-mcp setup", () => {
     expect(claude()).toEqual(before);
   });
 
+  it("reports a missing package in an incomplete release instead of a Node stack frame", () => {
+    ok(run(["setup", "claude"]));
+    const other = copyPackage("incomplete"), before = claude();
+    rmSync(join(other, "node_modules"));
+    const error = refused(run(["upgrade", "--server", join(other, "dist/index.js")]));
+    expect(error).toContain("Cannot find package");
+    expect(error).toContain("No clients changed");
+    expect(claude()).toEqual(before);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("names the settings directory that prevented a release switch", () => {
+    ok(run(["setup", "claude"]));
+    ok(run(["setup", "gemini"]));
+    const directory = join(home, ".gemini"), before = claude();
+    const original = readFileSync(join(directory, "settings.json"));
+    chmodSync(directory, 0o500);
+    try {
+      const error = refused(run(["upgrade", "--server", join(copyPackage("next"), "dist/index.js")]));
+      expect(error).toContain(directory);
+      expect(error).toContain("write access");
+      expect(error).toContain("Restored prior settings for claude");
+      expect(claude()).toEqual(before);
+      expect(readFileSync(join(directory, "settings.json"))).toEqual(original);
+    } finally { chmodSync(directory, 0o700); }
+  });
+
   it("restores the first client when publishing the second fails, and recovers a split rollout", () => {
     ok(run(["setup", "claude"])); ok(run(["setup", "opencode"]));
     const old = claude(), next = copyPackage("next");
@@ -647,10 +810,32 @@ describe("bug-ledger-mcp setup", () => {
     expect(opencode().command[1]).toBe(old.args[0]);
     const config = join(home, ".claude.json");
     writeFileSync(config, readFileSync(config, "utf8").replace(old.args[0], join(next, "dist/index.js")));
-    expect(refused(run(["doctor"]))).toContain("disagree");
+    const disagreement = refused(run(["doctor"]));
+    expect(disagreement).toContain("rollback --server");
+    expect(disagreement).toContain(old.args[0]);
+    expect(disagreement).toContain(join(next, "dist/index.js"));
+    expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
     ok(run(["rollback", "--server", old.args[0]]));
     expect(claude()).toEqual(old);
     expect(opencode().command[1]).toBe(old.args[0]);
+  });
+
+  it("reports a third client's different database before suggesting a release switch", () => {
+    for (const client of ["claude", "gemini", "opencode"]) ok(run(["setup", client]));
+    const other = join(home, "other.db"), target = claude().args[0];
+    openDb(other).close();
+    const first = join(home, ".claude.json"), last = join(home, ".config/opencode/opencode.jsonc");
+    writeFileSync(first, readFileSync(first, "utf8").replace(target, join(copyPackage("next"), "dist/index.js")));
+    writeFileSync(last, readFileSync(last, "utf8").replace(defaultDatabase(), other));
+    for (const args of [["doctor"], ["backup"], ["rollback", "--server", target]]) {
+      const error = refused(run(args));
+      expect(error).toContain(defaultDatabase());
+      expect(error).toContain(other);
+      expect(error).toContain("LEDGER_DB");
+      expect(error).not.toMatch(/rollback --server|undefined/);
+    }
+    expect(opencode().environment.LEDGER_DB).toBe(other);
+    expect(existsSync(join(home, ".ledger/backups"))).toBe(false);
   });
 
   it.each(["ledger-v20-current-20261120.db", "work.sqlite", "prior.SQLITE3"])("does not silently create a default alongside %s", name => {
@@ -700,6 +885,9 @@ describe("bug-ledger-mcp setup", () => {
   it("says when a client still uses another installed copy instead of calling it installed", () => {
     ok(run(["setup", "opencode"])); const second = copyPackage("second"), message = refused(run(["setup", "opencode"], { from: second }));
     expect(message).toContain(join(pkg, "dist", "index.js")); expect(message).toContain(join(second, "dist", "index.js"));
+    expect(message).toContain("run setup from the registered release");
+    expect(message).toContain(join(pkg, "scripts", "cli.mjs"));
+    expect(message).toContain("may be older");
     expect(message).toContain("upgrade --server"); expect(message).not.toContain("delete");
     expect(refused(run(["setup", "claude"], { from: second }))).toMatch(/opencode uses server .*No database was opened/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
   });

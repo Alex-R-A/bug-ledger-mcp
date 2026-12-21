@@ -182,7 +182,8 @@ function findCommand(command) {
       return path;
     } catch { /* Try the next PATH entry. */ }
   }
-  stop(`The ${command} CLI is required to inspect or install its global registration.`);
+  if (command === "codex") stop("The codex CLI is required to check global settings. Retry from a shell with codex on PATH.");
+  stop(`Cannot find the registered executable ${JSON.stringify(command)} on PATH. Check the client's Node command.`);
 }
 
 function codex(command, args, env = process.env) {
@@ -205,7 +206,7 @@ function codexEntry(command, env) {
 
 const claudeLegacy = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), ".config.json");
 const claudeJson = join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
-const opencodeJson = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "opencode.json");
+const opencodeJson = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "opencode.json");
 const opencodeJsonc = opencodeJson + "c";
 function opencodePath() {
   if (process.env.LEDGER_OPENCODE_CONFIG !== undefined) return process.env.LEDGER_OPENCODE_CONFIG;
@@ -214,11 +215,14 @@ function opencodePath() {
 }
 
 async function inventory() {
-  for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"]) {
+  for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "CODEX_HOME", "XDG_CONFIG_HOME"]) {
     if (process.env[key]) absolute(process.env[key], key);
   }
+  for (const key of ["LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
+    if (process.env[key] !== undefined) absolute(process.env[key], key);
+  }
   const paths = {
-    codex: join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "config.toml"),
+    codex: join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml"),
     claude: optionalStat(claudeLegacy) ? claudeLegacy : claudeJson,
     gemini: join(process.env.GEMINI_CLI_HOME || homedir(), ".gemini", "settings.json"),
     antigravity: process.env.LEDGER_AGY_CONFIG ?? join(homedir(), ".gemini", "config", "mcp_config.json"),
@@ -273,7 +277,15 @@ function savedPaths(item, all, action) {
     environment = entry.env;
   }
   if (!isObject(environment) || !own(environment, "LEDGER_DB")) stop(`${item.harness}: existing Ledger registration has no explicit LEDGER_DB; installation refused.`);
-  const database = existingFile(environment.LEDGER_DB, item.harness + " registered LEDGER_DB", action === "backup" ? "backup" : "database");
+  let database;
+  try {
+    database = existingFile(environment.LEDGER_DB, item.harness + " registered LEDGER_DB", action === "backup" ? "backup" : "database");
+  } catch (error) {
+    const path = environment.LEDGER_DB;
+    const saved = typeof path === "string" && isAbsolute(path) ? " " + JSON.stringify(path) : "";
+    stop(error.message + " Check LEDGER_DB" + saved + " in " + JSON.stringify(item.saved.path) +
+      ". If the database moved, stop writers and point every client at the verified file.");
+  }
   if (action === "backup") return { database };
   const { node } = registeredCommand(item);
   if (gone(node)) stop(`${item.harness} uses Node at ${node}, which no longer exists. Restore Node or correct its command in ${item.saved.path}. Keep LEDGER_DB at ${database}.`);
@@ -478,6 +490,9 @@ function writeConfig(item, source, all) {
     if (restoreError) message += " The captured settings could not be restored automatically.";
     message += " Inspect the selected registration before retrying.";
   }
+  if (["EACCES", "EPERM", "EROFS"].includes(primaryError?.code)) {
+    message += " Check write access to " + JSON.stringify(directory) + " (" + primaryError.code + ").";
+  }
   if (conflict) message += " A concurrent settings change was detected.";
   if (captured && durabilityError) message += " The recovery copy's durability could not be confirmed.";
   if (captured) message += ` Captured settings remain at ${JSON.stringify(backup)}; compare them with the active configuration before replacing either.`;
@@ -630,8 +645,13 @@ async function verifyLedger(database, backup, deep = false) {
     const count = db.prepare("SELECT count(*) AS count FROM ledgers").get().count;
     if (!backup) return { schema: SCHEMA_VERSION, ledgers: count };
     const base = join(homedir(), ".ledger", "backups");
-    const created = mkdirSync(base, { recursive: true, mode: 0o700 });
-    const dir = mkdtempSync(join(base, "ledger-" + Date.now() + "-"));
+    let created, dir;
+    try {
+      created = mkdirSync(base, { recursive: true, mode: 0o700 });
+      dir = mkdtempSync(join(base, "ledger-" + Date.now() + "-"));
+    } catch (error) {
+      stop("Cannot create a backup directory. No clients changed. Check the path and write access at " + JSON.stringify(base) + ". " + error.message);
+    }
     const file = join(dir, "ledger.partial");
     writeFileSync(file, "", { flag: "wx", mode: 0o600 });
     await db.backup(file, { progress: () => 1024 });
@@ -728,7 +748,7 @@ async function probeRelease(registered, target, info, schema, file) {
         encoding: "utf8", timeout: 30000, env: { ...process.env, LEDGER_DB: path, [guardKey]: "1" },
       });
       if (probe.status !== 0) {
-        const reason = probe.error?.message ?? /^\w*Error: (.+)$/m.exec(probe.stderr)?.[1] ?? probe.stderr?.trim().split("\n")[0];
+        const reason = probe.error?.message ?? /^\w*Error(?: \[[A-Z0-9_]+\])?: (.+)$/m.exec(probe.stderr)?.[1] ?? probe.stderr?.trim().split("\n")[0];
         stop((file ? "Release failed to open the backup copy. " : "Server startup probe failed. ") + "No clients changed. " + (reason || "Check the selected server and Node executable.").slice(0, 500));
       }
       const actual = JSON.parse(probe.stdout);
@@ -751,10 +771,15 @@ async function maintenance(action, args, all, registered, shared) {
   } else if ((args.length || action === "rollback") && (args.length !== 2 || args[0] !== "--server" || !isAbsolute(args[1]))) {
     stop(action + " expects --server /absolute/path/to/dist/index.js");
   }
-  if (!shared) stop("No registered Ledger database in the active profiles. Check your profile settings or run bug-ledger-mcp setup <client>.");
+  if (!shared) stop("No registered Ledger database in the active profiles. Check for a profile switch or inactive settings before running setup. For a first install, run bug-ledger-mcp setup <client>.");
   const disabled = registered.filter(item => item.disabled).map(item => item.harness);
   if (action === "doctor") {
     checkDatabaseLocation(shared.server, shared.database);
+    const local = join(here, "../dist/index.js");
+    if (local !== shared.server) {
+      console.error("Warning: this CLI uses " + JSON.stringify(local) + ", but clients use " + JSON.stringify(shared.server) +
+        ". Verify the target before upgrade. This copy may be older.");
+    }
     const info = build(shared.server);
     const { schema, ledgers } = await verifyLedger(shared.database, false);
     const nodes = Object.fromEntries(registered.map(item => [item.harness, registeredCommand(item).node]));
@@ -786,7 +811,11 @@ async function maintenance(action, args, all, registered, shared) {
     await verifyLedger(shared.database, true, args.length === 1);
     return;
   }
-  const target = existingFile(args[1] ?? join(here, "../dist/index.js"), "Release");
+  const targetPath = args[1] ?? join(here, "../dist/index.js");
+  if (!args.length && !optionalStat(targetPath)) {
+    stop("Missing dist/index.js. Run npm ci and npm run build in a source checkout, then use upgrade --server /release/dist/index.js. Otherwise select a complete installed release.");
+  }
+  const target = existingFile(targetPath, "Release");
   if (target.split(/[\\/]/).includes("_npx")) stop("Choose a lasting release outside the npx cache.");
   const info = build(target);
   checkDatabaseLocation(target, shared.database);
@@ -817,7 +846,7 @@ async function maintenance(action, args, all, registered, shared) {
   if (current.dev !== original.dev || current.ino !== original.ino) stop("Database replaced during upgrade. No clients changed.");
   const changed = updateClients(all, registered, target);
   console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + info.commit + "." + restart);
-  if (action === "upgrade") console.log("Previous server for rollback --server: " + shared.server);
+  if (action === "upgrade") console.log("To switch back, run rollback --server '" + shared.server.replaceAll("'", "'\\''") + "'");
 }
 
 async function main() {
@@ -832,23 +861,33 @@ async function main() {
   const request = manage ? {} : requestFrom(process.argv.slice(query || action === "--setup" ? 3 : 2));
   if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node.js 22.14 or newer is required (23.6 or newer on Node 23).");
   const all = await inventory();
+  const registered = all.filter(item => own(item, "entry"));
   let shared;
-  for (const item of all) {
-    if (!own(item, "entry")) continue;
+  for (const item of registered) {
     const paths = savedPaths(item, all, action);
     item.server = paths.server;
-    if (shared && (paths.database !== shared.database || (action !== "rollback" && paths.server !== shared.server))) stop(`Existing global Ledger registrations disagree on their database or server path; nothing was changed.\n${[shared, { ...paths, harness: item.harness }].map(known => `${known.harness}: server ${known.server}, database ${known.database}`).join("\n")}`);
+    if (shared && paths.database !== shared.database) {
+      stop(`Ledger registrations disagree on the database. Nothing was changed.\n${shared.harness}: ${shared.database}\n${item.harness}: ${paths.database}\nStop writers and verify each client's LEDGER_DB. Switching releases cannot merge databases.`);
+    }
     shared = { ...paths, harness: item.harness };
   }
-  const registered = all.filter(item => own(item, "entry"));
+  // Only suggest reuniting releases once every client agrees on the database.
+  if (action !== "rollback" && registered.some(item => item.server !== shared.server)) {
+    stop(`Ledger registrations disagree on the server for ${shared.database}. Nothing was changed.\n` +
+      registered.map(item => `${item.harness}: ${item.server}`).join("\n") +
+      "\nClose clients and stop writers. Run rollback --server /absolute/path/to/dist/index.js to switch all clients to one verified release.");
+  }
   if (manage) return maintenance(action, process.argv.slice(3), all, registered, shared);
   const selected = all.find(item => item.harness === request.harness);
   request.server ??= process.env.LEDGER_MCP_SERVER;
   request.database ??= process.env.LEDGER_DB;
   if (shared && request.server !== undefined && existingFile(request.server, "--server") !== shared.server) {
+    const cli = join(dirname(shared.server), "../scripts/cli.mjs");
+    const hint = basename(dirname(shared.server)) === "dist" && optionalStat(cli)?.isFile() ? " at " + JSON.stringify(cli) : "";
     stop(shared.harness + " uses server " + shared.server + ". This copy is " + request.server +
-      ". Use bug-ledger-mcp upgrade --server " + JSON.stringify(request.server) +
-      " to switch all registered clients (" + registered.map(item => item.harness).join(", ") + ") together." +
+      ". To add a client, run setup from the registered release" + hint +
+      ". Use upgrade --server only if you intend to switch all active registrations (" +
+      registered.map(item => item.harness).join(", ") + ") to this copy, which may be older." +
       (query ? " No database was opened." : " Settings unchanged."));
   }
   if (shared) {
@@ -876,22 +915,36 @@ async function main() {
     if (selected.harness === "codex" && !selected.command) findCommand("codex");
     // Protect alternate settings names too. Creating one can change the client's selection.
     const settings = new Set(all.map(item => item.saved.path));
-    settings.add(configTarget(opencodeJson));
-    settings.add(configTarget(opencodeJsonc));
+    const defaultOpenCode = join(homedir(), ".config/opencode/opencode.json");
     for (const [harness, candidate] of [
       ["claude", claudeLegacy], ["claude", claudeJson],
       ["claude", join(homedir(), ".claude.json")], ["claude", join(homedir(), ".claude/.config.json")],
       ["gemini", join(homedir(), ".gemini/settings.json")],
+      ["antigravity", join(homedir(), ".gemini/config/mcp_config.json")],
+      ["codex", join(homedir(), ".codex/config.toml")],
+      ["opencode", opencodeJson], ["opencode", opencodeJsonc],
+      ["opencode", defaultOpenCode], ["opencode", defaultOpenCode + "c"],
     ]) {
       const file = configTarget(candidate);
       if (settings.has(file)) continue;
       settings.add(file);
-      // Older installers wrote to the default profile even when an override was active.
+      // A profile switch can hide a registration that points outside ~/.ledger.
       if (!shared && request.database === undefined && optionalStat(file)) {
-        let other;
-        try { other = parseConfig(snapshot(file, harness), harness); }
-        catch { stop(`Cannot check the inactive profile at ${file}. Verify the database and rerun setup with --database /verified/path.db.`); }
-        if (isObject(other.mcpServers) && own(other.mcpServers, "ledger")) {
+        let hasLedger;
+        try {
+          const saved = snapshot(file, harness);
+          if (harness === "codex") {
+            hasLedger = stagedCodex(findCommand("codex"), saved.source) !== undefined;
+          } else {
+            const config = parseConfig(saved, harness);
+            const servers = config[harness === "opencode" ? "mcp" : "mcpServers"];
+            hasLedger = isObject(servers) && own(servers, "ledger");
+          }
+        } catch {
+          const hint = harness === "codex" ? " Check that the codex CLI is on PATH and can read this profile." : "";
+          stop(`Cannot check the inactive profile at ${file}.${hint} Verify the database and rerun setup with --database /verified/path.db.`);
+        }
+        if (hasLedger) {
           stop(`Ledger is registered in an inactive profile at ${file}. Check its LEDGER_DB and rerun setup with --database /verified/path.db. No database was opened.`);
         }
       }
@@ -938,11 +991,16 @@ async function main() {
   const node = nodeCommand();
   if (request.harness === "codex") {
     const command = selected.command ?? findCommand("codex");
+    // Codex requires CODEX_HOME to exist even for the initial mcp get.
+    if (!selected.saved.stat) mkdirSync(dirname(selected.saved.path), { recursive: true, mode: 0o700 });
     if (codexEntry(command) !== undefined) stop("codex: a Ledger registration now exists; it was left unchanged.");
     for (const item of all) assertUnchanged(item.saved);
     const envArgs = Object.entries(env).flatMap(([name, value]) => ["--env", `${name}=${value}`]);
     const result = codex(command, ["mcp", "add", "ledger", ...envArgs, "--", node, server]);
-    if (result.error || result.status !== 0) stop("codex: installation failed; inspect its registration before retrying.");
+    if (result.error || result.status !== 0) {
+      const reason = result.error?.code ?? result.signal ?? "exit " + result.status;
+      stop(`codex mcp add failed (${reason}). Check write access to ${JSON.stringify(selected.saved.path)} and inspect the registration with codex mcp get ledger before retrying.`);
+    }
   } else {
     const source = registrationSource(selected, node, server, env);
     const backup = writeConfig(selected, source, all);

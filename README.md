@@ -1,18 +1,16 @@
-# Bug Ledger: One Record of Every Bug Your Agents Find
+# Bug Ledger
 
-Stop losing bug reports in chat transcripts. Bug Ledger gives Claude Code,
-Codex, Antigravity, Gemini CLI, OpenCode and other local MCP clients one shared
-place to file findings, review them, fix them and see what is left.
+**One agent finds a bug. Another checks the evidence. A third can pick up
+the fix tomorrow.** Bug Ledger keeps the report, source lines, review and
+fix commit together, even after the chat ends.
 
-It connects clients you already run; Bug Ledger launches no agents, needs no
-account and uses no hosted service. The MCP teaches agents how to file, search,
-review and close work. Ledgers add evidence checks, verdicts, duplicate
-detection, file coverage, work queues and searchable history.
+[Install](#install) | [Try a two-agent audit](#start-with-a-two-agent-audit) | [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups) | [npm package](https://www.npmjs.com/package/bug-ledger-mcp)
 
-Clients share one local SQLite database on the same computer and
-operating-system account. Agent and model names are self-reported, and Ledger
-does not run a report's reproduction steps, so a verdict is the reviewing
-agent's judgment, not proof.
+Claude Code, Codex, Gemini CLI, Antigravity, OpenCode and other local MCP
+clients share one SQLite database under the same operating-system account
+on one computer. You run the agents. Ledger needs no separate account or
+hosted service. Its built-in guidance helps agents search past decisions,
+spot duplicates, divide work and track which files they have checked.
 
 ## Every finding points to a source file
 
@@ -23,17 +21,17 @@ just the location, leaving the line numbers unchecked.
 
 The report must explain what failed, what should have happened, how to
 reproduce it, what evidence supports it and how to fix it. Ledger flags
-when the reporter and reviewer used the same name.
+when the reporter and reviewer used the same name. Agent and model names
+are self-reported. Ledger records the reviewer's verdict without running
+the reproduction steps itself.
 
 ## Start with a two-agent audit
 
-Start with two agents: a finder who examines the code and files defects, and a
-reviewer who checks each finding against the code and confirms, narrows or
-refutes it. Give them different names so their work stays apart. Add more
-finders when the code is large enough to split. Overlapping reviews can
-produce duplicate reports to reconcile.
+Give the finder and reviewer different names. Replace `src/payments` with
+a directory in your repository. For a larger audit, give each finder a
+different directory to reduce duplicate reports.
 
-Tell the finder:
+**Finder**
 
 ```text
 Use ledger. Create a ledger named "payments-audit" for this repository. Track
@@ -41,7 +39,7 @@ the files under src/payments, examine each one, search existing reports before
 filing, and file every real defect with evidence and reproduction steps.
 ```
 
-Tell the reviewer:
+**Reviewer**
 
 ```text
 Use ledger. Open the "payments-audit" ledger. For each pending finding, read
@@ -49,7 +47,7 @@ the code it points at, then confirm, narrow or refute it, stating your reasons
 and the strongest case against your verdict.
 ```
 
-When the review is done, tell any agent:
+**Any agent after review**
 
 ```text
 Use ledger. Fix the confirmed findings in "payments-audit", worst first. Run
@@ -60,7 +58,7 @@ the tests after each fix and resolve the finding with the commit that fixed it.
 
 Findings outlive the session. A new agent can ask what is still open, what
 changed since yesterday, which files hold the most bugs, or whether a report
-already exists, across one audit or all of them:
+already exists, across one audit or all of them.
 
 ```text
 Use ledger. What is still open in "payments-audit", and what changed since
@@ -75,12 +73,23 @@ idea. Ask it to read the cited evidence before recommending a change.
 
 ## Install
 
-On macOS or Linux, use Node.js 22.14 or newer (23.6 or newer on the 23 line).
 **Already using Ledger?** Follow [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups)
-before replacing the existing installation. A release switch updates the
-active client profiles. Restart those clients to load the new version.
+before replacing an installation. After switching releases, use the new
+release's command to add clients. Your global command may still run the old copy.
 
-For a first installation, close the client whose settings you want to change.
+For a first install, use macOS or Linux and Node.js 22.14 or newer
+(23.6 or newer on Node 23). Close the client you want to connect. Replace
+`claude` below with `codex`, `gemini`, `antigravity` or `opencode` as needed.
+Codex needs its CLI on your PATH.
+
+The npm package includes dependencies and native helpers for macOS and
+glibc Linux on arm64 and x64. On Alpine, run `bug-ledger-mcp build-native`
+between install and setup. It needs a C compiler, system headers and matching
+Node.js headers.
+
+**Have an existing database?** Verify the file exists and add
+`--database /absolute/path.db` to the first setup command. A missing file
+can become an empty database. Keep it outside the installation and `node_modules`.
 
 ```sh
 npm install -g bug-ledger-mcp
@@ -88,38 +97,24 @@ bug-ledger-mcp setup claude
 bug-ledger-mcp doctor
 ```
 
-Run `setup` once per client from the same installation. Choose `claude`,
-`codex`, `antigravity`, `gemini` (Gemini CLI) or `opencode`. Setup can create
-the first database under `~/.ledger`. To use an existing database, pass
-`--database /absolute/path.db` on first setup. Check the path carefully.
-A missing file can become a new, empty database. Keep it outside the package
-and `node_modules` so updates cannot remove it. Later clients reuse that file.
+Setup defaults to a database under `~/.ledger`. Run `setup` once per client
+from the same installation with the same profile settings to share that file.
 
 Restart the client and ask the agent to call `server_info`. Compare its
 database path and commit with `doctor`. If you expected existing work and
 the path or ledger count looks wrong, stop before filing anything.
 `bug-ledger-mcp backup` saves a verified copy of the registered database.
 
-The package bundles its dependencies and prebuilt native helpers for macOS
-and Linux (glibc) on arm64 and x64.
-Their checksums are in `prebuilds/SHA256SUMS`. To compile the helpers yourself
-from the included C source instead, run `bug-ledger-mcp build-native`; your
-build is then used in place of the prebuilt one. That needs a C compiler (on
-macOS `xcode-select --install`; on Debian or Ubuntu `build-essential`; on Alpine
-`apk add build-base linux-headers`), and it is required on systems without a
-prebuilt helper, such as Alpine Linux.
-
-To build from source instead, see the
-[technical reference](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md).
-It also covers the [file upload command](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#upload-evidence-from-a-file),
-limits, retries, backups and troubleshooting. For features available in your
-installed version, see the reference included with the package.
+The [technical reference](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md)
+covers source builds, [file uploads](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#upload-evidence-from-a-file)
+and troubleshooting. GitHub can be ahead of npm. For the global version's
+guide, open `docs/Technical Reference.md` inside `$(npm root -g)/bug-ledger-mcp`.
 
 ## Uninstall
 
-Check the database path with `bug-ledger-mcp doctor` before disconnecting
-clients. If the file is inside the installation, stop writers and save a
-verified `bug-ledger-mcp backup` outside it before removing anything.
+Run `doctor` from the registered release before disconnecting clients.
+If the database is inside the installation, stop writers and use `backup`
+to save a verified copy outside it before removing anything.
 Close the clients. Run only the removal commands for clients you set up,
 using the same profiles you used during setup.
 
@@ -130,8 +125,9 @@ agy mcp remove ledger
 gemini mcp remove --scope user ledger
 ```
 
-For OpenCode, remove the `ledger` entry under `mcp` in
-`~/.config/opencode/opencode.json` (or `opencode.jsonc`). Once all clients
+For OpenCode, remove the `ledger` entry under `mcp` in the settings file
+used during setup, usually `~/.config/opencode/opencode.json` or
+`opencode.jsonc`. Once all clients
 have been disconnected, remove a global install with
 `npm uninstall -g bug-ledger-mcp`. This leaves the default database under
 `~/.ledger` in place.

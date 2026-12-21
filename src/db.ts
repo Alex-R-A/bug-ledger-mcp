@@ -1,12 +1,13 @@
 import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { randomBytes } from "node:crypto";
 import { assertWellFormedText, normalizeEnum, normalizeTag, openLedgerDatabasePaths, parseBugId, sqliteLockKind } from "./util.js";
 import { registerTimestampSortKey, storedTimestampMillis } from "./timestamps.js";
-import { acquireDatabaseGuard, type DatabaseGuard } from "./db-guard.js";
+import { acquireDatabaseGuard, guardDirectory, type DatabaseGuard } from "./db-guard.js";
+import { loadNativeFileLock } from "./native-capture.js";
 import { nativeHelperPath, sqliteBindingPath } from "./native-paths.js";
 
 export type Db = Database.Database;
@@ -1389,7 +1390,7 @@ function runDatabaseFileHelper(args: string[]): Buffer {
     maxBuffer: 4096,
   });
   if (result.error) {
-    throw new Error("The native database file helper is missing, incompatible, or did not finish. If it is missing, build it with bug-ledger-mcp build-native, or with npm run build in a source checkout.", { cause: result.error });
+    throw new Error("The native database file helper is missing, incompatible, or did not finish. If missing, run bug-ledger-mcp build-native using the full path to the affected release's CLI, or npm run build in a source checkout.", { cause: result.error });
   }
   if (result.signal !== null || result.status !== 0) {
     const detail = result.stderr?.toString("utf8").trim() ?? "";
@@ -1630,6 +1631,12 @@ export function openDb(
         guard = acquireDatabaseGuard(dbPath);
         inspectExisting(dbPath, allowInitialization);
       }
+    }
+    // Check lock prerequisites before SQLite creates an empty file that
+    // setup would refuse on retry. The inode still needs locking below.
+    if (!guard) {
+      loadNativeFileLock();
+      accessSync(guardDirectory(), constants.W_OK | constants.X_OK);
     }
     const creationUmask = process.umask(0o077);
     try {

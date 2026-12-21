@@ -14,12 +14,12 @@ function syncDirectory(path: string): void {
 
 // The OS account's home, rather than HOME, keeps independently launched Ledger
 // processes in one coordination domain even when their environments differ.
-function guardDirectory(): string {
+export function guardDirectory(): string {
   const home = userInfo().homedir, parent = join(home, ".ledger"), path = join(parent, "inode-guards");
   mkdirSync(path, { recursive: true, mode: 0o700 });
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)
-    throw new Error("The Ledger database identity guard directory must be private and owned by this user.");
+    throw new Error(`The Ledger database identity guard directory must be private and owned by this user. Check ownership and mode 0700 at ${JSON.stringify(path)}.`);
   return path;
 }
 

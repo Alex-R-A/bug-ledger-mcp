@@ -24,7 +24,7 @@ function loadNativeCapture(): NativeCapture {
     nativeCapture = loaded as NativeCapture;
     return nativeCapture;
   } catch (cause) {
-    const error = new LedgerError("Ledger's native helper for reading source files is missing or does not fit this system. Build it with bug-ledger-mcp build-native, or with npm run build in a source checkout, then restart the server.", {
+    const error = new LedgerError("Ledger's native helper for database locks and source capture is missing or incompatible. Run bug-ledger-mcp build-native using the full path to the affected release's CLI, or npm run build in a source checkout.", {
       code: "LOCATION_CAPTURE_UNAVAILABLE", field: "location.path", retry: "manual_decision",
     });
     error.cause = cause;
@@ -68,8 +68,13 @@ export function openPrivateLog(directory: number, filename: string): number {
   return open(directory, filename);
 }
 
-export function tryFileLock(descriptor: number, exclusive: boolean): boolean {
+export function loadNativeFileLock() {
   const lock = loadNativeCapture().tryFileLock;
   if (typeof lock !== "function") throw new Error("The native helper cannot guard database identities. Build a matching Ledger release.");
+  return lock;
+}
+
+export function tryFileLock(descriptor: number, exclusive: boolean): boolean {
+  const lock = loadNativeFileLock();
   return lock(descriptor, exclusive);
 }

@@ -27,13 +27,15 @@ const usage = `Usage:
       Use the same client profile settings for setup and maintenance.
   bug-ledger-mcp doctor [--probe] [--running-commit COMMIT]
       Check active global profiles. Supply the commit from server_info to compare.
-      Warnings identify unusable upload directories saved in client settings.
+      Warnings flag a different CLI installation or unusable saved upload directories.
       --probe starts the saved server on a temporary database with each configured Node.
   bug-ledger-mcp backup [--deep]
       Create and verify a snapshot in ~/.ledger/backups. --deep checks attachment contents.
   bug-ledger-mcp upgrade [--server /absolute/path/dist/index.js]
   bug-ledger-mcp rollback --server /previous/release/dist/index.js
       Switch registered clients in active profiles. Keep the current database.
+      Without --server, upgrade selects this installation, even if it is older.
+      From a source checkout, specify --server to switch releases.
 `;
 
 function fail(message) {
@@ -86,7 +88,7 @@ async function setup(args) {
   const missing = ["native-capture.node", "db-file-helper"].filter(name => !existsSync(nativeHelperPath(name)));
   if (missing.length > 0) {
     fail(`no native helpers for ${process.platform}-${process.arch} (missing ${missing.join(", ")}). `
-      + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Build them with:\n  bug-ledger-mcp build-native");
+      + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Run build-native with this installation's CLI at " + JSON.stringify(join(here, "cli.mjs")) + ".");
   }
   database ??= process.env.LEDGER_DB;
   if (database !== undefined) {
@@ -145,6 +147,7 @@ async function setup(args) {
   }
   const status = run("install-mcp.mjs", ["--setup", client, "--server", server, "--database", database]);
   if (status === 0) process.stdout.write(`Restart ${client}, then check the database and build with server_info. Ask how_to_use_this_mcp for guidance.\n`);
+  else if (!existing) process.stderr.write(`The database was initialized at ${JSON.stringify(database)}. Inspect the client settings, then reuse this path with --database when retrying setup.\n`);
   process.exit(status);
 }
 

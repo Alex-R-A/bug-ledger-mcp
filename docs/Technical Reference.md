@@ -11,14 +11,18 @@ Use `server_info` in the connected client to identify the running server.
 `bug-ledger-mcp --version` prints the local package version. With the 0.6.0
 CLI, `bug-ledger-mcp --commit` prints the commit stamped into that copy's
 last build without opening a database. These three copies can differ.
+For the guide shipped with a global npm install, open
+`$(npm root -g)/bug-ledger-mcp/docs/Technical Reference.md`. After a
+side-by-side update, use the guide in the new release's
+`node_modules/bug-ledger-mcp/docs/` directory.
 
 The [npm 0.5.0 release](https://github.com/Alex-R-A/bug-ledger-mcp/blob/7de45cb63adf54b75ba74dcbe23c49cc1e2ca111/docs/Technical%20Reference.md)
 at `7de45cb` has 97 default tools. The 102 default tools at `a8fc925` also
 include `get_queue_item`, `find_queue_items`, `append_task_note`,
 `append_queue_item_note` and
-`append_mcp_feedback_note`. The [tool index](#tool-index) covers the 0.6.0
-source, with 104 default tools including `assign_files` and `read_follow_up_note`.
-This source also adds note filters for queues and feedback and includes task notes in
+`append_mcp_feedback_note`. The [tool index](#tool-index) covers version 0.6.0
+with 104 default tools including `assign_files` and `read_follow_up_note`.
+This version also adds note filters for queues and feedback and includes task notes in
 `search_prior_work`. All three builds offer one additional tool,
 [`add_attachment_from_file`](#upload-evidence-from-a-file), when configured.
 
@@ -778,18 +782,27 @@ RHEL 9), or musl as on Alpine Linux. For glibc 2.28 to 2.33 (Debian 11, Ubuntu
 `prebuilds/linux-<arch>/better_sqlite3.node`, compiled from that package's
 unmodified source in Red Hat's UBI 8 image, and uses it only there.
 
-For a first install, close the client, run `npm install -g bug-ledger-mcp`,
-then run `bug-ledger-mcp setup claude`. Substitute `codex`, `antigravity`,
+For a first install, close the client and run `npm install -g bug-ledger-mcp`.
+On Alpine, run `bug-ledger-mcp build-native` before setup. Then run
+`bug-ledger-mcp setup claude`. Substitute `codex`, `antigravity`,
 `gemini` or `opencode` as needed. Antigravity and Gemini CLI have separate
 settings. Codex needs its CLI on PATH. For an existing installation, use
 [Updates and backups](#updates-and-backups) before replacing any files.
 
-The package bundles its dependencies and ships prebuilt
-native helpers in `prebuilds/<platform>-<arch>/` for macOS and glibc Linux on
-arm64 and x64, with checksums in `prebuilds/SHA256SUMS`. `bug-ledger-mcp
-build-native` compiles the helpers from the included C source into the
-package's `dist/`, and a helper in `dist/` is used in preference to the prebuilt
-one. Setup stops if either helper is missing. It reuses the database and
+The npm package includes dependencies, native helpers under
+`prebuilds/<platform>-<arch>/` for macOS and glibc Linux on arm64 and x64,
+and checksums in `prebuilds/SHA256SUMS`. These paths are relative to the
+installed package. A source checkout builds its own helpers.
+
+`bug-ledger-mcp build-native` compiles the included C source into `dist/`.
+It requires the headers for your Node.js installation, a C compiler and
+system headers. Use `xcode-select --install` on macOS, `build-essential` on
+Debian or Ubuntu, or `apk add build-base linux-headers` on Alpine. If
+`node_api.h` is missing, install matching Node development headers or set
+`NODE_INCLUDE_DIR` to the directory containing it. Local builds take
+precedence over the bundled helpers.
+
+Setup stops if either helper is missing. It reuses the database and
 requires the same server path as other registered clients. On first setup it uses
 `--database`, then `LEDGER_DB`, then the versioned default under `~/.ledger`.
 Setup resolves relative paths from the working directory, following existing
@@ -821,17 +834,25 @@ Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
 | Client | Where setup reads or writes |
 | --- | --- |
 | Claude Code | `~/.claude.json`, or `.claude.json` under `CLAUDE_CONFIG_DIR`. An existing `.config.json` in `~/.claude` or the selected config directory takes precedence. |
-| Codex | `config.toml` under `CODEX_HOME` or `~/.codex`. Setup uses the Codex CLI. |
+| Codex | `config.toml` under `CODEX_HOME` or `~/.codex`. Codex setup creates the directory if missing and uses the Codex CLI. |
 | Gemini CLI | `.gemini/settings.json` under `GEMINI_CLI_HOME` or your home directory. Comments are allowed. Omit trailing commas. |
 | Antigravity | `~/.gemini/config/mcp_config.json` or `LEDGER_AGY_CONFIG` |
 | OpenCode | `opencode/opencode.json` or `opencode/opencode.jsonc` under `XDG_CONFIG_HOME` or `~/.config`. If both exist, set `LEDGER_OPENCODE_CONFIG` to the file the client uses. |
 
-Use absolute paths for overrides. Run setup, doctor, backup and release
-switches with the same profile settings as your clients. Maintenance only
-sees the active profiles. If setup finds a registration only in an inactive
-settings file, check its `LEDGER_DB` before rerunning setup with
-`--database /absolute/path.db`. Setup leaves that file in place. For a
-custom profile elsewhere, supply its database explicitly.
+Use absolute paths for overrides. Empty client directory variables use
+the defaults. Unset `LEDGER_AGY_CONFIG` and `LEDGER_OPENCODE_CONFIG` to
+use the default files. Empty filenames are invalid.
+
+Run setup, doctor, backup and release switches with the same profile
+settings as your clients. Maintenance only sees the active profiles.
+If there is no active registration and you omit the database path, setup
+checks known inactive default settings for all five clients. If a previous
+registration exists or the settings cannot be verified,
+check the previous `LEDGER_DB` and rerun setup with `--database /absolute/path.db`.
+Checking an inactive Codex profile requires the Codex CLI on `PATH` unless
+you supply the database explicitly. Setup leaves inactive files unchanged.
+It cannot discover arbitrary old profile directories. Supply their database
+explicitly.
 
 Check the client's own status in the project where you intend to use Ledger.
 Some clients disable MCP in untrusted folders.
@@ -893,6 +914,12 @@ and exits. A fresh installation can initialize a new database. If startup
 refuses an existing database, do not delete it to get past the refusal; keep
 the file and its `-wal` and `-shm` companions and report the error.
 
+To register the first client from this checkout, run
+`node scripts/cli.mjs setup claude --database /absolute/path/to/shared-ledger.db`
+with the same path and your client name. Setup saves this checkout's
+`dist/index.js` in the client settings. Keep the checkout in place and run
+`npm test` and development builds in a separate copy.
+
 The example sets `LEDGER_DB` for one command. Set it again when running
 `npm start --silent` to serve the same database over stdio. Use
 `npm start --silent -- --help` to see CLI options without opening a database.
@@ -910,15 +937,18 @@ a path free of symlinks inside that directory. Keep the same arguments
 to retry even after removing the staging file.
 
 For shell access, the helper can upload directly from disk and print
-the resulting attachment metadata. Use the saved server path and the current
-database path from `server_info`. In the JSON, supply the usual `add_attachment`
-metadata and a stable `request_id`. Replace the example ledger ID with the
-destination ledger's actual ID.
+the resulting attachment metadata. Use `server` from `doctor` and `db_path`
+from the connected client's `server_info`. Check that its commit and database
+match `doctor`. Replace the example paths and ledger ID before running.
+The example uses a global npm install. For a versioned install, set
+`package_dir` to `"$release/node_modules/bug-ledger-mcp"`. For a built
+source checkout, set it to the checkout root.
 
 ```sh
+package_dir="$(npm root -g)/bug-ledger-mcp"
 LEDGER_MCP_SERVER="/absolute/path/to/installed/dist/index.js" \
 LEDGER_DB="/absolute/path/to/current-ledger.db" \
-node scripts/mcp-call.mjs add_attachment \
+node "$package_dir/scripts/mcp-call.mjs" add_attachment \
   '{"ledger_id":"L-example","name":"evidence.txt","actor_id":"reviewer","request_id":"evidence-01"}' \
   --content-file "/absolute/path/to/evidence.txt"
 ```
@@ -952,6 +982,10 @@ its own `codex mcp add` command rather than this file-based recovery. The file
 can be briefly absent while it is replaced, so a running app may observe it as
 missing.
 
+Setup verifies the database before registering a client. If registration
+fails after a new database is initialized, inspect the saved settings and
+reuse the reported path with `--database`, even when adding a different client.
+
 Keep the installed copy unchanged while clients use it.
 
 ## Updates and backups
@@ -965,26 +999,35 @@ Develop and test in a separate checkout. Prepare a verified release, then choose
 when to update saved server paths and reconnect clients. Do not rebuild files
 that new connections may still be using.
 
-Install the target package in a fresh directory and use its command. Keep the
-directory permanently once clients point there. The example below upgrades an
-older installation to the published npm 0.5.0 release. For another published
-version, change both the directory and the package version. Skip this install
-step if you are switching to a built source checkout.
+Check `npm view bug-ledger-mcp@latest version` against the version in the
+connected client's `server_info`. If the client already runs that release
+or a newer development build, skip the npm update. To keep rollback
+available, install the target in a fresh directory. Keep both directories
+while clients use them. Skip the install commands for a built source checkout.
 
 ```sh
-release="$HOME/.local/ledger/0.5.0"
-npm install --prefix "$release" bug-ledger-mcp@0.5.0
-ledger="$release/node_modules/.bin/bug-ledger-mcp"
-"$ledger" doctor
+version=$(npm view bug-ledger-mcp@latest version) &&
+release="$HOME/.local/ledger/$version" &&
+mkdir -p "$HOME/.local/ledger" &&
+mkdir "$release" &&
+npm install --prefix "$release" "bug-ledger-mcp@$version" &&
+ledger="$release/node_modules/.bin/bug-ledger-mcp" &&
+"$ledger" --version
 ```
 
-Continue in the same shell. For a built source checkout, run
+Stop if any command fails. If the directory already exists, check its
+version and build before using it. Leave installations in use untouched.
+In the same shell, run `"$ledger" build-native` on Alpine or any platform
+without bundled helpers. Use this exact command so the helpers are built
+in the new installation. Then run `"$ledger" doctor` on all platforms.
+
+For a built source checkout, run
 `node scripts/cli.mjs doctor` from that checkout, substitute `node scripts/cli.mjs`
 for `"$ledger"` below and give `upgrade` an explicit `--server /absolute/new/dist/index.js`.
 
 The available flags depend on the CLI you invoke. The published 0.5.0 CLI
 supports `doctor`, `doctor --running-commit COMMIT`, `backup`, `upgrade` and
-`rollback`. The 0.6.0 source also supports `--commit`, `doctor --probe` and
+`rollback`. The 0.6.0 CLI also supports `--commit`, `doctor --probe` and
 `backup --deep`. Check `"$ledger" --help` for development builds that still
 report 0.5.0.
 
@@ -1019,6 +1062,14 @@ database guard keeps each client's saved server path, including symlinks.
    writes. It can reunite clients using different releases of one database.
    It refuses conflicting database paths.
 
+**After the switch**, use `"$ledger" setup` with the client name to add
+another client. Use the same release for doctor and backup. Switching
+clients leaves the global `bug-ledger-mcp` command on your PATH unchanged.
+The 0.6.0 doctor warns if its server path differs from the registered one.
+Running `upgrade` from that older copy can switch all clients back. In a
+new shell, run the new release's `node_modules/.bin/bug-ledger-mcp` by
+its full path.
+
 For a standalone backup at any time, run `"$ledger" backup`. It includes
 committed writes in the write-ahead log and checks schema, integrity, foreign
 keys and ledger count. Keep verified files under `~/.ledger/backups/`.
@@ -1037,8 +1088,13 @@ in place. Only a verified snapshot becomes `ledger.db`.
 
 Settings are replaced one file at a time. On a failed switch the installer
 attempts to undo completed changes. If interrupted, check the printed recovery
-paths and run `doctor` before reopening clients. Keep both versions and all
-settings copies until the result is verified.
+paths and run `doctor` before reopening clients. If clients use different
+releases of the same database, use `rollback --server` as above. If the
+database paths differ, keep writers stopped and verify each client's
+`LEDGER_DB`. Switching releases cannot merge data. Keep both versions and
+all settings copies until the result is verified. Each recovery copy can contain
+the complete client settings, including other servers' credentials. Keep
+these copies private.
 
 Do not rename or hard-link an open database. Updated Ledger processes for the
 same operating-system account coordinate by file identity and refuse an active
@@ -1066,6 +1122,12 @@ revision or ownership conflict, it must reread the record before deciding again.
 If a paginated read reports a stale cursor, restart that search without it.
 
 ## When something goes wrong
+
+If a command cannot open the registered `LEDGER_DB`, check the reported
+file and its permissions. Setup cannot redirect a broken registration.
+If the database moved, stop all writers and verify the file and its SQLite
+sidecars before correcting `LEDGER_DB` in every affected client's settings.
+Run `doctor`, restart the clients and confirm the path in `server_info`.
 
 Start by asking the connected LLM for `server_info`, the tool name, the arguments
 that failed and the exact error. Keep evidence of a failed request before

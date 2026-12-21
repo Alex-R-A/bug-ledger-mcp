@@ -16,6 +16,7 @@ process.env.GIT_CONFIG_NOSYSTEM = "1";
 // Processes spawned during a test inherit the variable, so guards still
 // coordinate within the test. tests/global-setup.ts removes the whole tree.
 const root = process.env.VITEST_ACCOUNT_ROOT;
+if (root) process.env.HOME = root; // Also isolate imports and beforeAll hooks.
 beforeEach(() => {
   if (!root) return;
   const home = mkdtempSync(join(root, "test-"));
