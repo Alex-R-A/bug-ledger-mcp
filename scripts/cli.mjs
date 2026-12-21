@@ -32,10 +32,11 @@ const usage = `Usage:
   bug-ledger-mcp backup [--deep]
       Create and verify a snapshot in ~/.ledger/backups. --deep checks attachment contents.
   bug-ledger-mcp upgrade [--server /absolute/path/dist/index.js]
-  bug-ledger-mcp rollback --server /previous/release/dist/index.js
+  bug-ledger-mcp rollback --server /compatible/release/dist/index.js
       Switch registered clients in active profiles. Keep the current database.
       Without --server, upgrade selects this installation, even if it is older.
       From a source checkout, specify --server to switch releases.
+      If the saved release is missing, use rollback even for a newer release.
 `;
 
 function fail(message) {

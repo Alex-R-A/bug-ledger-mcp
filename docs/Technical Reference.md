@@ -1294,6 +1294,9 @@ its full path.
 For a standalone backup at any time, run `"$ledger" backup`. It includes
 committed writes in the write-ahead log and checks schema, integrity, foreign
 keys and ledger count. Keep verified files under `~/.ledger/backups/`.
+Each backup and release switch retains earlier snapshots. Allow for that
+growth. The 0.6.0 CLI reports the new file's size in bytes on stderr when
+available. Actual disk usage can differ. The verified path stays on stdout.
 
 The 0.6.0 CLI closes the source connection before verifying the copy. It can
 back up a read-only database if SQLite can read its current state, including
@@ -1371,10 +1374,15 @@ any `-wal`, `-shm` and `-journal` files before restarting. Changing only
 the main file can leave the database unusable. Keep all these files together.
 
 If a Node installation was removed, close the clients. Restore Node or correct
-the Node command in each settings file listed by `doctor`. Leave `LEDGER_DB`
+the command field that `doctor` identifies in each settings file. Leave `LEDGER_DB`
 unchanged. Run `doctor` again before switching releases. A rollback keeps
 each client's Node command. You can still run `backup` from a working
 installation if the registered database is accessible.
+
+If the registered Ledger release is missing but Node still works, close
+clients and stop writers. Use `rollback --server` with the absolute path to
+a compatible release's `dist/index.js`, even for a newer version. This
+switches the active registrations and keeps the current database.
 
 Start by asking the connected LLM for `server_info`, the tool name, the arguments
 that failed and the exact error. Keep evidence of a failed request before

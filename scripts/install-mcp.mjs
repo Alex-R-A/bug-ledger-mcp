@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import {
-  accessSync, closeSync, constants, copyFileSync, fchmodSync, fsyncSync, linkSync,
+  accessSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync,
   lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync,
   realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
@@ -300,7 +300,9 @@ function savedPaths(item, all, action) {
     if (missing.length) {
       const details = missing.map(other => {
         const db = savedEnvironment(other)?.LEDGER_DB;
-        return `${other.harness} uses Node at ${registeredCommand(other).node}, which no longer exists. Settings: ${other.saved.path}.` +
+        const field = other.harness === "codex" ? "mcp_servers.ledger.command" :
+          other.harness === "opencode" ? "mcp.ledger.command[0]" : "mcpServers.ledger.command";
+        return `${other.harness} uses Node at ${registeredCommand(other).node}, which no longer exists. Check ${field} in ${other.saved.path}.` +
           (typeof db === "string" && isAbsolute(db) ? ` LEDGER_DB: ${db}.` : "");
       });
       stop(details.join("\n") + "\nClose clients. Restore Node or correct each listed command. Leave LEDGER_DB unchanged and rerun doctor.");
@@ -318,7 +320,7 @@ function savedPaths(item, all, action) {
     // Rollback validates the replacement against a copy of the database. It never runs the old server.
     if (action === "rollback") return { database, server: absolute(server, "Registered server") };
     const affected = all.filter(other => gone(registeredCommand(other).server)).map(other => other.harness);
-    stop(`${item.harness} uses a Ledger server at ${server}, which no longer exists. Affected clients: ${affected.join(", ")}. Keep the registrations. Close clients and run bug-ledger-mcp rollback --server /working/release/dist/index.js to switch all clients together. Database: ${database}.`);
+    stop(`${item.harness} uses a Ledger server at ${server}, which no longer exists. Affected clients: ${affected.join(", ")}. Keep the registrations. Close clients and run bug-ledger-mcp rollback --server /working/release/dist/index.js to switch all clients together. The replacement can be a newer compatible release. This keeps the current database at ${database}.`);
   }
   return { database, server: existingFile(server, `${item.harness} registered server`) };
 }
@@ -711,7 +713,12 @@ async function verifyLedger(database, backup, deep = false) {
       }
     } finally { copy.close(); }
     const fd = openSync(file, "r");
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    let size = "";
+    try {
+      fsyncSync(fd);
+      try { size = ` Snapshot size is ${fstatSync(fd).size} bytes.`; }
+      catch { /* Optional diagnostics must not prevent finalizing a verified backup. */ }
+    } finally { closeSync(fd); }
     const verified = join(dir, "ledger.db");
     renameSync(file, verified);
     try {
@@ -724,7 +731,7 @@ async function verifyLedger(database, backup, deep = false) {
     } catch (error) {
       stop(`Backup retained at ${verified}. Directory synchronization failed. Durability is unconfirmed. ${error.message}`);
     }
-    console.error(`Backed up ${database} (schema ${SCHEMA_VERSION}, ${count} ${count === 1 ? "ledger" : "ledgers"}).`);
+    console.error(`Backed up ${database} (schema ${SCHEMA_VERSION}, ${count} ${count === 1 ? "ledger" : "ledgers"}).${size} Earlier backups are retained.`);
     console.log("Verified Ledger backup: " + verified);
     return { file: verified, schema: SCHEMA_VERSION, ledgers: count };
   } finally {

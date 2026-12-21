@@ -745,6 +745,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
       const backup = run(["backup"]);
       const path = ok(backup).trim().split("Verified Ledger backup: ")[1];
       expect(backup.stderr).toContain(`Backed up ${defaultDatabase()} (schema 20, 0 ledgers)`);
+      expect(backup.stderr).toContain(`Snapshot size is ${statSync(path).size} bytes. Earlier backups are retained.`);
       expect(backup.stdout.trim()).toBe("Verified Ledger backup: " + path);
       const copy = new Database(path, { fileMustExist: true, readonly: true });
       try { expect(copy.prepare("SELECT id FROM example").pluck().get()).toBe(7); }
@@ -975,6 +976,8 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     rmSync(join(pkg, "dist/index.js"));
     const message = refused(run(["doctor"], { from }));
     for (const path of [...files, ...nodes, defaultDatabase()]) expect(message).toContain(path);
+    expect(message).toContain("mcpServers.ledger.command in " + files[0]);
+    expect(message).toContain("mcp.ledger.command[0] in " + files[1]);
     expect(message).not.toContain("rollback --server");
     expect(ok(run(["backup"], { from }))).toContain("Verified Ledger backup");
     writeFileSync(files[0], originals[0]);
@@ -1044,6 +1047,11 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(message).toContain(defaultDatabase());
     expect(ok(run(["backup"], { from: second }))).toContain("Verified Ledger backup");
     const replacement = join(second, "dist/index.js");
+    expect(ok(run(["--help"], { from: second }))).toContain("use rollback even for a newer release");
+    const upgrade = refused(run(["upgrade", "--server", replacement], { from: second }));
+    expect(upgrade).toContain("rollback --server");
+    expect(upgrade).toContain("newer compatible release");
+    expect(readFileSync(config, "utf8")).toBe(before);
     expect(ok(run(["rollback", "--server", replacement], { from: second }))).toContain("Verified Ledger backup");
     expect(readFileSync(config, "utf8")).toBe(before.replace(pkg, second));
     expect(opencode().command[1]).toBe(replacement);
