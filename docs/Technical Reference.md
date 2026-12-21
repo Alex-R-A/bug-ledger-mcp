@@ -470,6 +470,13 @@ to `list_items`. Check the creator and contents before reusing the list.
 Another worker may have created it. If the error omits the ID, use
 `list_lists` and look for a matching root with `parent_item_id:null`.
 
+When `get_list_tree` is truncated, `truncated_at` identifies the first
+omission. Reading only that list can miss other branches. For a complete
+read, start over from the selected `root_list_id` or page `list_lists`
+for all roots (`parent_item_id:null`). Page `list_items` with `status:"all"`
+for each root and repeat for every `child_list_id`. Task status filters
+hide the entries that point to child lists.
+
 `list_lists` and `search_tasks` order creation times by instant, then ID.
 Moving a nested list to a different parent advances its revision and those
 of its descendants. Refresh observations before assigning or removing them.
@@ -604,6 +611,9 @@ one bug or task leaf by `ledger_id`, `kind` (`bug` or `item`) and
 `record_id`. With no explicit selection it searches only the seed ledger.
 It excludes the seed from results and checks direct links and explicit ID
 mentions. Links to other audits never widen the selection.
+For a bug, direct links include reports marked as duplicates of that bug.
+`seed_links` shows up to eight links. Check `omitted_seed_links` and page
+through the hits for other matches in the selected ledgers.
 
 For a proposed retry, pass `questions` such as
 `["receipt",{"alternatives":["retry","replay"]}]`. Each concept gets a

@@ -94,7 +94,7 @@ export function removeBugReference(db: Db, args: { source: BugRef; reference_id:
   }).immediate();
 }
 
-function cursor(input: string | undefined, scope: string, fingerprint: string): string | undefined {
+function cursor(input: string | undefined, scope: string) {
   if (input === undefined) return;
   let parsed: unknown;
   try { parsed = JSON.parse(Buffer.from(input, "base64url").toString("utf8")); }
@@ -108,8 +108,7 @@ function cursor(input: string | undefined, scope: string, fingerprint: string): 
     throw new LedgerError("Invalid bug-reference cursor. Restart without a cursor.", { code: "INVALID_CURSOR", field: "cursor" });
   }
   if (value.scope !== scope) throw new LedgerError("The cursor belongs to another bug or direction. Restart without a cursor.", { code: "CURSOR_MISMATCH", field: "cursor" });
-  if (value.fingerprint !== fingerprint) throw new LedgerError("The matching references changed. Restart without a cursor.", { code: "CURSOR_STALE", field: "cursor", retry: "after_refresh" });
-  return value.after;
+  return { after: value.after, fingerprint: value.fingerprint };
 }
 
 export function listBugReferences(db: Db, args: BugRef & {
@@ -122,14 +121,22 @@ export function listBugReferences(db: Db, args: BugRef & {
   return db.transaction(() => {
     const subject = resolveBugRef(db, args, "bug");
     const scope = JSON.stringify({ subject_uid: subject.uid, direction });
+    const continuation = cursor(args.cursor, scope), after = continuation?.after;
     const where = direction === "outgoing" ? "source_bug_uid=?" : direction === "incoming" ? "target_bug_uid=?"
       : "(source_bug_uid=? OR target_bug_uid=?)";
     const params = direction === "all" ? [subject.uid, subject.uid] : [subject.uid];
-    const hash = createHash("sha256"); let total = 0;
+    const hash = createHash("sha256"); let total = 0, position = 0;
     for (const row of db.prepare(`SELECT id FROM bug_references WHERE ${where} ORDER BY id`).iterate(...params) as Iterable<{ id: string }>) {
       hash.update(JSON.stringify(row.id)).update("\n"); total++;
+      if (row.id === after) position = total;
     }
-    const fingerprint = hash.digest("hex"), after = cursor(args.cursor, scope, fingerprint);
+    const fingerprint = hash.digest("hex");
+    if (continuation && continuation.fingerprint !== fingerprint) {
+      throw new LedgerError("The matching references changed. Restart without a cursor.", { code: "CURSOR_STALE", field: "cursor", retry: "after_refresh" });
+    }
+    if (continuation && (position === 0 || position === total)) {
+      throw new LedgerError("Invalid bug-reference cursor position. Restart without a cursor.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+    }
     const rows = db.prepare(`SELECT * FROM bug_references WHERE ${where}${after === undefined ? "" : " AND id>?"} ORDER BY id LIMIT ?`)
       .iterate(...params, ...(after === undefined ? [] : [after]), limit + 1) as Iterable<ReferenceRow>;
     const references: ReturnType<typeof referenceView>[] = []; let serializedChars = 0, more = false;

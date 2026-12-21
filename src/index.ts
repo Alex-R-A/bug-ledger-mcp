@@ -448,7 +448,7 @@ READ SIZE AND SOURCE CHECKS
 - Recorded whole-file SHA-256 and captured-range drift answer different questions. Missing historical hashes remain unknown; changed source does not prove the bug is fixed. Current-file checks occur after the database read snapshot and do not freeze the checkout.
 - include_data=false omits work-list data payloads, including returned parent/child list metadata. It preserves content/resolution and is not a hard response-size budget. search_tasks instead omits data by default. Both list_items and search_tasks accept include_resolution=false. Use search_tasks with include_list_revision=true for expected_items.
 - get_list_tree has a soft serialized-entry budget (minimum 1000/default 40000) and hard 500-entry cap. Its first entry can exceed the character budget. depth is display indentation; each selected root starts at 0.
-- truncated_at is a locator, not a continuation cursor: for an omitted list, use subject_id as root_list_id; for an item, page list_items using list_id.
+- truncated_at locates the first omission. For a complete tree, restart from root_list_id or page list_lists for all roots (parent_item_id=null). Page list_items with status=all for each root and recursively for every child_list_id.
 - Chunk readers accept max_chars=2..40000, default 4000; read_bug_fields calls it max_chars_per_field. length, offsets and next_offset use UTF-16 code units, not bytes. Continue with next_offset and the previous hash as expected_hash; null next_offset is the end.
 - read_list_item_field returns raw strings or JSON text for other types. Its hash covers UTF-8 JSON.stringify of the full original typed value, including quotes for strings. read_attachment hashes the full raw UTF-8 content instead.
 - read_bug_field uses the same typed-value hash and UTF-16 offsets, with expected_hash required for offset>0. Select one note via field_path=["notes","0"] or ["notes","0","text"]; note_index is a snapshot-relative ordinal, not a durable ID. note_count helps select later notes. Whole-note arrays are not returned, and returned-text bounds do not bound hashing of the complete selected value.
@@ -1801,7 +1801,7 @@ server.registerTool("list_lists", {
 }, (args) => run(() => listLists(db, args)));
 
 server.registerTool("get_list_tree", {
-  description: "Inspect all hierarchies in a ledger or one selected subtree as depth-first list/item entries. A soft character budget and hard 500-entry cap limit output. truncated_at locates the first omitted entry; use list_items for pagination.",
+  description: "Preview a ledger or subtree depth-first, up to the character budget or 500 entries. If truncated, start from root_list_id or page list_lists for all roots (parent_item_id=null). Page list_items with status=all for each root and recursively for every child_list_id.",
   inputSchema:z.strictObject({
     ledger_id:nonBlank,
     root_list_id:storedWorkId.optional().describe("List ID of one subtree to inspect; omit for all root lists. Returned display depth restarts at 0 here."),
@@ -1813,7 +1813,7 @@ server.registerTool("get_list_tree", {
     entry_limit:z.number().int().min(1),serialized_entry_chars:z.number().int().min(0),
     returned:z.number().int().min(0),truncated:z.boolean(),
     truncated_reason:z.enum(["max_chars","entry_limit"]).nullable(),
-    truncated_at:listTreePositionOutput.nullable().describe("First omitted entry, not a cursor. For a list, use subject_id as root_list_id; for an item, page list_items with its list_id."),entries:z.array(listTreeEntryOutput),
+    truncated_at:listTreePositionOutput.nullable().describe("First omission. No tree cursor. Reading only this list skips other branches."),entries:z.array(listTreeEntryOutput),
   }),
   annotations:{readOnlyHint:true,openWorldHint:false},
 },(args)=>run(()=>getListTree(db,args)));
@@ -2296,7 +2296,7 @@ server.registerTool("search_prior_work", {
   description: "Search bugs and tasks, including closed work, resolutions and notes. Removed tasks are excluded. Find their notes with list_attachments. Set search_task_notes=false to skip task notes. Use questions and data_mode=values for nested task strings. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
   inputSchema: z.strictObject({
     ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Required unless a seed supplies its ledger. Links never widen it."),
-    seed: priorEndpoint.optional().describe("Starting bug or task leaf. Find its direct links and explicit ID mentions. Seed excluded from totals. Add questions for behavior and paths for file matches."),
+    seed: priorEndpoint.optional().describe("Bug or task leaf excluded from totals. Find direct links, incoming duplicates for a bug and explicit ID mentions. Check omitted_seed_links."),
     draft: nonBlank.optional().describe("Unfiled text. Without questions it is one literal phrase up to 275 characters. With questions only those terms and explicit IDs from the draft are used. Omit with seed."),
     questions: z.array(z.union([priorTerm, z.strictObject({ label: nonBlank.max(120).optional(),
       alternatives: z.array(priorTerm).min(1).max(MAX_SEARCH_QUERIES) })])).min(1).max(MAX_SEARCH_QUERIES).optional()

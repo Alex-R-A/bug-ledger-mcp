@@ -135,6 +135,24 @@ describe("source-owned bug references", () => {
     expect(new Set(actual)).toEqual(expected); expect(actual).toHaveLength(3);
   });
 
+  it.each(["outgoing", "incoming", "all"] as const)("rejects unknown or terminal %s positions instead of skipping references", direction => {
+    const owner = direction === "incoming" ? target : source;
+    const args = { ...owner, direction };
+    addBugReference(db, { source, target, actor_id: "reviewer" });
+    const another = report(destination, "Another");
+    addBugReference(db, { source: direction === "incoming" ? another : source,
+      target: direction === "incoming" ? target : another, actor_id: "reviewer" });
+    const outside = addBugReference(db, { source: target, target: another, actor_id: "reviewer" });
+    const page = listBugReferences(db, { ...args, limit: 1 });
+    const rest = listBugReferences(second, { ...args, cursor: page.next_cursor! });
+    expect(rest).toMatchObject({ total: 2, returned: 1, next_cursor: null });
+    const original = JSON.parse(Buffer.from(page.next_cursor!, "base64url").toString());
+    for (const after of ["missing", outside.reference_id, rest.references[0].reference_id]) {
+      const cursor = Buffer.from(JSON.stringify({ ...original, after })).toString("base64url");
+      expect(() => listBugReferences(db, { ...args, cursor })).toThrowError(expect.objectContaining({ code: "INVALID_CURSOR", field: "cursor" }));
+    }
+  });
+
   it("binds cursors to the subject and direction and detects additions and removals", () => {
     const first = addBugReference(db, { source, target, actor_id: "reviewer" });
     addBugReference(db, { source, target: report(destination, "Another"), actor_id: "reviewer" });
