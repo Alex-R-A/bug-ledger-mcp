@@ -5656,6 +5656,7 @@ export function findCrossLedgerDuplicates(db: Db, args: {
   include_resolved?: boolean;
   min_similarity?: number;
   limit?: number;
+  cursor?: string;
 }) {
   const mode = args.mode === undefined ? "location" : args.mode;
   const limit = storageReadLimit(args.limit);
@@ -5680,6 +5681,19 @@ export function findCrossLedgerDuplicates(db: Db, args: {
       };
     };
     const selected = changeFeedSelection(db, args.ledger_ids);
+    const scope = JSON.stringify(["find_cross_ledger_duplicates", selected, mode, args.include_resolved !== false, threshold]);
+    const previous = args.cursor === undefined ? undefined : decodeWorkCursor(args.cursor, "find_cross_ledger_duplicates");
+    if (previous && previous.scope !== scope) throw new LedgerError("Keep the same ledgers, mode and filters when paging duplicate pairs.", {
+      code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
+    });
+    const invalid = () => new LedgerError("Invalid duplicate pair cursor. Restart without a cursor.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+    const check = (fingerprint: string) => {
+      if (previous && !previous.fingerprint) throw invalid();
+      if (previous && previous.fingerprint !== fingerprint) throw new LedgerError("The duplicate candidates changed. Restart without a cursor.", {
+        code: "CURSOR_STALE", field: "cursor", retry: "after_refresh",
+      });
+      return fingerprint;
+    };
     if (selected?.length === 1) return { total: 0, returned: 0, truncated: false, pairs: [] };
     const where: string[] = [];
     const params: string[] = [];
@@ -5688,10 +5702,20 @@ export function findCrossLedgerDuplicates(db: Db, args: {
     const whereSql = where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`;
     if (mode === "location") {
       registerLocationPath(db);
+      const offset = previous ? Number(previous.after) : 0;
+      if (previous && (!Number.isSafeInteger(offset) || offset < 1 || String(offset) !== previous.after)) throw invalid();
+      // Guard the ordered inputs, excluding revisions and duplicate links:
+      // marking an already reviewed pair does not change the candidate set.
+      const locationsFingerprint = () => metadataFingerprint(db.prepare(`SELECT b.ledger_id,b.seq,b.uid,l.repo_path,
+          loc.idx,loc.path,loc.start_line,loc.end_line,typeof(loc.start_line),typeof(loc.end_line)
+        FROM bug_locations loc JOIN bugs b ON b.ledger_id=loc.ledger_id AND b.seq=loc.bug_seq
+        JOIN ledgers l ON l.id=b.ledger_id${whereSql} ORDER BY b.ledger_id,b.seq,loc.idx`)
+        .raw().iterate(...params) as IterableIterator<unknown[]>).fingerprint;
+      const fingerprint = previous && check(locationsFingerprint());
       // Full-path equality excludes unrelated repositories sharing a relative
       // filename. Grouping collapses repeated and additional-anchor overlaps.
       // Count the same grouped pairs used for ordering. Only join full bug
-      // details and send them to JS for the requested prefix.
+      // details and send them to JS for the requested page.
       const matches = db.prepare(`WITH candidate_locations AS MATERIALIZED (
         SELECT b.ledger_id, b.seq, loc.start_line, loc.end_line, ${ABSOLUTE_LOCATION_SQL} AS absolute_path
         FROM bug_locations loc JOIN bugs b ON b.ledger_id=loc.ledger_id AND b.seq=loc.bug_seq
@@ -5706,7 +5730,7 @@ export function findCrossLedgerDuplicates(db: Db, args: {
           AND a.start_line<=z.end_line AND z.start_line<=a.end_line
         GROUP BY a.ledger_id,a.seq,z.ledger_id,z.seq
       ), first_pairs AS (
-        SELECT * FROM overlap_pairs ORDER BY left_ledger_id,left_seq,right_ledger_id,right_seq LIMIT ?
+        SELECT * FROM overlap_pairs ORDER BY left_ledger_id,left_seq,right_ledger_id,right_seq LIMIT ? OFFSET ?
       ) SELECT p.*, (SELECT COUNT(*) FROM overlap_pairs) AS total,
           ba.public_id AS left_public_id, ba.title AS left_title, ba.resolution AS left_resolution,
           ba.revision AS left_revision, ba.duplicate_of_uid AS left_duplicate,
@@ -5717,7 +5741,7 @@ export function findCrossLedgerDuplicates(db: Db, args: {
         ORDER BY p.left_ledger_id,p.left_seq,p.right_ledger_id,p.right_seq`);
       const pairs: { left: ReturnType<typeof publicBug>; right: ReturnType<typeof publicBug>; similarity: number; files: string[] }[] = [];
       let total = 0;
-      for (const row of matches.iterate(...params, limit) as IterableIterator<{
+      for (const row of matches.iterate(...params, limit, offset) as IterableIterator<{
         total: number;
         left_ledger_id: string; left_seq: number; left_public_id: string | null; left_title: string; left_resolution: string;
         left_revision: number; left_duplicate: string | null;
@@ -5734,22 +5758,43 @@ export function findCrossLedgerDuplicates(db: Db, args: {
           files: parseJsonArray(row.files_json).sort(),
         });
       }
-      return { total, returned: pairs.length, truncated: total > pairs.length, pairs };
+      if (previous && !pairs.length) throw invalid();
+      const next = offset + pairs.length, truncated = total > next;
+      return { total, returned: pairs.length, truncated, pairs, ...(truncated && {
+        next_cursor: encodeWorkCursor({ version: 1, scope, after: String(next), fingerprint: fingerprint ?? locationsFingerprint() }),
+      }) };
     }
 
-    const rows = db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.title,b.resolution,l.repo_path,b.revision,b.duplicate_of_uid
-      FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${whereSql} ORDER BY b.ledger_id,b.seq`).all(...params) as CrossDuplicateBug[];
+    const rows = db.prepare(`SELECT b.ledger_id,b.seq,b.uid,b.public_id,b.title,b.resolution,l.repo_path,b.revision,b.duplicate_of_uid
+      FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${whereSql} ORDER BY b.ledger_id,b.seq`).all(...params) as (CrossDuplicateBug & { uid: string })[];
+    const titleFingerprint = () => {
+      const hash = createHash("sha256");
+      for (const row of rows) hash.update(JSON.stringify([row.ledger_id, row.seq, row.uid, row.title])).update("\n");
+      return hash.digest("hex");
+    };
+    const fingerprint = previous && check(titleFingerprint());
     if (rows.length < 2 || rows[0].ledger_id === rows[rows.length - 1].ledger_id) {
       return { total: 0, returned: 0, truncated: false, pairs: [] };
     }
     const tokens = rows.map(row => titleTokens(row.title));
-    type RankedPair = { left: CrossDuplicateBug; right: CrossDuplicateBug; similarity: number };
+    type RankedPair = { left: typeof rows[number]; right: typeof rows[number]; similarity: number };
     const compareBug = (a: CrossDuplicateBug, b: CrossDuplicateBug) =>
       a.ledger_id < b.ledger_id ? -1 : a.ledger_id > b.ledger_id ? 1 : a.seq - b.seq;
     const compare = (a: RankedPair, b: RankedPair) => b.similarity - a.similarity
       || compareBug(a.left, b.left) || compareBug(a.right, b.right);
+    // The sorted input rows are stable under the fingerprint. Seek after
+    // the last ranked pair without retaining the prefix of earlier pages.
+    let anchor: RankedPair | undefined;
+    if (previous) {
+      const [i, j] = previous.after.split(",").map(Number);
+      if (!Number.isSafeInteger(i) || !Number.isSafeInteger(j) || i < 0 || i >= j || j >= rows.length
+        || previous.after !== [i, j].join(",") || rows[i].ledger_id === rows[j].ledger_id) throw invalid();
+      const similarity = jaccard(tokens[i], tokens[j], threshold);
+      if (similarity < threshold) throw invalid();
+      anchor = { left: rows[i], right: rows[j], similarity };
+    }
     const ranked: RankedPair[] = [];
-    let total = 0;
+    let total = 0, remaining = 0;
     // Rows are grouped by ledger. Only cross-ledger pairs can contribute;
     // those comparisons remain quadratic in a balanced selection.
     let nextLedgerStart = 0;
@@ -5763,6 +5808,8 @@ export function findCrossLedgerDuplicates(db: Db, args: {
         if (similarity < threshold) continue;
         total++;
         const pair = { left: rows[i], right: rows[j], similarity };
+        if (anchor && compare(pair, anchor) <= 0) continue;
+        remaining++;
         if (ranked.length === limit && compare(pair, ranked[limit - 1]) >= 0) continue;
         let low = 0;
         let high = ranked.length;
@@ -5794,6 +5841,11 @@ export function findCrossLedgerDuplicates(db: Db, args: {
       similarity: pair.similarity,
       files: [...filesFor(pair.left)].filter(file => filesFor(pair.right).has(file)).sort(),
     }));
-    return { total, returned: pairs.length, truncated: total > pairs.length, pairs };
+    if (previous && !pairs.length) throw invalid();
+    const last = ranked.at(-1), truncated = remaining > pairs.length;
+    return { total, returned: pairs.length, truncated, pairs, ...(last && truncated && {
+      next_cursor: encodeWorkCursor({ version: 1, scope, fingerprint: fingerprint ?? titleFingerprint(),
+        after: [rows.indexOf(last.left), rows.indexOf(last.right)].join(",") }),
+    }) };
   });
 }

@@ -81,6 +81,42 @@ describe("qualified duplicate assertions through the real SDK", () => {
     }
     expect((await get(source)).duplicate_of).toBeNull();
   });
+  it("pages past 500 tied pairs in both modes, even while marking duplicates", async () => {
+    const method = "find_cross_ledger_duplicates", ledger_ids = [source.ledger_id, target.ledger_id];
+    const expected = [source.bug_id];
+    for (let i = 0; i < 500; i++) expected.push(finding(source.ledger_id).bug_id);
+    type Page = { total: number; truncated: boolean; next_cursor?: string; pairs: { left: Ref; right: Ref }[] };
+    const reads = [];
+    for (const mode of ["title", "location"]) {
+      const args = { mode, ledger_ids, limit: 500, include_resolved: false };
+      const first = await call<Page>(method, args);
+      expect(first).toMatchObject({ total: 501, returned: 500, truncated: true, next_cursor: expect.any(String) });
+      reads.push({ first, args: { ...args, cursor: first.next_cursor } });
+    }
+    await mark(source, target);
+    for (const { first, args } of reads) {
+      const tail = await call<Page>(method, { ...args, limit: 2, ledger_ids: [...ledger_ids].reverse() });
+      expect(tail).toMatchObject({ total: 501, returned: 1, truncated: false });
+      expect(tail).not.toHaveProperty("next_cursor");
+      expect([...first.pairs, ...tail.pairs].map(({ left, right }) => (left.ledger_id === source.ledger_id ? left : right).bug_id)).toEqual(expected);
+      expect(await error(method, { ...args, include_resolved: true })).toMatchObject({ code: "CURSOR_MISMATCH" });
+      expect(await error(method, { ...args, cursor: "invalid" })).toMatchObject({ code: "INVALID_CURSOR" });
+    }
+    finding(source.ledger_id);
+    for (const { args } of reads) expect(await error(method, args)).toMatchObject({ code: "CURSOR_STALE" });
+  });
+  it("keeps title scores and tie order across page sizes", async () => {
+    const method = "find_cross_ledger_duplicates";
+    for (const word of ["extra", "other", ""]) {
+      const ref = finding(source.ledger_id);
+      if (word) db.prepare("UPDATE bugs SET title=title||? WHERE uid=?").run(" " + word, uid(ref));
+    }
+    type Page = { pairs: { similarity: number }[]; next_cursor?: string };
+    const read = (limit: number, cursor?: string) => call<Page>(method, { mode: "title", limit, cursor });
+    const all = await read(10), first = await read(1), second = await read(2, first.next_cursor), tail = await read(3, second.next_cursor);
+    expect(all.pairs.map(pair => pair.similarity)).toEqual([1, 1, 0.75, 0.75]);
+    expect([...first.pairs, ...second.pairs, ...tail.pairs]).toEqual(all.pairs);
+  });
   it("returns both revision guards and identifies reconciled cross-ledger candidates in either mode", async () => {
     const local = finding(source.ledger_id);
     await call("correct_bug", { ...source, expected_revision: 1, actor_id: actor, override_reason: "update evidence", changes: { evidence: "confirmed" } });

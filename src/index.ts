@@ -2165,15 +2165,17 @@ const crossLedgerBug = z.strictObject({
   canonical_bug_ref: qualifiedBugOutput.optional().describe("Current root of a marked duplicate, possibly outside the selection. Read it separately for its revision."),
 });
 server.registerTool("find_cross_ledger_duplicates", {
-  description: "Compare bugs across ledgers by location overlap or title similarity. Marked duplicates stay eligible. Each revision belongs to that side's ledger_id and bug_id. If truncated, narrow ledger_ids or review one bug with find_similar_to_bug.",
+  description: "Compare bugs across ledgers by location overlap or title similarity. Marked duplicates stay eligible. Each revision belongs to that side's ledger_id and bug_id. If truncated, pass next_cursor as cursor with the same filters. Restart on CURSOR_STALE. For one bug use find_similar_to_bug.",
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection, mode: lenientEnum(["location", "title"]).optional().describe("Default location: overlap in the same absolute file. title compares title-token sets."),
     include_resolved: z.boolean().optional().describe("Default true. False excludes resolved bugs, but unresolved refuted findings and duplicates remain eligible."),
     min_similarity: z.number().min(0).max(1).optional().describe("Title-mode threshold, default 0.6."),
-    limit: z.number().int().min(1).max(500).optional().describe("Default 100. Range 1..500 pairs. All candidates are compared. No continuation cursor."),
+    limit: z.number().int().min(1).max(500).optional().describe("Default 100. Range 1..500 pairs per page. All candidates are compared."),
+    cursor: cursorInput.optional(),
   }),
   outputSchema: z.strictObject({
     total: z.number().int().min(0), returned: z.number().int().min(0), truncated: z.boolean(),
+    next_cursor: z.string().optional().describe("Present only when more pairs remain."),
     pairs: z.array(z.strictObject({
       left: crossLedgerBug, right: crossLedgerBug, similarity: z.number().min(0).max(1), files: z.array(z.string()),
     })).describe("Qualified current ledger/bug addresses. Review evidence before using mark_duplicate with canonical_bug_ref and current source/target revisions, including across ledgers."),

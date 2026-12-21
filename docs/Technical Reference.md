@@ -465,8 +465,10 @@ source and target revisions to `mark_duplicate` as `expected_revision` and
 and `bug_id`. If a match points to a different root in `canonical_ref` or
 `canonical_bug_ref`, read that root and use its own revision to target it.
 Cross-ledger results retain marked duplicates. Skip pairs that already
-share a root. If `truncated` is true, raising `limit` can show up to 500
-pairs. There is no next page. Narrow `ledger_ids` or use
+share a root. If `truncated` is true, pass `next_cursor` as `cursor` with
+the same filters for up to 500 more pairs. Marking a duplicate preserves
+the cursor. Restart on `CURSOR_STALE` if the comparison inputs change.
+Each page compares the complete selection. Narrow `ledger_ids` or use
 `find_similar_to_bug` to check a specific report. For same-ledger overlap
 clusters, compare `members_total` with the number of bugs listed. Each
 cluster lists at most 1,000 bugs.

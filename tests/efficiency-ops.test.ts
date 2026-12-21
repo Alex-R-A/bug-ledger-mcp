@@ -134,7 +134,7 @@ it("reads only the requested cross-ledger pairs from SQLite while counting all m
   const tracked = trace();
   const page = findCrossLedgerDuplicates(db, { ...args, limit: 2 });
   tracked.restore();
-  expect(page).toEqual({ total: 9, returned: 2, truncated: true, pairs: all.pairs.slice(0, 2) });
+  expect(page).toEqual({ total: 9, returned: 2, truncated: true, next_cursor: expect.any(String), pairs: all.pairs.slice(0, 2) });
   const query = tracked.calls.find(call => call.sql.includes("FROM bug_locations"))!;
   expect(db.prepare(query.sql).all(...query.args)).toHaveLength(2);
 });
