@@ -395,7 +395,7 @@ IDENTITY AND SETUP
 REPORT, REVIEW AND RESOLVE
 - Search for an existing finding first. report_bug creates a separate report; repeated reports are not deduplicated on write. append_bug_note adds observations or disagreement without replacing the report or advancing its revision; the ledger must be open.
 - report_bug requires model attribution, title, concrete code_path, invariant, failure, reproduction, evidence, smallest_safe_fix, severity, confidence, categories and a source location. Use advertised enum values; free-form labels belong in tags.
-- append_bug_locations adds newly affected files/ranges or snippets to an existing bug with expected_revision. It preserves the original primary anchor, excerpts and hashes; duplicate ranges are no-ops. New hashes describe bytes captured when appending, not the original report time or a frozen checkout. Actor/time remain in history. With replace_primary=true and one location it instead points the bug at its current code; the old primary and its captured text move to the edit history.
+- append_bug_locations requires expected_revision. Append ranges or snippets to preserve the primary anchor and skip duplicates. Hashes reflect capture time. To move the primary anchor, pass one location and replace_primary=true. Edit history retains the old primary and any additional capture displaced by the move.
 - model states the reporting LLM's provider, model name and version as exposed by the harness. Do not invent identity/version details. Attribution is self-reported, not evidence that the finding is correct.
 - reproduction contains nonempty steps, observed and expected. For static review, steps may be a code-path walk; distinguish inferred behavior from an executed reproduction.
 - A location is {path,start_line,end_line?} or {path,snippet}. Paths may be absolute or repository-relative, must resolve inside the physical repository, and lines are inclusive and 1-based. Omitted end_line selects one line.
@@ -474,7 +474,7 @@ WORK LISTS AND COVERAGE
 - To remove a list that still has entries, remove each entry first with remove_list_item, including completed tasks, then call remove_list. Nothing is removed recursively; list_work_history keeps a snapshot.
 - add_files tracks existing source paths, absolute or repository-relative. Pass all_tracked=true, optionally with dir, to add every file Git tracks without listing them. Invalid paths are rejected individually; repeated known paths are ignored.
 - list_files(assigned_to=null) finds unassigned scans. assign_files sets the new worker in assigned_to (null clears it). To guard all selected pending files, set expected_assigned_to to the current worker or null for unassigned. Reuse request_id only for exact retries.
-- mark_files_done preserves assigned_to unless overridden. Guard pending files with expected_assigned_to and expected_hashes from list_files(check_files=true) before review. reset_files clears completion and assignee on done files. Guard with expected_completions from list_files(status=done). Use a new request_id for the next scan.
+- mark_files_done preserves assigned_to unless overridden. Guard pending files with expected_assigned_to and expected_hashes from list_files(check_files=true) before review. reset_files clears completion and assignee. Copy path, done_at, done_by and any completion_id from list_files(status=done) into expected_completions. Use a new request_id for the next scan.
 - list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Use mark_files_done(capture_hashes=true) to save file hashes at completion. Later use list_files(status=done,check_files=true) for file_changed. Null means unknown. Coverage is advisory, not an exclusive reservation and not bug/task completion.
 
 QUEUES
@@ -500,7 +500,7 @@ MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
 - set_item_tags replaces a task leaf's normalized set; [] clears it. Supply matching list_id/expected_list_revision from the same read. Use correct_bug for BUG tags, and create_ledger.tags for ledger discovery labels.
 - move_bug requires open source/target ledgers and a current bug revision. Every recorded absolute path must lie beneath the target repository root. It does not move files, check their existence or recapture evidence.
 - Prefixed bug IDs remain stable; legacy local numbers can change. Old addresses return BUG_MOVED with the current locator, never silently redirecting writes. Duplicate UID links follow moved sources and targets, including incoming assertions from other ledgers.
-- Related links are undirected related-to associations, not dependencies, and follow record moves. Query a current endpoint; a surviving endpoint can expose a removed item with available=false.
+- Related links are undirected and follow moves. Query either current endpoint or a removed item by ID and last owning ledger. Removed items show available=false.
 - Directed bug references are separate from related links and duplicate assertions. add_bug_reference requires an open source ledger and an existing target, which may be in a closed ledger. It preserves target rows and both bugs' states/revisions, points to the selected report rather than its duplicate root, and records source-side history. Repeating the same direction retains first attribution; the opposite direction is independent.
 - list_bug_references defaults outgoing; incoming/all views are derived discovery and may change while the target bug itself stays unchanged. remove_bug_reference requires its current source and reference_id, with the source ledger open. Both operations follow stable bug identities after moves; list cursors bind matching references and direction while endpoint metadata remains live per page.
 - append_ledger_note stores attributed, timestamped ledger purpose/history without replacing previous notes. list_ledger_notes works on closed ledgers and has a first-note budget exception. Use query to search note text, order=newest for handoffs or include_text=false for an index. To read one indexed note, pass ledger_id and note_id without a cursor.
@@ -699,7 +699,7 @@ server.registerTool("update_project", {
   description: "Change a project's name or description under its current revision. Omitted fields stay unchanged; an empty description clears it. project_key is immutable. Equal values preserve the revision.",
   inputSchema: z.strictObject({ ...projectMutationInput, name: nonBlank.optional(), description: inputText.optional() })
     .refine(args => args.name !== undefined || args.description !== undefined, "Provide name or description."),
-  outputSchema: projectRecord, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  outputSchema: projectRecord, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => updateProject(db, args)));
 server.registerTool("append_project_note", {
   description: "Append attributed project context and advance the revision. No expected_revision required. Use a new request_id for each note and repeat identical arguments on retry.",
@@ -724,7 +724,7 @@ server.registerTool("link_project_ledger", {
 server.registerTool("unlink_project_ledger", {
   description: "Remove one project-ledger membership under the current project revision. Keeps the ledger and its legacy project_key. Repeating an absent link is a no-op.",
   inputSchema: z.strictObject({ ...projectMutationInput, ledger_id: nonBlank }), outputSchema: projectLedgerMutationOutput,
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => unlinkProjectLedger(db, args)));
 server.registerTool("link_child_project", {
   description: "Link an existing child project under a parent using the parent's current revision. Shared children are allowed; self-links and cycles are rejected. A changed link advances both project revisions, but only the parent's expected revision is checked.",
@@ -734,7 +734,7 @@ server.registerTool("link_child_project", {
 server.registerTool("unlink_child_project", {
   description: "Remove one parent-child project edge using the parent's current revision. Retains both projects and other parents; a changed edge advances both revisions.",
   inputSchema: z.strictObject({ parent_id: nonBlank, child_id: nonBlank, expected_revision: expectedRevision, actor_id: actor }), outputSchema: projectChildMutationOutput,
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => unlinkChildProject(db, args)));
 server.registerTool("list_project_ledgers", {
   description: "List directly linked ledgers using the project_id returned by find_projects. Set include_descendants=true to include ledgers linked to every descendant project. Each ledger appears once. Oversized legacy records return kind=truncated stubs with omitted_fields. Keep the same project and descendant setting when paging. Restart without a cursor on CURSOR_STALE.",
@@ -917,7 +917,7 @@ server.registerTool("append_bug_locations", {
   description: "Append affected file ranges or snippets to a bug in an open ledger. Preserves the primary anchor and all original evidence. When the bug's code has moved, for example when get_bugs shows moved_to, set replace_primary=true with one location to point the bug at the current lines. Requires expected_revision; additions advance it once, duplicate-only calls do not. Returns only newly captured location metadata.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId,
     locations: z.array(location).min(1).max(APPEND_LOCATION_LIMIT).describe(`Up to ${APPEND_LOCATION_LIMIT} anchors per call. Actual additions cannot grow a bug beyond ${BUG_LOCATION_LIMIT} locations. Existing explicit path/range duplicates preserve their original captures.`),
-    replace_primary: z.boolean().optional().describe("Default false. True makes the single given location the bug's primary one. The old primary, with its captured text, moves to the edit history; additional locations stay."),
+    replace_primary: z.boolean().optional().describe("Default false. True promotes one supplied location. History retains the old primary and any previous capture of the promoted range."),
     expected_revision: expectedRevision, actor_id: actor }),
   outputSchema: z.strictObject({ ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1),
     previous_primary: z.strictObject({ path: z.string(), start_line: storedLineNumber, end_line: storedLineNumber }).optional().describe("Only with replace_primary=true: the primary location before this call."),
@@ -925,7 +925,7 @@ server.registerTool("append_bug_locations", {
     locations: z.array(z.strictObject({ idx: z.number().int().min(0).describe("0 is the primary location."), path: z.string(), start_line: z.number().int().min(1), end_line: z.number().int().min(1),
       content_hash: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("Captured range hash or null for metadata-only locations."),
       metadata_only: z.literal(true).optional(), reported_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("Whole-file SHA-256 captured when this anchor was appended, or null when not captured. Source bytes may change before commit.") })) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, args => run(() => appendBugLocations(db, args)));
 
 server.registerTool("list_bugs", {
@@ -1387,7 +1387,7 @@ server.registerTool("assign_files", {
     changed: z.number().int().nonnegative(), unchanged: z.number().int().nonnegative(),
     already_done: z.number().int().nonnegative(), not_tracked: z.array(z.string()),
   }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => assignFiles(db, args)));
 
 server.registerTool("mark_files_done", {
@@ -1416,7 +1416,7 @@ server.registerTool("reset_files", {
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
-    expected_completions: z.array(z.strictObject({ path: nonBlank, done_at: nonBlank, done_by: nonBlank })).min(1).max(1000).optional().describe("Copy path, done_at and done_by for every distinct path from list_files(status=done). A changed or pending entry cancels the batch."),
+    expected_completions: z.array(z.strictObject({ path: nonBlank, done_at: nonBlank, done_by: nonBlank, completion_id: nonBlank.optional() })).min(1).max(1000).optional().describe("Copy path, done_at, done_by and any completion_id from list_files(status=done) per path. Changed, ambiguous or pending entries cancel the batch."),
     actor_id: actor.optional(),
     request_id: writeRequestId.optional(),
   }).refine(args => args.request_id === undefined || args.actor_id !== undefined, { path: ["actor_id"], message: "actor_id is required with request_id." }),
@@ -1452,6 +1452,7 @@ server.registerTool("list_files", {
       done: z.boolean(),
       done_at: z.string().nullable(),
       done_by: z.string().nullable(),
+      completion_id: z.string().optional().describe("Copy into expected_completions on reset. Disambiguates repeated completions by the same actor at the same time."),
       assigned_to: z.string().nullable(),
       scanned_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
       current_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
@@ -1553,21 +1554,21 @@ server.registerTool("take_queue_item", {
   description: "Atomically reserve the next waiting entry in FIFO/LIFO order. Only claim.state=reserved grants work; item=null/state=empty means none available. Same request_id recovers its historical outcome even after release/completion or ledger closure. To check again for work, use a new request_id; the ledger must be open.",
   inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor }),
   outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput.nullable(), claim: queueClaimOutput, replayed: z.boolean() }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => takeQueueItem(db, args)));
 
 server.registerTool("finish_queue_item", {
   description: "Finish queue work using its current reservation token and reserving actor. The ledger must be open to finish an entry; repeating completed work with that token is a no-op even after closure. Never closes a linked bug or completes a linked task. Pass result to save the outcome. Once finished, use append_queue_item_note for corrections.",
   inputSchema: queueReservationInput.extend({ expected_note_count: expectedNoteCount, result: boundedJson.optional().describe("The outcome, for example {\"summary\":\"No issues in this file\",\"bug_ids\":[]}. JSON up to 40000 serialized characters. Send precise decimals as strings. The saved result is final.") }),
   outputSchema: queueSettlementOutput,
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => finishQueueItem(db, args)));
 
 server.registerTool("release_queue_item", {
   description: "Return reserved work to its original enqueue position; a new release requires an open ledger. Reservations never expire. To recover work from a stopped worker, a different actor may release it: read reservation.reservation_token from list_queue_items, and first make sure the worker has really stopped. Repeating a release with the same token is safe: it never releases a newer reservation.",
   inputSchema: queueReservationInput,
   outputSchema: queueSettlementOutput,
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => releaseQueueItem(db, args)));
 
 server.registerTool("park_queue_item", {
@@ -1575,14 +1576,14 @@ server.registerTool("park_queue_item", {
   inputSchema: z.strictObject({ queue_id: nonBlank, item_id: storedWorkId, expected_queue_revision: expectedRevision, actor_id: actor, reason: nonBlank,
     include_data: z.boolean().optional().describe("Default true. False omits optional data from the response and does not read or parse it; the stored data remains unchanged.") }),
   outputSchema: z.strictObject({ queue: queueRecordOutput, item: queueItemOutput, changed: z.literal(true) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, args => run(() => parkQueueItem(db, args)));
 
 server.registerTool("resume_queue_item", {
   description: "Return a parked queue item to waiting at its original enqueue position. Requires the current queue revision (queue.revision from list_queue_items). Keeps its last parking reason and attribution for inspection; creates no reservation or automatic schedule.",
   inputSchema: z.strictObject({ queue_id: nonBlank, item_id: storedWorkId, expected_queue_revision: expectedRevision, actor_id: actor }),
   outputSchema: z.strictObject({ queue: queueRecordOutput, item: queueItemOutput, changed: z.literal(true) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, args => run(() => resumeQueueItem(db, args)));
 
 server.registerTool("append_queue_item_note", {
@@ -1708,7 +1709,7 @@ server.registerTool("move_list_item", {
   description: "Reorder an item or move its nested subtree to another list in the same ledger. Optional sibling anchors control placement; otherwise append. expected_source_revision belongs to source_list_id and expected_target_revision to target_list_id. Use move_item_across_ledgers across ledgers.",
   inputSchema: z.strictObject({ item_id:storedWorkId,actor_id:actor,source_list_id:storedWorkId.describe("Owning item.list_id from the same get_list_item read as expected_source_revision."),target_list_id:storedWorkId.describe("Destination list; anchors must belong here. Must share the source ledger."),expected_source_revision:expectedRevision.describe("Source list_revision from the same get_list_item read as source_list_id."),expected_target_revision:expectedRevision.describe("Destination list.revision from list_items. Same-list reorders use the source revision again."),before_item_id:storedWorkId.optional(),after_item_id:storedWorkId.optional() }),
   outputSchema: z.strictObject({ moved:z.boolean(),list_id:z.string() }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, (args) => run(() => moveListItem(db, args)));
 
 const expectedItemOwner = z.strictObject({ list_id: storedWorkId, list_revision: expectedRevision })
@@ -1741,14 +1742,14 @@ server.registerTool("mark_list_items_done", {
     expected_items:z.array(reviewedItemOwner.extend({ item_id:storedWorkId })).min(1).max(1000).optional()
       .describe("One entry per distinct task. Copy list_id, list_revision and optional counts from get_list_item. Use zero for absent counts. attachment_count includes notes. Any conflict cancels the batch.") }),
   outputSchema: z.strictObject({ marked_done: z.number().int().min(0), already_done: z.number().int().min(0) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => setListItemsDone(db, args)));
 
 server.registerTool("reopen_list_items", {
   description: "Return completed task leaves to pending and clear their current completion and resolution. Earlier completion details remain in list_work_history. Pass expected_items to guard every task's owner and list revision.",
   inputSchema: z.strictObject({ item_ids: z.array(storedWorkId).min(1).max(1000), actor_id: actor, expected_items:expectedBatchItems.optional() }),
   outputSchema: z.strictObject({ reopened: z.number().int().min(0) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => reopenListItems(db, args)));
 
 server.registerTool("list_items", {
@@ -1763,7 +1764,7 @@ server.registerTool("assign_list_items", {
   description: "Set or clear advisory assignees on task leaves. Use assign_lists for a structural item's child list. Assignment is only a label: any agent can still complete the task. To give work to exactly one agent, use a queue and take_queue_item. Pass expected_items to guard every task's owner and list revision.",
   inputSchema: z.strictObject({ item_ids: z.array(storedWorkId).min(1).max(1000), assigned_to: z.union([nonBlank, z.null()]), actor_id: actor, expected_items:expectedBatchItems.optional() }),
   outputSchema: z.strictObject({ assigned: z.number().int().min(0) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => assignListItems(db, args)));
 
 server.registerTool("assign_lists", {
@@ -1772,7 +1773,7 @@ server.registerTool("assign_lists", {
     expected_lists:z.array(z.strictObject({list_id:storedWorkId,ledger_id:nonBlank,list_revision:expectedRevision})).min(1).max(1000).optional()
       .describe("One entry per distinct list_id, using its owning ledger ID and list revision from a current read. A conflict rejects the whole batch.")}),
   outputSchema:z.strictObject({assigned:z.number().int().min(0)}),
-  annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:false},
+  annotations:{readOnlyHint:false,destructiveHint:true,idempotentHint:false,openWorldHint:false},
 },(args)=>run(()=>assignLists(db,args)));
 
 server.registerTool("list_lists", {
@@ -1909,7 +1910,7 @@ server.registerTool("set_bug_work", {
     blocking_reason: nullableNonBlank.optional(),
   }),
   outputSchema: mutationStatus.extend({ changed: z.array(z.string()) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, (args) => run(() => setBugWork(db, args)));
 
 server.registerTool("list_bug_changes", {
@@ -2125,14 +2126,14 @@ server.registerTool("move_bug", {
   description: "Transfer a bug between open ledgers without recapturing evidence. Requires its current revision; recorded absolute paths must lie beneath the target repository root. Prefixed IDs stay stable; legacy local IDs can change. Old addresses report BUG_MOVED. Duplicate relationships follow moved sources and targets.",
   inputSchema: z.strictObject({ ledger_id:nonBlank,bug_id:bugId,target_ledger_id:nonBlank,expected_revision:expectedRevision,actor_id:actor }),
   outputSchema: z.strictObject({ moved:z.boolean(),from_ledger_id:z.string(),ledger_id:z.string(),old_bug_id:z.string(),bug_id:z.string(),revision:z.number().int().min(1),locations_remapped:z.number().int().min(0) }),
-  annotations: { readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false },
+  annotations: { readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:false },
 }, (args) => run(() => moveBug(db, args)));
 
 server.registerTool("move_item_across_ledgers", {
   description: "Transfer a task or structural item with its complete subtree to the end of another list, including across ledgers. Preserves IDs, data, evidence and history. Both ledgers must be open; cycles and depth above 32 are rejected.",
   inputSchema: z.strictObject({ item_id:storedWorkId,source_list_id:storedWorkId.describe("Owning item.list_id from the same get_list_item read as expected_source_revision."),target_list_id:storedWorkId.describe("Destination list; the moved entry is appended. May belong to another open ledger."),expected_source_revision:expectedRevision.describe("Source list_revision from the same get_list_item read as source_list_id."),expected_target_revision:expectedRevision.describe("Destination list.revision from list_items; bind it to target_list_id."),actor_id:actor }),
   outputSchema: z.strictObject({ item_id:z.string(),moved:z.boolean(),from_ledger_id:z.string(),ledger_id:z.string(),from_list_id:z.string(),list_id:z.string(),source_list_revision:z.number().int().min(1),target_list_revision:z.number().int().min(1),moved_lists:z.number().int().min(0) }),
-  annotations: { readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false },
+  annotations: { readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:false },
 }, (args) => run(() => moveTask(db, args)));
 
 const relatedEndpoint = z.strictObject({
@@ -2167,7 +2168,7 @@ server.registerTool("remove_bug_reference", {
   description: "Remove a directed reference using its current source bug and reference_id. Only the source ledger must be open; the target is left unchanged. Removal stays in source history without advancing the bug revision. Repeating an already-removed reference returns removed=false.",
   inputSchema: z.strictObject({ source: qualifiedBugInput, reference_id: nonBlank, actor_id: actor }),
   outputSchema: z.strictObject({ reference_id: z.string(), removed: z.boolean() }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => removeBugReference(db, args)));
 
 server.registerTool("add_related_link", {
@@ -2178,7 +2179,7 @@ server.registerTool("add_related_link", {
 }, (args) => run(() => addRelatedLink(db, args)));
 
 server.registerTool("list_related_links", {
-  description: "Read related-to links from one current bug or item. When title_truncated is true, get_list_item returns the full task. Use search_prior_work to find unlinked evidence too. Endpoints use current locators after moves; removed item endpoints remain visible from surviving records. CURSOR_STALE requires restarting for the same record.",
+  description: "Read links by current bug or item, or by removed item ID and its last owning ledger. Removed endpoints have available=false. For title_truncated, get_list_item returns the full live task. On CURSOR_STALE restart for the same record.",
   inputSchema: relatedEndpoint.safeExtend({ cursor:cursorInput.optional(),limit:z.number().int().min(1).max(500).optional() }),
   outputSchema: z.strictObject({ total:z.number().int().min(0),returned:z.number().int().min(0),next_cursor:z.string().nullable(),links:z.array(relatedLinkOutput) }),
   annotations: { readOnlyHint:true,openWorldHint:false },
@@ -2214,7 +2215,7 @@ server.registerTool("set_item_tags", {
   description: "Replace a task leaf's tags with a normalized searchable set; [] clears them. New sets must serialize to at most 40000 UTF-16 units; an unchanged older oversized set is allowed. Structural entries cannot be tagged. Requires matching list ownership/revision; changed sets retain history and advance list/ancestor revisions.",
   inputSchema: z.strictObject({ item_id:storedWorkId,list_id:storedWorkId.describe("The item's owning list from the same read as expected_list_revision."),tags:z.array(storedTag),expected_list_revision:expectedRevision.describe("Owning list_revision from the same get_list_item read as list_id."),actor_id:actor }),
   outputSchema: z.strictObject({ item_id:z.string(),ledger_id:z.string(),tags:z.array(z.string()),changed:z.boolean(),list_revision:z.number().int().min(1) }),
-  annotations: { readOnlyHint:false,destructiveHint:false,idempotentHint:true,openWorldHint:false },
+  annotations: { readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:false },
 }, (args) => run(() => setItemTags(db, args)));
 
 server.registerTool("edit_task", {
@@ -2225,7 +2226,7 @@ server.registerTool("edit_task", {
     data: z.union([z.null(), boundedJson]).optional().describe("The complete new JSON data, replacing all of the current data. null removes it; omit to keep it. Send precise decimals as strings.") })
     .refine(args => args.content !== undefined || args.data !== undefined, "Pass content, data or both."),
   outputSchema: z.strictObject({ item_id: z.string(), ledger_id: z.string(), changed: z.array(z.enum(["content", "data"])).describe("Empty when the task already had these values."), list_revision: z.number().int().min(1) }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, (args) => run(() => editTask(db, args)));
 
 const priorAddress = z.strictObject({ kind: z.enum(["bug", "item"]), ledger_id: z.string(), record_id: z.string() });
@@ -2392,7 +2393,7 @@ server.registerTool("triage_mcp_feedback", {
   description: "Manually change a product feedback status under its current revision, recording a required reason and declared actor/model in history. Repeating the current status saves nothing. Use append_mcp_feedback_note to reply. Status labels express triage, not confirmed code defects; they never modify project bugs or work queues.",
   inputSchema: z.strictObject({ feedback_id: nonBlank.max(128), status: lenientEnum(MCP_FEEDBACK_STATUSES), reason: nonBlank.max(2048), expected_revision: expectedRevision, expected_note_count: expectedNoteCount, actor_id: feedbackActor, model: feedbackModel }),
   outputSchema: feedbackMetadata.extend({ changed: z.boolean() }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
 }, args => run(() => triageMcpFeedback(db, args)));
 
 const transport = observeTransport(new PrecisionStdioTransport(), (event) => diagnostics.record(event));

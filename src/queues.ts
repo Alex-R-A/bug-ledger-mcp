@@ -268,18 +268,24 @@ function insertEntries(db: Db, owner: QueueRow, actorId: string, entries: { prep
     return { id: itemId, seq };
   });
 }
-// Each batch entry needs its own stored key, derived so that a retry finds it.
-const batchKey = (requestId: string, index: number) => `${requestId}\tbatch\t${index}`;
+// Legacy batches used a suffix also legal in public keys. Keep those receipts
+// readable. New internal keys exceed the public limit and end in a tab, so
+// neither a literal key nor an old batch member can alias them.
+const legacyBatchKey = (requestId: string, index: number) => `${requestId}\tbatch\t${index}`;
+const entryKey = (requestId: string, index?: number) => index === undefined && !/\tbatch\t\d+$/.test(requestId)
+  ? requestId : `${requestId}\t${index ?? "single"}\t`.padEnd(129, "\t");
 
 export function enqueueQueueItem(db: Db, args: { queue_id: string; request_id: string; actor_id: string } & QueueEntryInput) {
   text(args.queue_id, "queue_id"); text(args.request_id, "request_id", 128); text(args.actor_id, "actor_id");
   const prepared = prepareEntry(args, args.actor_id, "");
   return db.transaction(() => {
     const owner = queue(db, args.queue_id);
-    const existing = previousEntry(db, owner, args.request_id, prepared);
+    const requestKey = entryKey(args.request_id);
+    const existing = previousEntry(db, owner, requestKey, prepared)
+      ?? (requestKey === args.request_id ? undefined : previousEntry(db, owner, args.request_id, prepared));
     if (existing !== undefined) return { queue_id: owner.id, item: itemView(db, item(db, existing)), created: false };
-    if (requestKeyUsed(db, owner, batchKey(args.request_id, 0))) requestConflict();
-    const [inserted] = insertEntries(db, owner, args.actor_id, [{ prepared, requestKey: args.request_id }]);
+    if (requestKeyUsed(db, owner, entryKey(args.request_id, 0)) || requestKeyUsed(db, owner, legacyBatchKey(args.request_id, 0))) requestConflict();
+    const [inserted] = insertEntries(db, owner, args.actor_id, [{ prepared, requestKey }]);
     return { queue_id: owner.id, item: itemView(db, item(db, inserted.id)), created: true };
   }).immediate();
 }
@@ -293,10 +299,13 @@ export function enqueueQueueItems(db: Db, args: { queue_id: string; request_id: 
   if (!Array.isArray(args.items) || args.items.length < 1 || args.items.length > MAX_BATCH_ENTRIES) {
     fail(`items must contain 1 to ${MAX_BATCH_ENTRIES} entries.`, "INVALID_ITEMS", "items");
   }
-  const entries = args.items.map((entry, index) => ({ prepared: prepareEntry(entry, args.actor_id, `items.${index}.`, args.items.length), requestKey: batchKey(args.request_id, index) }));
+  const preparedItems = args.items.map((entry, index) => prepareEntry(entry, args.actor_id, `items.${index}.`, args.items.length));
   return db.transaction(() => {
     const owner = queue(db, args.queue_id);
-    if (requestKeyUsed(db, owner, args.request_id)) requestConflict();
+    const single = entryKey(args.request_id);
+    if (requestKeyUsed(db, owner, single) || (single !== args.request_id && requestKeyUsed(db, owner, args.request_id))) requestConflict();
+    const key = requestKeyUsed(db, owner, legacyBatchKey(args.request_id, 0)) ? legacyBatchKey : entryKey;
+    const entries = preparedItems.map((prepared, index) => ({ prepared, requestKey: key(args.request_id, index) }));
     const created = !requestKeyUsed(db, owner, entries[0].requestKey);
     const rows = created ? insertEntries(db, owner, args.actor_id, entries) : entries.map(({ prepared, requestKey }) => {
       const existing = previousEntry(db, owner, requestKey, prepared);

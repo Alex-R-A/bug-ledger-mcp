@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, chmodSync, writeFileSync } from "node:fs";
+import { closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, chmodSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,7 +70,18 @@ function preserveExtras(source, target) {
   for (const name of readdirSync(source)) {
     const oldPath = join(source, name), newPath = join(target, name);
     const oldStat = lstatSync(oldPath);
+    // Copying a live SQLite file would strand writers on the old inode.
+    if (oldStat.isFile()) {
+      const fd = openSync(oldPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const header = Buffer.alloc(16);
+        if (readSync(fd, header, 0, header.length, 0) === header.length && header.toString("latin1") === "SQLite format 3\0") {
+          throw new Error(`Database in build output: ${oldPath}. Stop writers and preserve the database and sidecars outside dist before rebuilding.`);
+        }
+      } finally { closeSync(fd); }
+    }
     if (existsSync(newPath)) {
+      if (oldStat.isDirectory() !== lstatSync(newPath).isDirectory()) throw new Error(`Build output would replace a different entry type: ${oldPath}`);
       if (oldStat.isDirectory() && lstatSync(newPath).isDirectory()) preserveExtras(oldPath, newPath);
       continue;
     }

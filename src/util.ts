@@ -66,7 +66,7 @@ export function assertWellFormedText(value: string, field: string): void {
 // Paths of Ledger databases this process has open. Opening and closing a
 // second descriptor on one of them, or on a sidecar, releases this process's
 // SQLite POSIX locks, so source capture refuses them.
-export const openLedgerDatabasePaths = new Set<string>();
+export const openLedgerDatabasePaths = new Map<string, number>();
 
 // Task and queue data must read back through JSON.parse with a reviver, which
 // exhausts the stack at a lower nesting depth than JSON.stringify accepts.

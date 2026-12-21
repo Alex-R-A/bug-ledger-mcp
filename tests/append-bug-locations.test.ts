@@ -46,6 +46,19 @@ function append(locations: LocationAnchorInput[], expected_revision = 1) {
 function storedLocations() {
   return db.prepare("SELECT rowid,* FROM bug_locations ORDER BY ledger_id,bug_seq,idx").all() as Record<string, unknown>[];
 }
+
+it.each(["changed", "unchanged", "metadata"])("retains both original snapshots during %s promotion", mode => {
+  const location = { path: "src/Task.ts", start_line: 1, ...(mode === "metadata" && { metadata_only: true as const }) };
+  append([location]);
+  const [original, additional] = db.prepare("SELECT idx,path,start_line,end_line,excerpt,truncated,content_hash,file_hash,metadata_only FROM bug_locations ORDER BY idx")
+    .all() as Record<string, unknown>[];
+  if (mode === "changed") writeFileSync(taskSource, "new task\n");
+  appendBugLocations(db, { ledger_id: ledgerId, bug_id: bugId, locations: [location], expected_revision: 2, actor_id: "editor", replace_primary: true });
+  const archived = JSON.parse(db.prepare("SELECT old_value FROM edit_log WHERE field='primary_location'").pluck().get() as string);
+  expect(archived).toMatchObject({ excerpt: original.excerpt, file_hash: original.file_hash, displaced_additional: [additional] });
+  expect(storedLocations()).toHaveLength(1);
+  if (mode === "changed") expect(storedLocations()[0].excerpt).toBe("new task");
+});
 function snapshot() {
   return ["ledgers", "bugs", "bug_locations", "bug_notes", "edit_log", "bug_events"]
     .map(table => ({ table, rows: db.prepare(`SELECT rowid,* FROM ${table} ORDER BY rowid`).all() }));

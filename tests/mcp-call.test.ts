@@ -149,11 +149,10 @@ describe("mcp-call.mjs process exit codes", () => {
     expect(JSON.parse(list.stdout)).toMatchObject({ total: 1, attachments: [result] });
   }, 15_000);
 
-  it("starts on a fresh schema-versioned default when an obsolete legacy default exists", async () => {
+  it("starts on a fresh schema-versioned default in an empty directory", async () => {
     const home = join(work, "home");
     const ledgerDirectory = join(home, ".ledger");
     mkdirSync(ledgerDirectory, { recursive: true });
-    writeFileSync(join(ledgerDirectory, "ledger.db"), "obsolete database");
     const { LEDGER_DB: _ignored, ...baseEnv } = process.env;
 
     const res = await new Promise<CliResult>((resolve, reject) => {

@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
+import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -209,6 +209,7 @@ export function setItemTags(db: Db, args: { item_id: string; list_id: string; ta
       // Older task records could exceed this limit. Unchanged sets remain valid,
       // but no new oversized tag set may be stored.
       if (encoded.length > MAX_FIELD_CHARS) fail("Serialized tags exceed the field limit.", "INVALID_TAG", "tags");
+      requireWorkHistory(db, "list_items", row.id, ["tags"]);
       db.prepare("UPDATE list_items SET tags=? WHERE id=?").run(encoded, row.id);
       workEvent(db, { ledger_id: row.ledger_id, list_id: row.list_id, subject_id: row.id, actor_id: args.actor_id,
         event_type: "tags_changed", old_value: { tags: before }, new_value: { tags: normalized }, at: nowIso() });
@@ -255,6 +256,7 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
     const contentChanged = args.content !== undefined && args.content !== stored.content;
     const data = args.data === undefined ? undefined : changedData(previous, next), dataChanged = data !== undefined;
     if (contentChanged || dataChanged) {
+      requireWorkHistory(db, "list_items", row.id, [...(contentChanged ? ["content"] : []), ...(dataChanged ? ["data_json"] : [])]);
       if (contentChanged) db.prepare("UPDATE list_items SET content=? WHERE id=?").run(args.content, row.id);
       if (dataChanged) db.prepare("UPDATE list_items SET data_json=? WHERE id=?").run(encoded, row.id);
       workEvent(db, { ledger_id: row.ledger_id, list_id: row.list_id, subject_id: row.id, actor_id: args.actor_id, event_type: "edited",
@@ -320,6 +322,15 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     const where = ["i.kind='task'"], params: (string | number)[] = [];
     if (selected) { where.push(`l.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
     if (args.list_id !== undefined) { where.push("i.list_id=?"); params.push(list(db, args.list_id).id); }
+    // The writer's fixed-width UTC timestamps already sort in index order.
+    // Probe only keys in this snapshot. Any other spelling (or invalid date)
+    // requires the instant comparator for both the cursor and the page.
+    const mixed = db.prepare(`SELECT 1 FROM list_items i ${selected ? "JOIN lists l ON l.id=i.list_id" : ""}
+      WHERE ${where.join(" AND ")} AND (typeof(i.created_at)<>'text' OR
+      i.created_at COLLATE BINARY IS NOT strftime('%Y-%m-%dT%H:%M:%fZ',i.created_at,'+0 seconds')) LIMIT 1`).get(...params);
+    const order = mixed
+      ? `ledger_timestamp_sort_key(i.created_at),CASE WHEN ledger_timestamp_sort_key(i.created_at)=${UNKNOWN_TIMESTAMP_SORT_KEY} THEN i.created_at ELSE '' END,i.id`
+      : "i.created_at,i.id";
     if (status === "pending") where.push("i.status IS NOT 'done'");
     else if (status === "done") where.push("i.status='done'");
     if (args.assigned_to === null) where.push("i.assigned_to IS NULL");
@@ -367,7 +378,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     const matchParams = notedSince ? [Date.parse(notedSince), ...(searchNotes ? [query] : [])] : searchNotes ? [query, query] : [];
     const matches = new Map<string, string>();
     let total = 0, anchorFound = after === undefined;
-    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${matchColumn}${filter ? ",i.data_json" : ""} ${from} ORDER BY i.created_at,i.id`)
+    const candidates = db.prepare(`SELECT i.id,i.created_at,i.list_id,l.ledger_id${revision}${matchColumn}${filter ? ",i.data_json" : ""} ${from} ORDER BY ${order}`)
       .iterate(...matchParams, ...params) as Iterable<TaskKey & { content?: string; hit?: 1 | string | null; data_json?: string | null }>;
     for (const row of candidates) {
       if (row.hit === null || (matchesContent && !matchesContent(row.content!))) continue;
@@ -412,7 +423,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
       ? nextCursor(scope, [page[next - 1].created_at, page[next - 1].id], fingerprint) : null;
     if (maxBytes === undefined) {
       const rows = page.length ? db.prepare(`SELECT ${columns} FROM list_items i JOIN lists l ON l.id=i.list_id
-        WHERE i.id IN (${page.map(() => "?").join(",")}) ORDER BY i.created_at,i.id`).all(...page.map(key => key.id)) as Row[] : [];
+        WHERE i.id IN (${page.map(() => "?").join(",")}) ORDER BY ${order}`).all(...page.map(key => key.id)) as Row[] : [];
       return { total, returned: rows.length, next_cursor: continuation(rows.length), tasks: rows.map(project) };
     }
     const result = (tasks: (TaskSearchRecord | TaskSearchStub)[], next: number): BudgetedTaskSearchResult => ({
@@ -528,7 +539,12 @@ export type RecordEndpoint = { kind: "bug" | "item"; ledger_id: string; record_i
 type Endpoint = { kind: "bug" | "item"; id: string; ledger_id: string };
 type LinkRow = { id: string; left_kind: "bug" | "item"; left_id: string; left_ledger_id: string; right_kind: "bug" | "item"; right_id: string; right_ledger_id: string; actor_id: string; created_at: string };
 
-function endpoint(db: Db, input: RecordEndpoint): Endpoint {
+function lastItemOwner(db: Db, id: string) {
+  return db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
+    .get(id) as { ledger_id: string } | undefined;
+}
+
+function endpoint(db: Db, input: RecordEndpoint, allowRemoved = false): Endpoint {
   ledger(db, input.ledger_id);
   if (input.kind === "item") workIdText(input.record_id, "record_id");
   else text(input.record_id, "record_id");
@@ -539,9 +555,12 @@ function endpoint(db: Db, input: RecordEndpoint): Endpoint {
     return { kind: "bug", id: row.uid, ledger_id: input.ledger_id };
   }
   if (input.kind !== "item") fail("Record kind must be bug or item.", "INVALID_RECORD_KIND", "kind");
-  const row = item(db, input.record_id);
-  if (row.ledger_id !== input.ledger_id) fail("The item belongs to a different ledger. Refresh its owning ledger with get_list_item.", "ITEM_WRONG_LEDGER", "ledger_id", { current_ledger_id: row.ledger_id });
-  return { kind: "item", id: row.id, ledger_id: row.ledger_id };
+  const current = db.prepare("SELECT l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?")
+    .get(input.record_id) as { ledger_id: string } | undefined;
+  const row = current ?? (allowRemoved ? lastItemOwner(db, input.record_id) : undefined);
+  if (!row) fail("Item not found.", "ITEM_NOT_FOUND", "item_id");
+  if (row.ledger_id !== input.ledger_id) fail("Use the item's current or last owning ledger.", "ITEM_WRONG_LEDGER", "ledger_id", { current_ledger_id: row.ledger_id });
+  return { kind: "item", id: input.record_id, ledger_id: row.ledger_id };
 }
 function endpointView(db: Db, value: Endpoint) {
   if (value.kind === "bug") {
@@ -559,7 +578,7 @@ function endpointView(db: Db, value: Endpoint) {
     extra: { ledger_id: row.ledger_id, item_id: value.id },
   });
   if (row) return { kind: value.kind, ledger_id: row.ledger_id, record_id: value.id, title: row.content, available: true };
-  const historical = db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1").get(value.id) as { ledger_id: string } | undefined;
+  const historical = lastItemOwner(db, value.id);
   return { kind: value.kind, ledger_id: historical?.ledger_id ?? value.ledger_id, record_id: value.id, title: null, available: false };
 }
 function linkView(db: Db, row: LinkRow, views?: Map<string, ReturnType<typeof endpointView>>) {
@@ -610,7 +629,7 @@ export function addRelatedLink(db: Db, args: { left: RecordEndpoint; right: Reco
 export function listRelatedLinks(db: Db, args: RecordEndpoint & { cursor?: string; limit?: number }) {
   const pageLimit = limit(args.limit);
   return db.transaction(() => {
-    const owner = endpoint(db, args), scope = JSON.stringify({ kind: owner.kind, id: owner.id });
+    const owner = endpoint(db, args, true), scope = JSON.stringify({ kind: owner.kind, id: owner.id });
     const where = "((left_kind=? AND left_id=?) OR (right_kind=? AND right_id=?))", params = [owner.kind, owner.id, owner.kind, owner.id];
     const hash = createHash("sha256"), framedHash = createHash("sha256");
     let total = 0, nativeIdsOnly = true;
@@ -724,7 +743,7 @@ export function moveTask(db: Db, args: { item_id: string; source_list_id: string
       if (child.ledger_id !== source.ledger_id) fail("Nested lists have inconsistent ledger ownership.", "LIST_OWNER_MISMATCH");
       if (child.parent_item_id !== current.parent) fail("A nested list does not point back to its owning item.", "LIST_PARENT_MISMATCH", "item_id");
       descendants.push(current.id); subtreeDepth = Math.max(subtreeDepth, current.depth);
-      for (const entry of db.prepare("SELECT id,child_list_id FROM list_items WHERE list_id=?").all(current.id) as { id: string; child_list_id: string | null }[]) {
+      for (const entry of db.prepare("SELECT id,child_list_id FROM list_items WHERE list_id=? ORDER BY position,id").all(current.id) as { id: string; child_list_id: string | null }[]) {
         itemOwners.push({ id: entry.id, list_id: current.id }); if (entry.child_list_id !== null) pending.push({ id: entry.child_list_id, parent: entry.id, depth: current.depth + 1 });
       }
     }

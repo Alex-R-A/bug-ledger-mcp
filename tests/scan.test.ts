@@ -117,6 +117,31 @@ describe("pending file assignments", () => {
 describe("optional file fingerprints", () => {
   afterEach(() => vi.useRealTimers());
 
+  it.each([false, true])("guards a repeated actor and instant across reopen (hashes %s)", capture_hashes => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const ledger_id = makeLedger(), path = FILES[0], scan = { ledger_id, paths: [path], actor_id: "same" };
+    const receipt = () => {
+      const file = listScanTargets(db, { ledger_id, status: "done" }).files[0];
+      return { path, done_at: file.done_at!, done_by: file.done_by!, completion_id: file.completion_id };
+    };
+    addScanTargets(db, scan);
+    markFilesScanned(db, { ...scan, capture_hashes });
+    const stale = receipt();
+    resetScanFiles(db, { ...scan, expected_completions: [stale] });
+    db.close(); db = openDb(dbPath);
+    markFilesScanned(db, { ...scan, capture_hashes });
+    const current = receipt();
+    expect(current.done_at).toBe(stale.done_at);
+    expect(current.completion_id).toEqual(expect.any(String));
+    expect(current.completion_id).not.toBe(stale.completion_id);
+    for (const expected of [stale, { ...current, completion_id: undefined }]) {
+      expect(() => resetScanFiles(db, { ...scan, expected_completions: [expected] }))
+        .toThrowError(expect.objectContaining({ code: "COMPLETION_CHANGED" }));
+      expect(receipt()).toEqual(current);
+    }
+    expect(resetScanFiles(db, { ...scan, expected_completions: [current] })).toMatchObject({ reset: 1 });
+  });
+
   it("compares raw bytes across restarts without reusing a baseline after a same-time reset", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const ledger_id = makeLedger(), path = FILES[0], file = join(project, path);

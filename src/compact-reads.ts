@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { bugEvidenceCounts, makeCanonicalResolver } from "./ops.js";
-import { isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, resolveBugSeq } from "./identity.js";
+import { canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, resolveBugSeq } from "./identity.js";
 import { formatBugId, LedgerError, MAX_FIELD_CHARS, parseBugId, parseJsonArray, RESOLUTIONS, SEVERITIES, VERDICTS } from "./util.js";
 
 const DEFAULT_COMPACT_MAX_BYTES = 16_384;
@@ -107,8 +107,43 @@ const COMPACT_BUG_PROJECTIONS: Partial<Record<CompactBugField, string>> = {
   self_verified: "(verifier_actor IS NOT NULL AND verifier_actor COLLATE BINARY=reporter_actor) AS self_verified",
 };
 
+type AttachmentCounts = (ledgerId: string, seq: number) => ReturnType<typeof bugEvidenceCounts>;
+
+// Read each hydrated ledger once and retain only the bounded page's counts.
+// Prefixed IDs survive a move, so their numeric suffix is not a local sequence.
+export function compactEvidenceReader(db: Db, keys: readonly (QualifiedBugId | { ledger_id: string; seq: number })[]): AttachmentCounts | undefined {
+  if (keys.length < 2) return;
+  const counts = new Map<string, Map<number, number>>();
+  const notes = db.prepare("SELECT count(*) FROM bug_notes WHERE ledger_id=? AND bug_seq=?").pluck();
+  return (ledgerId, seq) => {
+    let bySeq = counts.get(ledgerId);
+    if (!bySeq) {
+      const wanted = new Set<number>([seq]), publicIds: string[] = [];
+      for (const key of keys) {
+        if (key.ledger_id !== ledgerId) continue;
+        if ("seq" in key) wanted.add(key.seq);
+        else {
+          const ref = canonicalReference(key.bug_id);
+          if (ref.seq === undefined) publicIds.push(ref.id);
+          else wanted.add(ref.seq);
+        }
+      }
+      if (publicIds.length) {
+        const local = db.prepare(`SELECT seq FROM bugs WHERE ledger_id=? AND public_id IN (${publicIds.map(() => "?")})`).pluck();
+        for (const value of local.iterate(ledgerId, ...publicIds) as Iterable<number>) wanted.add(value);
+      }
+      bySeq = new Map();
+      const rows = db.prepare(`SELECT ledger_attachment_bug_seq(subject_id),count(*) FROM attachments
+        WHERE ledger_id=? AND subject_kind='bug' AND ledger_attachment_bug_seq(subject_id) IN (${[...wanted].map(() => "?")}) GROUP BY 1`);
+      for (const [id, n] of rows.raw().iterate(ledgerId, ...wanted) as Iterable<[number, number]>) bySeq.set(id, n);
+      counts.set(ledgerId, bySeq);
+    }
+    return { notes: notes.get(ledgerId, seq) as number, attachments: bySeq.get(seq) ?? 0 };
+  };
+}
+
 // The caller owns the page snapshot. Projection selects no prose or body columns.
-export function readCompactBug(db: Db, ledgerId: string, seq: number, fields: readonly CompactBugField[], resolveCanonical?: ReturnType<typeof makeCanonicalResolver>): CompactBugRecord | undefined {
+export function readCompactBug(db: Db, ledgerId: string, seq: number, fields: readonly CompactBugField[], resolveCanonical?: ReturnType<typeof makeCanonicalResolver>, counts?: AttachmentCounts): CompactBugRecord | undefined {
   const columns = ["seq", "public_id", "revision", ...fields.filter(field => field !== "locations" && field !== "evidence_counts").map(field => COMPACT_BUG_PROJECTIONS[field] ?? field)];
   const row = db.prepare(`SELECT ${columns.join(", ")} FROM bugs WHERE ledger_id=? AND seq=?`).get(ledgerId, seq) as Record<string, unknown> | undefined;
   if (!row) return undefined;
@@ -117,7 +152,7 @@ export function readCompactBug(db: Db, ledgerId: string, seq: number, fields: re
   const result: CompactBugRecord = { ledger_id: ledgerId, bug_id: bugId, revision: row.revision as number };
   for (const field of fields) {
     if (field === "evidence_counts") {
-      result.evidence_counts = bugEvidenceCounts(db, ledgerId, seq);
+      result.evidence_counts = counts ? counts(ledgerId, seq) : bugEvidenceCounts(db, ledgerId, seq);
     } else if (field === "locations") {
       const locations = db.prepare("SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx").all(ledgerId, seq) as { path: unknown }[];
       result.locations = locations.map(location => { if (typeof location.path !== "string") storedFault("locations"); return location.path; });
@@ -171,11 +206,11 @@ function validateReferences(references: QualifiedBugId[]): QualifiedBugId[] {
   });
 }
 
-function lookupOutcome(db: Db, reference: QualifiedBugId, fields: readonly CompactBugField[], index: number, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>): CompactBugOutcome {
+function lookupOutcome(db: Db, reference: QualifiedBugId, fields: readonly CompactBugField[], index: number, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>, counts?: AttachmentCounts): CompactBugOutcome {
   try {
     if (!db.prepare("SELECT id FROM ledgers WHERE id=?").get(reference.ledger_id)) return { kind: "lookup_error", input_index: index, code: "LEDGER_NOT_FOUND" };
     const seq = resolveBugSeq(db, reference.ledger_id, reference.bug_id);
-    const record = readCompactBug(db, reference.ledger_id, seq, fields, resolveCanonical);
+    const record = readCompactBug(db, reference.ledger_id, seq, fields, resolveCanonical, counts);
     return record ? { kind: "record", input_index: index, ...record } : { kind: "lookup_error", input_index: index, code: "BUG_NOT_FOUND" };
   } catch (error) {
     if (!(error instanceof LedgerError) || !["LEDGER_NOT_FOUND", "BUG_NOT_FOUND", "BUG_MOVED", "BUG_WRONG_LEDGER", "INVALID_BUG_ID"].includes(error.code)) throw error;
@@ -211,10 +246,11 @@ export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
   if (terminalOnly && !fits(references.slice(start).map((_, index) => ({ kind: "truncated", input_index: start + index })), references.length)) tooSmall();
   return db.transaction(() => {
     const resolveCanonical = fields.includes("duplicate_of") ? makeCanonicalResolver(db) : undefined;
+    const counts = fields.includes("evidence_counts") ? compactEvidenceReader(db, references.slice(start)) : undefined;
     // A tiny cap can fit the complete final page while its cursor cannot fit.
     // Read the bounded tail only when even the smallest continuation cannot fit.
     if (terminalOnly) {
-      const terminal = references.slice(start).map((reference, index) => lookupOutcome(db, reference, fields, start + index, resolveCanonical));
+      const terminal = references.slice(start).map((reference, index) => lookupOutcome(db, reference, fields, start + index, resolveCanonical, counts));
       if (fits(terminal, references.length)) return finish(terminal, references.length);
       for (let index = 0; index < terminal.length; index++) {
         const outcome = terminal[index];
@@ -234,7 +270,7 @@ export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
     const outcomes: CompactBugOutcome[] = [];
     let next = start;
     for (; next < references.length; next++) {
-      let outcome = lookupOutcome(db, references[next], fields, next, resolveCanonical);
+      let outcome = lookupOutcome(db, references[next], fields, next, resolveCanonical, counts);
       if (!fits([...outcomes, outcome], next + 1)) {
         if (fits([outcome], next + 1)) break;
         if (outcome.kind === "lookup_error" && (outcome.current_ledger_id !== undefined || outcome.current_bug_id !== undefined)) {

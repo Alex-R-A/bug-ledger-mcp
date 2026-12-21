@@ -1371,6 +1371,17 @@ describe("batch caps", () => {
 });
 
 describe("dedup hint", () => {
+  it("counts a prior report once across relative and historical absolute ranges", () => {
+    const ledger_id = makeLedger();
+    const first = addBug(db, { ledger_id, ...BUG_FIELDS, location: { path: "src/app.ts", start_line: 3 },
+      additional_locations: [{ path: "src/app.ts", start_line: 8 }] });
+    expect(first.existing_bugs_on_same_file_total).toBe(0);
+    db.prepare("UPDATE bug_locations SET path=(SELECT repo_path FROM ledgers WHERE id=?) || '/' || path WHERE ledger_id=? AND idx=1")
+      .run(ledger_id, ledger_id);
+    expect(addStdBug(ledger_id)).toMatchObject({ existing_bugs_on_same_file_total: 1,
+      existing_bugs_on_same_file: [{ bug_id: first.bug_id }] });
+  });
+
   it("lists existing bugs on the same file with verdict and resolution", () => {
     const l = makeLedger();
     const a = addStdBug(l).bug_id as string;

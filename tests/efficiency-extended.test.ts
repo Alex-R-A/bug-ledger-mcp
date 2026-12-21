@@ -93,12 +93,13 @@ describe("move_item_across_ledgers avoids redundant work", () => {
     const payload = JSON.stringify({ programme: "x".repeat(30_000) });
     for (const leaf of leaves) db.prepare("UPDATE list_items SET data_json=? WHERE id=?").run(payload, leaf);
     addAttachment(db, { ledger_id: a, item_id: leaves[0], actor_id: "fixture", name: "proof", content: "valuable evidence" });
-    const traversalOrder = (db.prepare("SELECT id FROM list_items WHERE list_id=?").all(child) as { id: string }[]).map(row => row.id);
+    // Index order by creation time deliberately disagrees with list order.
+    db.prepare("UPDATE list_items SET created_at='2000-01-01T00:00:00.000Z' WHERE id=?").run(leaves[1]);
     const args = request(root.item_id, source, target), queries = trace(); moveTask(db, args); queries.restore();
     expect(queries.reads.filter(row => row.sql.startsWith("SELECT i.*, l.ledger_id") && leaves.includes(row.params[0] as string))).toHaveLength(0);
     const events = db.prepare("SELECT event_type,ledger_id,list_id,subject_kind,subject_id,old_value_json,new_value_json FROM work_events WHERE actor_id='mover' ORDER BY id").all() as Record<string, string>[];
     expect(events.map(row => [row.subject_kind, row.subject_id, row.event_type, row.ledger_id])).toEqual([
-      ...[root.item_id, ...traversalOrder].flatMap(id => [["item", id, "moved_out", a], ["item", id, "moved_in", b]]),
+      ...[root.item_id, ...leaves].flatMap(id => [["item", id, "moved_out", a], ["item", id, "moved_in", b]]),
       ["list", child, "moved_out", a], ["list", child, "moved_in", b],
     ]);
     for (const event of events.filter(row => row.subject_id !== root.item_id)) {

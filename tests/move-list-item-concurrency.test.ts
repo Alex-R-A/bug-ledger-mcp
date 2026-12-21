@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { openDb, SCHEMA_VERSION, type Db } from "../src/db.js";
-import { addListItem, createLedger, createList, getListItem, listItems, moveListItem } from "../src/ops.js";
+import { addListItem, assignLists, createLedger, createList, getListItem, listItems, listWorkHistory, moveListItem, removeList } from "../src/ops.js";
 
 let work: string, database: string, db: Db, second: Db, client: Client | undefined;
 let ledgerId: string, source: string, firstTarget: string, secondTarget: string, task: string;
@@ -103,13 +103,44 @@ describe("revision-guarded list-item moves", () => {
     const child = nested.child_list_id!;
     const leaf = addListItem(db, { list_id: child, content: "nested leaf", actor_id: "fixture", tags: ["keep"], data: { payload: [1, 2] } }).item_id;
     const beforeLeaf = getListItem(db, { item_id: leaf }).item;
-    const beforeChild = db.prepare("SELECT * FROM lists WHERE id=?").get(child);
+    const beforeChild = db.prepare("SELECT * FROM lists WHERE id=?").get(child) as { revision: number };
     expect(moveListItem(second, observed(second, nested.item_id, firstTarget))).toEqual({ moved: true, list_id: firstTarget });
     expect(getListItem(db, { item_id: nested.item_id }).item).toMatchObject({ list_id: firstTarget, child_list_id: child });
     expect(getListItem(db, { item_id: leaf }).item).toEqual(beforeLeaf);
-    expect(db.prepare("SELECT * FROM lists WHERE id=?").get(child)).toEqual(beforeChild);
+    expect(db.prepare("SELECT * FROM lists WHERE id=?").get(child)).toEqual({ ...beforeChild, revision: beforeChild.revision + 1 });
     expect(listItems(db, { list_id: firstTarget }).items.map(item => item.item_id)).toEqual([nested.item_id]);
     expect(listItems(db, { list_id: source }).items.map(item => item.item_id)).toEqual([task]);
+  });
+
+  it("invalidates a grandchild observation even after a round trip", () => {
+    const actor_id = "fixture";
+    const parent = addListItem(db, { list_id: source, kind: "list", content: "parent", actor_id });
+    const list_id = addListItem(db, { list_id: parent.child_list_id!, kind: "list", content: "child", actor_id }).child_list_id!;
+    const owner = { ledger_id: ledgerId, list_revision: listItems(db, { list_id }).list.revision };
+    expect(moveListItem(second, observed(second, parent.item_id, source)).moved).toBe(false);
+    expect(listItems(db, { list_id }).list.revision).toBe(owner.list_revision);
+    for (const target of [firstTarget, source]) moveListItem(second, observed(second, parent.item_id, target));
+    expect(listItems(db, { list_id }).list.revision).toBe(owner.list_revision + 2);
+    const conflict = expect.objectContaining({ code: "REVISION_CONFLICT" });
+    expect(() => assignLists(db, { list_ids: [list_id], assigned_to: actor_id, actor_id, expected_lists: [{ list_id, ...owner }] })).toThrowError(conflict);
+    expect(() => removeList(db, { list_id, actor_id, expected_owner: { ...owner, parent_list_id: parent.child_list_id } })).toThrowError(conflict);
+  });
+
+  it("pages moves once from either participating list, including a self-reference", () => {
+    moveListItem(second, observed(second));
+    db.prepare("UPDATE work_events SET related_list_id=list_id WHERE list_id=? AND subject_kind='list'").run(source);
+    for (const list_id of [source, firstTarget]) {
+      const full = listWorkHistory(db, { ledger_id: ledgerId }).events.filter(e => [e.list_id, e.related_list_id].includes(list_id));
+      const ids: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const page = listWorkHistory(db, { ledger_id: ledgerId, list_id, limit: 1, cursor });
+        ids.push(...page.events.map(e => e.event_id));
+        cursor = page.next_cursor ?? undefined;
+      } while (cursor && ids.length <= full.length);
+      expect(ids).toEqual(full.map(e => e.event_id));
+      expect(full.at(-1)?.event_type).toBe("moved");
+    }
   });
 
   it.each(["expected_source_revision", "expected_target_revision"] as const)("rejects invalid %s without writes", field => {

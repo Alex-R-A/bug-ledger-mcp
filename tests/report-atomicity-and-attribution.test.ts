@@ -47,15 +47,14 @@ function resolveArgs(actor_id: string, expected_revision: number) {
 }
 
 describe("report transaction covers database-dependent response construction", () => {
-  it.each(["hint-page", "hint-total", "new-public-id", "hint-public-id"])("rolls back an inserted report when %s fails, then safely accepts a complete retry", site => {
+  it.each(["hint-page-and-total", "new-public-id", "hint-public-id"])("rolls back an inserted report when %s fails, then safely accepts a complete retry", site => {
     reportBug(db, reportArgs()); const before = state();
     const prepare = db.prepare.bind(db); let matchingIdReads = 0, injections = 0;
     const spy = vi.spyOn(db, "prepare").mockImplementation(sql => {
-      const hintPage = /SELECT DISTINCT b\.seq, b\.title/.test(sql);
-      const hintTotal = /SELECT COUNT\(\*\) AS c FROM \(\s+SELECT DISTINCT b\.seq/.test(sql);
+      const hints = sql.includes("ledger_absolute_location") && sql.includes("COUNT(*) FROM matches");
       const publicId = sql === "SELECT public_id FROM bugs WHERE ledger_id=? AND seq=?";
       if (publicId) matchingIdReads++;
-      if ((site === "hint-page" && hintPage) || (site === "hint-total" && hintTotal)
+      if ((site === "hint-page-and-total" && hints)
         || (site === "new-public-id" && publicId && matchingIdReads === 1)
         || (site === "hint-public-id" && publicId && matchingIdReads === 2)) {
         injections++; expect(db.inTransaction).toBe(true);
@@ -82,7 +81,7 @@ describe("report transaction covers database-dependent response construction", (
       return prepare(sql);
     });
     const result = reportBug(db, reportArgs()); spy.mockRestore();
-    expect(responseReads).toBeGreaterThanOrEqual(4); expect(result.bug_id).toBe("B-ATOMIC-002");
+    expect(responseReads).toBe(3); expect(result.bug_id).toBe("B-ATOMIC-002");
     expect(result.existing_bugs_on_same_file).toEqual([{ bug_id: "B-ATOMIC-001", title: reportArgs().title, verdict: "confirmed", resolution: "open" }]);
     expect(db.inTransaction).toBe(false);
   });
@@ -150,7 +149,7 @@ import {existsSync,rmSync} from "node:fs";
 const require=createRequire(import.meta.url), Database=require(${JSON.stringify(require.resolve("better-sqlite3"))});
 const original=Database.prototype.prepare, marker=${JSON.stringify(marker)};
 Database.prototype.prepare=function(sql) {
-  if (/SELECT DISTINCT b\\.seq, b\\.title/.test(sql) && existsSync(marker)) {
+  if (sql.includes("ledger_absolute_location") && sql.includes("COUNT(*) FROM matches") && existsSync(marker)) {
     rmSync(marker);
     throw new Database.SqliteError("controlled response-read failure","SQLITE_BUSY");
   }

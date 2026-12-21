@@ -423,6 +423,9 @@ describe("append-only follow-ups across two MCP sessions", () => {
       db.prepare("UPDATE ledger_record_notes SET created_at=? WHERE id=?").run("2020-01-01T00:00:00.000Z", old.note_id);
       const { note_id, created_at } = await call<Receipt>(other, append, { ...owner, ...note, request_id: "latest" });
       const recent = { ...scope, noted_since: created_at };
+      expect(await call(worker, search, { ...scope, noted_since: "9999-12-31T23:59:59-01:00" })).toMatchObject({ [key]: [] });
+      expect(await call(worker, search, { ...scope, noted_since: "0000-01-01T00:00:00+01:00" }))
+        .toMatchObject({ [key]: [{ matching_note_id: note_id }] });
       expect(await call(worker, search, recent)).toMatchObject({ [key]: [{ ...parent, matching_note_id: note_id }] });
       expect(await call(worker, search, { ...recent, note_query: "OLDER" })).toMatchObject({ [key]: [] });
       expect(await call(worker, search, { ...recent, note_query: "staged" })).toMatchObject({ [key]: [{ matching_note_id: note_id }] });

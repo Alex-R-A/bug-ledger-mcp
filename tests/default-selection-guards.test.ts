@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { assertSafeDefaultSelection, openDb, SCHEMA_VERSION } from "../src/db.js";
+import { assertSafeDefaultSelection, canonicalDbPath, defaultDbPath, openDb, SCHEMA_VERSION } from "../src/db.js";
 import { copyUpgradeDb } from "../src/upgrade.js";
 
 let home: string, directory: string;
@@ -19,6 +19,27 @@ function marker(name: string): string {
 }
 
 describe("version-independent default database selection", () => {
+  it("refuses new paths inside replaceable output, including symlinked directories", () => {
+    const output = resolve("dist");
+    symlinkSync(output, join(home, "alias"), "dir");
+    for (const root of [output, join(home, "alias")]) {
+      expect(() => canonicalDbPath(join(root, "nested", "ledger"))).toThrow("outside this package");
+    }
+    expect(canonicalDbPath(join(home, "dist", "ledger"))).toBe(join(realpathSync(home), "dist", "ledger"));
+  });
+  it.each(["ledger.db", `ledger-v${SCHEMA_VERSION}-current-20261220.db`])("prevents an implicit one-shot database beside %s", name => {
+    mkdirSync(directory);
+    const selected = join(directory, name);
+    openDb(selected).close();
+    expect(() => defaultDbPath()).toThrow("LEDGER_DB explicitly");
+    const call = (env: NodeJS.ProcessEnv) => spawnSync(process.execPath, ["scripts/mcp-call.mjs", "server_info", "{}"],
+      { encoding: "utf8", env, timeout: 15000 });
+    expect(call(process.env).status).not.toBe(0);
+    expect(existsSync(join(directory, currentName))).toBe(false);
+    const explicit = call({ ...process.env, LEDGER_DB: selected });
+    expect(explicit.status, explicit.stderr).toBe(0);
+    expect(JSON.parse(explicit.stdout).db_path).toBe(realpathSync(selected));
+  });
   it("allows first initialization without creating a directory", () => {
     expect(assertSafeDefaultSelection()).toEqual({ initialize: true }); expect(existsSync(directory)).toBe(false);
   });

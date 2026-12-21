@@ -1,5 +1,6 @@
 import { unshadowedRowid, type Db } from "./db.js";
 import type { Statement } from "better-sqlite3";
+import { visit } from "jsonc-parser";
 import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, nextBugSeq, publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
 import { captureTreeState, trackedFiles } from "./git.js";
 import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
@@ -538,7 +539,7 @@ export function isActionableBug(bug: Pick<BugRow, "resolution" | "verdict" | "du
 }
 
 function requireKnownResolutions(db: Db, scope: { ledger_id?: string; project_key?: string; ledger_ids?: string[] | null }): void {
-  const where = ["(b.resolution IS NULL OR typeof(b.resolution)<>'text' OR b.resolution COLLATE BINARY NOT IN ('open','fixed','already_fixed','wont_fix'))"];
+  const where: string[] = [];
   const params: string[] = [];
   if (scope.ledger_id !== undefined) { where.push("b.ledger_id=?"); params.push(scope.ledger_id); }
   if (scope.project_key !== undefined) { where.push("l.project_key COLLATE BINARY=?"); params.push(scope.project_key); }
@@ -546,14 +547,19 @@ function requireKnownResolutions(db: Db, scope: { ledger_id?: string; project_ke
     where.push(`b.ledger_id IN (${scope.ledger_ids.map(() => "?").join(",")})`);
     params.push(...scope.ledger_ids);
   }
-  const bad = db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.resolution FROM bugs b
-    JOIN ledgers l ON l.id=b.ledger_id WHERE ${where.join(" AND ")} LIMIT 1`).get(...params) as
+  const scoped = `FROM bugs b JOIN ledgers l ON l.id=b.ledger_id WHERE ${where.join(" AND ") || "1"}`;
+  const bad = db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.resolution ${scoped}
+    AND (b.resolution IS NULL OR typeof(b.resolution)<>'text' OR b.resolution COLLATE BINARY NOT IN ('open','fixed','already_fixed','wont_fix')) LIMIT 1`).get(...params) as
     { ledger_id: string; seq: number; public_id: string | null; resolution: unknown } | undefined;
   if (bad) throw new LedgerError("A bug has an unrecognized stored resolution. Inspect it before counting or closing work.", {
     code: "INVALID_STORED_DATA", field: "resolution", retry: "manual_decision",
     extra: { ledger_id: bad.ledger_id, bug_id: bad.public_id ?? formatBugId(bad.seq),
       resolution: typeof bad.resolution === "string" ? bad.resolution : null },
   });
+  // Excluding a duplicate from open work is safe only if it reaches a real root.
+  const resolve = makeCanonicalResolver(db);
+  for (const target of db.prepare(`SELECT b.duplicate_of_uid ${scoped} AND b.duplicate_of_uid IS NOT NULL`)
+    .pluck().iterate(...params) as Iterable<string>) resolve(target);
 }
 
 // ---------- ledger_detail ----------
@@ -1021,20 +1027,18 @@ export function addBug(db: Db, args: AddBugArgs, internal?: InternalBugReceipt):
     // resolution shown so a finder about to re-report a refuted claim sees it.
     // Capped: a hotspot file in a large ledger must not inflate every report
     // response; the total tells the finder how much the list omits.
-    // Page and count separately so a hotspot file with many prior bugs does not materialize
-    // every match on each report: LIMIT fetches only the shown rows, COUNT(DISTINCT) the total.
+    // Match each location once. Keep only sequence numbers until the capped title lookup.
     const hint = db.prepare(`
-      SELECT DISTINCT b.seq, b.title, b.verdict, b.resolution, b.duplicate_of_uid FROM bugs b
-      JOIN bug_locations l ON l.ledger_id = b.ledger_id AND l.bug_seq = b.seq
-      WHERE b.ledger_id = ? AND ledger_absolute_location(?,l.path) = ? AND b.seq != ? ORDER BY b.seq LIMIT ?
-    `).all(ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq, SAME_FILE_HINT_CAP) as Pick<BugRow, "seq" | "title" | "verdict" | "resolution" | "duplicate_of_uid">[];
-    const hintTotal = (db.prepare(`
-      SELECT COUNT(*) AS c FROM (
+      WITH matches AS MATERIALIZED (
         SELECT DISTINCT b.seq FROM bugs b
         JOIN bug_locations l ON l.ledger_id = b.ledger_id AND l.bug_seq = b.seq
         WHERE b.ledger_id = ? AND ledger_absolute_location(?,l.path) = ? AND b.seq != ?
       )
-    `).get(ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq) as { c: number }).c;
+      SELECT b.seq,b.title,b.verdict,b.resolution,b.duplicate_of_uid,(SELECT COUNT(*) FROM matches) AS total
+      FROM (SELECT seq FROM matches ORDER BY seq LIMIT ?) m JOIN bugs b ON b.ledger_id=? AND b.seq=m.seq ORDER BY b.seq
+    `).all(ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq, SAME_FILE_HINT_CAP, ledger.id) as
+      (Pick<BugRow, "seq" | "title" | "verdict" | "resolution" | "duplicate_of_uid"> & { total: number })[];
+    const hintTotal = hint[0]?.total ?? 0;
 
     const reportedId = publicBugId(db, ledger.id, seq);
     const hints: AddedBugResult["existing_bugs_on_same_file"] = [];
@@ -1174,7 +1178,10 @@ export function listBugs(db: Db, args: ListBugsArgs) {
     // remains a JavaScript residual because SQLite LOWER only folds ASCII.
     const where: string[] = ["ledger_id = ?"];
     const whereParams: (string | number)[] = [ledger.id];
-    if (actionableOnly) where.push("resolution = 'open' AND verdict != 'refuted' AND duplicate_of_uid IS NULL");
+    if (actionableOnly) {
+      requireKnownResolutions(db, { ledger_id: ledger.id });
+      where.push("resolution = 'open' AND verdict != 'refuted' AND duplicate_of_uid IS NULL");
+    }
     if (severity) { where.push("severity = ?"); whereParams.push(severity); }
     if (confidence) { where.push("confidence = ?"); whereParams.push(confidence); }
     if (verdict) { where.push("verdict = ?"); whereParams.push(verdict); }
@@ -2548,6 +2555,20 @@ function hasScanFingerprints(db: Db): boolean {
   return !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_scan_fingerprints'").get();
 }
 
+function ensureScanFingerprints(db: Db): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS ledger_scan_fingerprints (
+    id INTEGER PRIMARY KEY, ledger_id TEXT NOT NULL, path TEXT NOT NULL,
+    done_at TEXT NOT NULL, done_by TEXT NOT NULL, sha256 TEXT);
+    CREATE INDEX IF NOT EXISTS idx_ledger_scan_fingerprints ON ledger_scan_fingerprints(ledger_id,path,done_at,done_by,id)`);
+}
+
+function scanCompletionReader(db: Db) {
+  if (!hasScanFingerprints(db)) return;
+  return db.prepare<[string, string, string, string], { completion_id: string; sha256: string | null }>(
+    `SELECT CAST(id AS TEXT) AS completion_id,sha256 FROM ledger_scan_fingerprints
+     WHERE ledger_id=? AND path=? AND done_at=? AND done_by=? ORDER BY id DESC LIMIT 2`);
+}
+
 export function assignFiles(db: Db, args: {
   ledger_id: string; paths: string[]; actor_id: string; assigned_to: string | null;
   expected_assigned_to?: string | null; request_id?: string;
@@ -2646,10 +2667,7 @@ export function markFilesScanned(db: Db, args: {
     const cur = db.prepare("SELECT done_at,assigned_to FROM scan_targets WHERE ledger_id = ? AND path = ?");
     let saveHash: Statement | undefined;
     if (hashes.size || hasScanFingerprints(db)) {
-      if (hashes.size) db.exec(`CREATE TABLE IF NOT EXISTS ledger_scan_fingerprints (
-        id INTEGER PRIMARY KEY, ledger_id TEXT NOT NULL, path TEXT NOT NULL,
-        done_at TEXT NOT NULL, done_by TEXT NOT NULL, sha256 TEXT);
-        CREATE INDEX IF NOT EXISTS idx_ledger_scan_fingerprints ON ledger_scan_fingerprints(ledger_id,path,done_at,done_by,id)`);
+      if (hashes.size) ensureScanFingerprints(db);
       // A reset and an unverified rescan can have the same actor and millisecond.
       // In that case append an unknown baseline so the first hash cannot leak forward.
       saveHash = db.prepare(`INSERT INTO ledger_scan_fingerprints(ledger_id,path,done_at,done_by,sha256)
@@ -2696,7 +2714,7 @@ export function markFilesScanned(db: Db, args: {
 
 export function resetScanFiles(db: Db, args: {
   ledger_id: string; paths: string[]; actor_id?: string; request_id?: string;
-  expected_completions?: { path: string; done_at: string; done_by: string }[];
+  expected_completions?: { path: string; done_at: string; done_by: string; completion_id?: string }[];
 }) {
   requireNonEmptyPaths(args.paths);
   if (args.request_id !== undefined) requireWorkActor(args.actor_id ?? "");
@@ -2716,16 +2734,28 @@ export function resetScanFiles(db: Db, args: {
       "UPDATE scan_targets SET done_at = NULL, done_by = NULL, assigned_to = NULL WHERE ledger_id = ? AND path = ? AND done_at IS NOT NULL",
     );
     const expected = scanExpectations(rels, args.expected_completions, "expected_completions");
-    const read = expected && db.prepare("SELECT done_at,done_by FROM scan_targets WHERE ledger_id=? AND path=?");
+    const read = db.prepare("SELECT done_at,done_by FROM scan_targets WHERE ledger_id=? AND path=?");
+    const history = scanCompletionReader(db);
+    let remember: Statement | undefined;
     for (const rel of rels) {
-      if (read) {
-        const current = read.get(ledger.id, rel) as { done_at: string | null; done_by: string | null } | undefined;
-        const original = expected!.get(rel)!;
-        if (!current || current.done_at !== original.done_at || current.done_by !== original.done_by) {
-          throw new LedgerError("The scan completion changed. Refresh list_files before resetting the batch.", {
-            code: "COMPLETION_CHANGED", field: "expected_completions", retry: "after_refresh", extra: { path: rel },
-          });
+      const current = read.get(ledger.id, rel) as { done_at: string | null; done_by: string | null } | undefined;
+      const saved = current?.done_at != null && current.done_by != null
+        ? history?.all(ledger.id, rel, current.done_at, current.done_by) ?? [] : [];
+      const original = expected?.get(rel);
+      if (original && (!current || current.done_at !== original.done_at || current.done_by !== original.done_by
+        || (original.completion_id === undefined ? saved.length > 1 : original.completion_id !== saved[0]?.completion_id))) {
+        throw new LedgerError("The scan completion changed. Refresh list_files and copy completion_id when present.", {
+          code: "COMPLETION_CHANGED", field: "expected_completions", retry: "after_refresh", extra: { path: rel },
+        });
+      }
+      // Remember even an unhashed completion before clearing it. A later
+      // identical actor/time tuple will then receive a distinct receipt.
+      if (current?.done_at != null && current.done_by != null && !saved.length) {
+        if (!remember) {
+          ensureScanFingerprints(db);
+          remember = db.prepare("INSERT INTO ledger_scan_fingerprints(ledger_id,path,done_at,done_by) VALUES(?,?,?,?)");
         }
+        remember.run(ledger.id, rel, current.done_at, current.done_by);
       }
       reset += stmt.run(ledger.id, rel).changes;
     }
@@ -2806,22 +2836,25 @@ export function listScanTargets(db: Db, args: {
       ? encodeScanCursor({ version: 1, ledger_id: ledger.id, scope, after_path: page[page.length - 1].path, fingerprint })
       : null;
 
-    const baseline = args.check_files && hasScanFingerprints(db) ? db.prepare(`SELECT sha256 FROM ledger_scan_fingerprints
-      WHERE ledger_id=? AND path=? AND done_at=? AND done_by=? ORDER BY id DESC LIMIT 1`).pluck() : undefined;
+    const baseline = scanCompletionReader(db);
     return {
       repo: ledger.repo_path,
       total,
       returned: page.length,
       next_cursor: nextCursor,
       counts: { total: counts.total, done: counts.done, remaining: counts.total - counts.done },
-      files: page.map((r) => ({
-        path: r.path,
-        done: r.done_at != null,
-        done_at: r.done_at,
-        done_by: r.done_by,
-        assigned_to: r.assigned_to,
-        ...(args.check_files ? { scanned_file_sha256: (baseline?.get(ledger.id, r.path, r.done_at, r.done_by) ?? null) as string | null } : {}),
-      })),
+      files: page.map((r) => {
+        const saved = r.done_at != null && r.done_by != null ? baseline?.get(ledger.id, r.path, r.done_at, r.done_by) : undefined;
+        return {
+          path: r.path,
+          done: r.done_at != null,
+          done_at: r.done_at,
+          done_by: r.done_by,
+          assigned_to: r.assigned_to,
+          ...(saved && { completion_id: saved.completion_id }),
+          ...(args.check_files ? { scanned_file_sha256: saved?.sha256 ?? null } : {}),
+        };
+      }),
     };
   });
   // Current-file I/O is page-local and outside the SQLite snapshot.
@@ -2943,6 +2976,52 @@ function requireItemOwner(db: Db, item: WorkItemRow & { ledger_id: string }, exp
     code: "REVISION_CONFLICT", field, retry: "after_refresh",
     extra: { current_revision: actual, expected_revision: expected.list_revision, current_list_id: item.list_id },
   });
+}
+
+// SQLite can return replacement characters for invalid TEXT and JSON.parse
+// keeps only the last value of a repeated key. Check the original bytes before
+// a snapshot becomes the only surviving copy. Omitted fields means removal.
+export function requireWorkHistory(db: Db, table: "lists" | "list_items", id: string, fields?: string[]): void {
+  const known = table === "lists"
+    ? ["id","ledger_id","name","data_json","assigned_to","created_by","parent_item_id","created_at","revision"]
+    : ["id","list_id","kind","content","data_json","position","status","resolution_json","assigned_to",
+      "created_by","created_at","completed_by","completed_at","child_list_id","tags"];
+  const columns = fields ?? (db.pragma(`table_xinfo(${table})`) as { name: string; hidden: number }[])
+    .filter(c => c.hidden === 0).map(c => c.name);
+  const projection = columns.map(name => {
+    const col = `"${name.replaceAll('"', '""')}"`;
+    return `typeof(${col}),CASE WHEN typeof(${col})='text' THEN CAST(${col} AS BLOB) ELSE ${col} END`;
+  });
+  const values = db.prepare(`SELECT ${projection.join(",")} FROM ${table} WHERE id=?`).raw().get(id) as unknown[];
+  const decoder = new TextDecoder((db.pragma("encoding", { simple: true }) as string).toLowerCase(), { fatal: true, ignoreBOM: true });
+  for (const [i, name] of columns.entries()) {
+    const type = values[2*i], value = values[2*i+1];
+    if (type === "null") continue;
+    const reject = (reason: string): never => {
+      throw new LedgerError(`Cannot preserve ${table}.${name} in work history. ${reason}`, {
+        code: "INVALID_STORED_DATA", field: name, retry: "manual_decision", extra: { table, id },
+      });
+    };
+    if (!known.includes(name)) reject("An additional stored column has a value.");
+    // recordWorkEvent already checks numeric precision, including fractional positions.
+    if ((name === "position" || name === "revision") && typeof value === "number") continue;
+    if (type !== "text" || !Buffer.isBuffer(value)) reject("Expected text.");
+    let text: string;
+    try { text = decoder.decode(value as Buffer); }
+    catch { return reject("Invalid text encoding."); }
+    if (name === "data_json" || name === "resolution_json") {
+      const objects: Set<string>[] = [];
+      visit(text, {
+        onObjectBegin() { objects.push(new Set()); },
+        onObjectProperty(key) {
+          const keys = objects.at(-1)!;
+          if (keys.has(key)) reject("Repeated JSON object key.");
+          keys.add(key);
+        },
+        onObjectEnd() { objects.pop(); },
+      });
+    }
+  }
 }
 
 function listSnapshot(row: WorkListRow, includeData = true) {
@@ -3294,8 +3373,8 @@ function subtreeDepthAndIds(db: Db, rootListId: string): { depth: number; ids: S
   return { depth, ids };
 }
 
-function assertValidListMove(db: Db, item: WorkItemRow, targetListId: string): void {
-  if (item.child_list_id === null) return;
+function validateListMove(db: Db, item: WorkItemRow, targetListId: string): Set<string> {
+  if (item.child_list_id === null) return new Set();
   const subtree = subtreeDepthAndIds(db, item.child_list_id);
   if (subtree.ids.has(targetListId)) {
     throw new LedgerError("A nested list cannot be moved into itself or one of its descendants.", { code: "LIST_CYCLE" });
@@ -3303,6 +3382,7 @@ function assertValidListMove(db: Db, item: WorkItemRow, targetListId: string): v
   if (listDepth(db, targetListId) + subtree.depth > MAX_LIST_DEPTH) {
     throw new LedgerError(`List nesting cannot exceed ${MAX_LIST_DEPTH} levels.`, { code: "LIST_DEPTH_EXCEEDED" });
   }
+  return subtree.ids;
 }
 
 function listNameTaken(name:string,ledgerId:string):LedgerError{
@@ -3458,7 +3538,7 @@ export function moveListItem(db: Db, args: {
         });
       }
     }
-    assertValidListMove(db,item,target.id);
+    const descendants = validateListMove(db,item,target.id);
     const sourceOrder = itemOrder(db,item.list_id);
     const originalSourceIds = sourceOrder.ids;
     const sourceIds = originalSourceIds.filter(id => id !== item.id);
@@ -3473,7 +3553,7 @@ export function moveListItem(db: Db, args: {
     const before = itemSnapshot(item);
     if (target.id !== item.list_id) renumberItems(db,item.list_id,sourceIds,sourceOrder.positions);
     renumberItems(db,target.id,targetIds,targetOrder.positions);
-    bumpListsAndAncestors(db,new Set([item.list_id,target.id]));
+    bumpListsAndAncestors(db, item.list_id === target.id ? [target.id] : [item.list_id,target.id,...descendants]);
     const after = itemSnapshot(getWorkItem(db,item.id));
     recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:target.id,subject_kind:"item",subject_id:item.id,
       related_list_id:item.list_id===target.id?null:item.list_id,actor_id:args.actor_id,event_type:"moved",old_value:before,new_value:after});
@@ -3500,6 +3580,8 @@ export function removeListItem(db: Db, args: { item_id: string; actor_id: string
     if (item.child_list_id !== null && (db.prepare("SELECT COUNT(*) AS c FROM list_items WHERE list_id=?").get(item.child_list_id) as {c:number}).c > 0) {
       throw new LedgerError("Cannot remove a non-empty nested list.", { code: "LIST_NOT_EMPTY", field: "item_id" });
     }
+    requireWorkHistory(db, "list_items", item.id);
+    if (item.child_list_id !== null) requireWorkHistory(db, "lists", item.child_list_id);
     const at=nowIso();
     recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:item.id,
       actor_id:args.actor_id,event_type:"removed",old_value:itemSnapshot(item),at});
@@ -3546,6 +3628,8 @@ export function removeList(db: Db,args:{list_id:string;actor_id:string;expected_
     if ((db.prepare("SELECT COUNT(*) AS c FROM list_items WHERE list_id=?").get(list.id) as {c:number}).c>0) {
       throw new LedgerError("Cannot remove a non-empty list. Remove its items first.", { code: "LIST_NOT_EMPTY", field: "list_id" });
     }
+    requireWorkHistory(db, "lists", list.id);
+    if (parentItem !== null) requireWorkHistory(db, "list_items", parentItem.id);
     const at=nowIso();
     recordWorkEvent(db,{ledger_id:list.ledger_id,list_id:list.id,subject_kind:"list",subject_id:list.id,
       actor_id:args.actor_id,event_type:"removed",old_value:listSnapshot(list),at});
@@ -3573,6 +3657,7 @@ export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: s
     if (item.kind !== "task") throw new LedgerError("Only task items can be completed.", { code:"ITEM_NOT_TASK",field:"item_ids" });
     if (item.status === "done") { already++; continue; }
     requireItemEvidence(db, item, expectations?.get(id), "expected_items");
+    requireWorkHistory(db, "list_items", id, ["status","resolution_json","completed_by","completed_at"]);
     const at = nowIso();
     db.prepare("UPDATE list_items SET status='done',resolution_json=?,completed_by=?,completed_at=? WHERE id=?").run(resolution,args.actor_id,at,id);
     recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,
@@ -3589,6 +3674,7 @@ export function reopenListItems(db: Db, args: { item_ids: string[]; actor_id: st
   let reopened = 0; const changedLists=new Set<string>(); immediateTx(db, () => { for (const id of ids) {
     const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
     if (item.kind !== "task") throw new LedgerError("Only task items can be reopened.", { code:"ITEM_NOT_TASK",field:"item_ids" });
+    if (item.status === "done") requireWorkHistory(db, "list_items", id, ["status","resolution_json","completed_by","completed_at"]);
     const at = nowIso();
     const changed = db.prepare("UPDATE list_items SET status='pending',resolution_json=NULL,completed_by=NULL,completed_at=NULL WHERE id=? AND status='done'").run(id).changes;
     if (changed) {
@@ -3610,6 +3696,7 @@ export function assignListItems(db: Db, args: { item_ids: string[]; assigned_to:
     const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
     if (item.kind !== "task") throw new LedgerError("Assign the child list itself with assign_lists; list-link items are structural.", { code:"ITEM_NOT_TASK",field:"item_ids" });
     const next=args.assigned_to?.trim() ?? null; if(item.assigned_to===next) continue;
+    requireWorkHistory(db, "list_items", id, ["assigned_to"]);
     db.prepare("UPDATE list_items SET assigned_to=? WHERE id=?").run(next,id); assigned++;
     recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,
       actor_id:args.actor_id,event_type:"assigned",old_value:itemSnapshot(item),new_value:itemSnapshot(getWorkItem(db,id))});
@@ -3648,6 +3735,7 @@ export function assignLists(db:Db,args:{list_ids:string[];assigned_to:string|nul
     });
     requireOpenLedger(db,list.ledger_id,{});
     if(list.assigned_to===next)continue;
+    requireWorkHistory(db, "lists", id, ["assigned_to"]);
     if(!Number.isSafeInteger(list.revision)||list.revision>=Number.MAX_SAFE_INTEGER) {
       throw new LedgerError("List revision is exhausted.", {code:"REVISION_EXHAUSTED"});
     }
@@ -3682,15 +3770,20 @@ export function listLists(db: Db, args: { ledger_id: string; limit?:number; curs
       throw new LedgerError("Invalid list_lists cursor. Restart without a cursor.",{code:"INVALID_CURSOR",field:"cursor",retry:"after_refresh"});
     }
   }
-  const { fingerprint, total }=metadataFingerprint(db.prepare("SELECT created_at,id FROM lists WHERE ledger_id=? ORDER BY created_at,id")
+  const order = `${CREATED_AT_INSTANT},${CREATED_AT_FALLBACK},id`;
+  const { fingerprint, total }=metadataFingerprint(db.prepare(`SELECT created_at,id FROM lists WHERE ledger_id=? ORDER BY ${order}`)
     .raw().iterate(ledger.id) as IterableIterator<unknown[]>);
   if(previousFingerprint!==undefined&&previousFingerprint!==fingerprint)throw new LedgerError("The matching lists changed. Restart without a cursor.",
     {code:"CURSOR_STALE",field:"cursor",retry:"after_refresh"});
   const params:unknown[]=[ledger.id]; let after="";
-  if(afterCreated!==undefined){after=" AND (l.created_at>? OR (l.created_at=? AND l.id>?))";params.push(afterCreated,afterCreated,afterId);}
+  if (afterCreated !== undefined) {
+    const instant = timestampSortKey(afterCreated);
+    after = ` AND (${order})>(?,?,?)`;
+    params.push(instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? afterCreated : "", afterId);
+  }
   params.push(limit+1);
   const rows = db.prepare(`SELECT ${includeData ? "l.*" : WORK_LIST_WITHOUT_DATA} FROM lists l
-    WHERE l.ledger_id=?${after} ORDER BY l.created_at,l.id LIMIT ?`).all(...params) as WorkListRow[];
+    WHERE l.ledger_id=?${after} ORDER BY ${order} LIMIT ?`).all(...params) as WorkListRow[];
   const counts=taskCountsByLedger(db,ledger.id);
   const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
   return {total,returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:JSON.stringify([last.created_at,last.id]),fingerprint}):null,
@@ -3948,8 +4041,18 @@ export function listWorkHistory(db: Db, args: {
     const current = db.prepare("SELECT 1 FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=? AND l.ledger_id=?").get(args.item_id,args.ledger_id);
     if (!historical && !current) throw new LedgerError("The item has no current or historical membership in this ledger.",{code:"ITEM_NOT_FOUND",field:"item_id"});
   } else { where.push("ledger_id=?"); params.push(args.ledger_id); }
-  if(args.list_id !== undefined){where.push("(list_id=? OR related_list_id=?)");params.push(args.list_id,args.list_id);}if(args.item_id !== undefined){where.push("subject_kind='item' AND subject_id=?");params.push(args.item_id);}
-  const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);params.push(limit+1);
+  const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);
+  if (args.list_id !== undefined && args.item_id === undefined) {
+    // Both indexes supply event IDs in order. UNION counts a self-link only once.
+    const prefix = where.join(" AND ");
+    where.splice(0, where.length, `id IN (SELECT id FROM work_events WHERE ${prefix} AND list_id=?
+      UNION SELECT id FROM work_events WHERE ${prefix} AND related_list_id=? ORDER BY id LIMIT ?)`);
+    params.push(args.list_id, ...params, args.list_id, limit+1);
+  } else if (args.item_id !== undefined) {
+    if (args.list_id !== undefined) { where.push("(list_id=? OR related_list_id=?)"); params.push(args.list_id,args.list_id); }
+    where.push("subject_kind='item' AND subject_id=?"); params.push(args.item_id);
+  }
+  params.push(limit+1);
   const values = args.include_values === false ? "" : ",old_value_json,new_value_json";
   const rows=db.prepare(`SELECT id,ledger_id,list_id,related_list_id,subject_kind,subject_id,actor_id,event_type,created_at${values}
     FROM work_events WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`).safeIntegers(true).all(...params) as {id:bigint;ledger_id:string;list_id:string|null;related_list_id:string|null;subject_kind:string;subject_id:string;actor_id:string;event_type:string;old_value_json:string|null;new_value_json:string|null;created_at:string}[];
@@ -4725,10 +4828,19 @@ const CHANGE_OF_FIELD: Record<string, typeof BUG_CHANGES[number]> = {
 };
 
 /** What happened to each bug at or after a time, keyed by its current ledger and number. */
-function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
+function bugChangesSince(db: Db, since: string, selected: string[] | null, project: string | undefined): Map<string, BugChange> {
   const found = new Map<string, { kinds: Set<typeof BUG_CHANGES[number]>; latest: number; at: string }>();
-  const millis = (column: string, alias: string) => `ledger_timestamp_millis(${alias}.${column},'${column}',${alias}.ledger_id,${alias}.bug_seq)`;
-  const bound = Date.parse(since);
+  const scope = `b.uid IS NOT NULL
+    ${selected ? `AND b.ledger_id IN (${selected.map(() => "?").join(",")})` : ""}
+    ${project === undefined ? "" : "AND b.ledger_id IN (SELECT id FROM ledgers WHERE project_key COLLATE BINARY=?)"}`;
+  // The bare predicate permits indexed seeks. CASE keeps strict parsing inside
+  // the owner's scope regardless of the optimizer's join and predicate order.
+  const millis = (column: string, alias: string) =>
+    `ledger_timestamp_millis(${alias}.${column},'${column}',b.ledger_id,b.seq)`;
+  const recent = (stamp: string, condition = "1") =>
+    `${scope} AND ${condition} AND CASE WHEN ${scope} AND ${condition} THEN ${stamp} END>=?`;
+  const owners = [...(selected ?? []), ...(project === undefined ? [] : [project])];
+  const bounds = [...owners, ...owners, Date.parse(since)];
   type ChangeRow = { ledger_id: string; seq: number; at: string; millis: number };
   const add = (row: ChangeRow, kind: typeof BUG_CHANGES[number]) => {
     const key = `${row.ledger_id}/${row.seq}`;
@@ -4740,7 +4852,7 @@ function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
   type Row = ChangeRow & { kind: string };
   // Events keep the ledger they happened in, so a moved bug is found by its stable identity.
   for (const row of db.prepare(`SELECT b.ledger_id,b.seq,e.at,e.event_type AS kind,${millis("at", "e")} AS millis
-    FROM bug_events e JOIN bugs b ON b.uid=e.bug_uid WHERE ${millis("at", "e")}>=?`).iterate(bound) as IterableIterator<Row>) {
+    FROM bug_events e JOIN bugs b ON b.uid=e.bug_uid WHERE ${recent(millis("at", "e"))}`).iterate(...bounds) as IterableIterator<Row>) {
     add(row, row.kind as typeof BUG_CHANGES[number]);
   }
   // A normal close writes metadata too. Corrections are forced edits, as are
@@ -4748,8 +4860,9 @@ function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
   const corrected = new Set<string>(), reopened = new Set<string>();
   for (const row of db.prepare(`SELECT e.ledger_id,e.bug_seq AS seq,e.at,e.field AS kind,${millis("at", "e")} AS millis,
       (e.forced OR e.reason=?) AS edited, CASE WHEN e.field='resolution' THEN e.new_value END AS disposition
-    FROM edit_log e WHERE e.field<>'created' AND ${millis("at", "e")}>=? ORDER BY e.${editLogRowid(db)}`)
-    .iterate(RESOLUTION_SUPPLEMENT, bound) as IterableIterator<Row & { edited: number | null; disposition: string | null }>) {
+    FROM edit_log e JOIN bugs b ON b.ledger_id=e.ledger_id AND b.seq=e.bug_seq
+    WHERE ${recent(millis("at", "e"), "e.field<>'created'")} ORDER BY e.${editLogRowid(db)}`)
+    .iterate(RESOLUTION_SUPPLEMENT, ...bounds) as IterableIterator<Row & { edited: number | null; disposition: string | null }>) {
     const key = `${row.ledger_id}/${row.seq}`;
     if (row.kind === "resolution") {
       if (row.disposition === "open") reopened.add(key);
@@ -4760,12 +4873,13 @@ function bugChangesSince(db: Db, since: string): Map<string, BugChange> {
     add(row, CHANGE_OF_FIELD[row.kind] ?? "report_edited");
   }
   for (const row of db.prepare(`SELECT n.ledger_id,n.bug_seq AS seq,n.created_at AS at,${millis("created_at", "n")} AS millis
-    FROM bug_notes n WHERE ${millis("created_at", "n")}>=?`).iterate(bound) as IterableIterator<ChangeRow>) add(row, "note_added");
+    FROM bug_notes n JOIN bugs b ON b.ledger_id=n.ledger_id AND b.seq=n.bug_seq
+    WHERE ${recent(millis("created_at", "n"))}`).iterate(...bounds) as IterableIterator<ChangeRow>) add(row, "note_added");
   // Attachments follow the bug's current ledger and sequence, including legacy ID spellings.
-  for (const row of db.prepare(`SELECT a.ledger_id,ledger_attachment_bug_seq(a.subject_id) AS seq,
-      a.created_at AS at,ledger_timestamp_sort_key(a.created_at) AS millis
-    FROM attachments a WHERE a.subject_kind='bug' AND ledger_timestamp_sort_key(a.created_at)>=?`)
-    .iterate(bound) as IterableIterator<ChangeRow>) add(row, "attachment_added");
+  for (const row of db.prepare(`SELECT b.ledger_id,b.seq,a.created_at AS at,${millis("created_at", "a")} AS millis
+    FROM attachments a JOIN bugs b ON b.ledger_id=a.ledger_id AND b.seq=ledger_attachment_bug_seq(a.subject_id)
+    WHERE ${recent(millis("created_at", "a"), "a.subject_kind='bug'")}`)
+    .iterate(...bounds) as IterableIterator<ChangeRow>) add(row, "attachment_added");
   return new Map([...found].map(([key, { kinds, at }]) => {
     if (!corrected.has(key) && (kinds.has("resolved") || kinds.has("reopened"))) kinds.delete("resolution_edited");
     return [key, { changes: BUG_CHANGES.filter(kind => kinds.has(kind)), last_changed_at: at }];
@@ -4936,7 +5050,8 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
   // A single query and a list share one path: a bug matches when any term occurs.
   const terms = queries ?? (query === undefined ? undefined : [query]);
-  const changes = changedSince === undefined ? undefined : bugChangesSince(db, changedSince);
+  if (args.actionable_only === true) requireKnownResolutions(db, { ledger_ids: selected, project_key: project });
+  const changes = changedSince === undefined ? undefined : bugChangesSince(db, changedSince, selected, project);
   const evidence = args.evidence_after_resolution ? evidenceAfterResolution(db, selected, project) : undefined;
   // Reopening forcibly clears a reference too. The preceding resolution edit
   // distinguishes that from a correction even if timestamps are identical.

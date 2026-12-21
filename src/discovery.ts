@@ -7,7 +7,7 @@ import { formatBugId, LedgerError, MAX_FIELD_CHARS, assertWellFormedText, parseB
 import { ABSOLUTE_LOCATION_SQL, registerLocationPath, toProjectRelative, type LocationInput } from "./locations.js";
 import { resolve } from "node:path";
 import { attachmentMetadataLabel, normalizeAttachmentHash, readAttachmentMetadata, type AttachmentMetadataInput } from "./attachment-metadata.js";
-import { textMatcher } from "./text-search.js";
+import { registerTextContains } from "./text-search.js";
 
 type BugReference = { ledger_id: string; bug_id: string };
 interface DiscoveryBug {
@@ -323,7 +323,7 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
   }
   if (args.query !== undefined) assertWellFormedText(args.query, "query");
   const query = args.query?.toLowerCase();
-  const matchesQuery = query === undefined ? undefined : textMatcher(query);
+  if (query !== undefined) registerTextContains(db);
   const contentHash = args.hash === undefined ? undefined : normalizeAttachmentHash(args.hash, "hash");
   const role = args.role === undefined ? undefined : attachmentMetadataLabel(args.role, "role");
   const language = args.language === undefined ? undefined : attachmentMetadataLabel(args.language, "language");
@@ -373,25 +373,22 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
       ${creator === undefined ? "" : "AND a.created_by COLLATE BINARY=?"}
       ${since === undefined ? "" : "AND ledger_timestamp_millis(a.created_at,'created_at',a.ledger_id,a.id)>=?"}
       ${contentHash === undefined ? "" : "AND a.content_hash=?"}
+      ${query === undefined ? "" : "AND (typeof(a.name)<>'text' OR ledger_text_contains(a.name,?)=1)"}
       ${role === undefined ? "" : "AND CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json,'$.role') END=?"}
       ${language === undefined ? "" : "AND CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json,'$.language') END=?"} ORDER BY a.id`);
     const params = [...selected, ...(subject ? [subject.ledger_id, subject.kind, subject.kind === "bug" ? bugOwnerSeq! : subject.id] : []),
       ...(creator === undefined ? [] : [creator]), ...(since === undefined ? [] : [Date.parse(since)]),
-      ...(contentHash === undefined ? [] : [contentHash]), ...(role === undefined ? [] : [role]), ...(language === undefined ? [] : [language])];
+      ...(contentHash === undefined ? [] : [contentHash]), ...(query === undefined ? [] : [query]),
+      ...(role === undefined ? [] : [role]), ...(language === undefined ? [] : [language])];
     const storedFault = (field: string): never => { throw new LedgerError("Invalid stored attachment metadata.", {
       code: "INVALID_STORED_DATA", field,
     }); };
-    const matchesName = (row: StoredAttachmentMetadata): boolean => {
-      if (query === undefined) return true;
-      if (typeof row.name !== "string") storedFault("name");
-      return matchesQuery!(row.name);
-    };
     const start = decodeCompactCursor(args.cursor, "search_attachments", scope, Number.MAX_SAFE_INTEGER);
     const pageIds: string[] = [];
     const hash = createHash("sha256");
     let total = 0;
     for (const row of rows.iterate(...params) as IterableIterator<StoredAttachmentMetadata>) {
-      if (!matchesName(row)) continue;
+      if (query !== undefined && typeof row.name !== "string") storedFault("name");
       hash.update(JSON.stringify(row)).update("\n");
       if (total >= start && pageIds.length < limit) {
         pageIds.push(row.attachment_id);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -9,6 +9,8 @@ import {
   backfillLegacyProjects, migrateDuplicateEdgesToUid, migrateQueueItemsToParking, openDb, type Db,
 } from "../src/db.js";
 import { searchAttachments } from "../src/discovery.js";
+import { getCompactBugs } from "../src/compact-reads.js";
+import { searchCompactBugs } from "../src/compact-search.js";
 import { moveBug } from "../src/extended-ops.js";
 import { listAttachments, readAttachment } from "../src/ops.js";
 import { copyUpgradeDb } from "../src/upgrade.js";
@@ -64,6 +66,18 @@ describe("legacy bug attachment owners", () => {
     const db = openDb(destination, { initialize: false });
     try {
       const expected = ["A-0", "A-1", "A-2", "A-3"];
+      const references = [{ ledger_id: "L-A", bug_id: "B-001" }, { ledger_id: "L-A", bug_id: "B-002" }, { ledger_id: "L-B", bug_id: "B-001" }];
+      const spy = vi.spyOn(db, "prepare");
+      try {
+        const batch = getCompactBugs(db, { references, fields: ["evidence_counts"] });
+        expect(batch.outcomes).toMatchObject([4, 1, 0].map(attachments => ({ evidence_counts: { notes: 0, attachments } })));
+        expect(spy.mock.calls.filter(([sql]) => sql.includes("FROM attachments"))).toHaveLength(2);
+        spy.mockClear();
+        const page = searchCompactBugs(db, { ledger_ids: ["L-A"], fields: ["evidence_counts"] });
+        expect(page.bugs).toHaveLength(2);
+        expect(page.bugs).toContainEqual(expect.objectContaining({ bug_id: "B-001", evidence_counts: { notes: 0, attachments: 4 } }));
+        expect(spy.mock.calls.filter(([sql]) => sql.includes("FROM attachments"))).toHaveLength(1);
+      } finally { spy.mockRestore(); }
       expect(attachmentIds(db, "L-A", "B-001")).toEqual(expected);
       expect(searchAttachments(db, { ledger_ids: ["L-A"], query: "proof", owner: { ledger_id: "L-A", kind: "bug", record_id: "B-001" } }).total).toBe(4);
       const moved = moveBug(db, { ledger_id: "L-A", bug_id: "B-001", target_ledger_id: "L-B", expected_revision: 1, actor_id: "fixture" });

@@ -2404,7 +2404,16 @@ describe("cross-ledger reporting and evidence", () => {
     expect(tools.find((tool: { name: string }) => tool.name === "add_attachment").annotations)
       .toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
     expect(tools.find((tool: { name: string }) => tool.name === "set_bug_work").annotations)
-      .toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false });
+      .toEqual({ readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false });
+    for (const name of [
+      "update_project", "unlink_project_ledger", "unlink_child_project", "append_bug_locations", "assign_files",
+      "take_queue_item", "finish_queue_item", "release_queue_item", "park_queue_item", "resume_queue_item",
+      "move_list_item", "mark_list_items_done", "reopen_list_items", "assign_list_items", "assign_lists",
+      "move_bug", "move_item_across_ledgers", "remove_bug_reference", "set_item_tags", "edit_task", "triage_mcp_feedback",
+    ]) {
+      expect(tools.find((tool: { name: string }) => tool.name === name).annotations, name)
+        .toMatchObject({ readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+    }
     expectTextError(await rpc("tools/call", { name: "summarize_ledgers", arguments: { ledger_ids: [] } }));
     expectTextError(await rpc("tools/call", { name: "summarize_ledgers", arguments: { since: "2026-01-01T00:00:00" } }));
   });

@@ -64,7 +64,9 @@ while agents are investigating it.
   Multiple matches give up to ten `possible_start_lines`. Short fragments can
   yield no suggestion. After checking the match, use `append_bug_locations`
   with one location, `replace_primary:true` and the current `expected_revision`.
-  The old primary location and its captured evidence stay in the edit history.
+  Edit history keeps the old primary capture. If the new range was also an
+  additional location, its earlier capture stays in `displaced_additional`
+  in the old value of the `primary_location` edit.
 - **Investigate duplicates.** Find overlapping code locations or similar titles
   within or across ledgers, start from one known report, or check a draft title
   and locations before filing. Draft checks include closed ledgers with the same
@@ -75,8 +77,10 @@ while agents are investigating it.
   retaining both reports and their evidence. Resolving the canonical report
   does not automatically close its duplicates.
 - **Organize related work.** Move bugs and tasks between ledgers and add simple
-  related-to links. Links follow moves; a retained link can show that an item was
-  removed. One-way bug references can point from an open audit to a closed one
+  related-to links. Links follow moves. For a removed item, call
+  `list_related_links` with its ID and last owning ledger. Work history
+  identifies that owner even if both endpoints are gone. New links require
+  live endpoints. One-way bug references can point from an open audit to a closed one
   without changing the archived finding. These are not dependency or scheduling rules.
 - **Keep context and larger evidence.** Append ledger notes, use nested task
   lists, and attach text evidence of up to 16 MiB without creating fake tasks
@@ -225,6 +229,9 @@ duplicate reports. Use **actionable open** for remaining bug work: open reports
 that are neither refuted nor duplicates. This includes reports still pending
 review. Pending tasks are tracked separately. The usual `list_bugs` view defaults
 to actionable findings; an explicit complete view can include the others.
+Summaries, actionable bug lists and closure check duplicate chains across
+ledgers. A cycle or missing target returns `DUPLICATE_GRAPH_INVALID` and
+blocks closure.
 
 The default `search_bugs` summary shows whether a report is actionable and
 whether the verifier and reporter labels match. Follow a duplicate's
@@ -242,6 +249,9 @@ stream. A bug filed as refuted appears there as a refutation. A move is reported
 to monitors of both ledgers.
 
 To catch evidence and corrections, use `search_bugs` with `changed_since`.
+The ledger and project filters use each bug's current owner, including for
+events before a move. An unreadable note or attachment timestamp on a bug
+in that scope raises `INVALID_STORED_TIMESTAMP`.
 The cutoff is inclusive. Both summary and compact results report
 `attachment_added` for uploads to the bug itself. A later commit correction
 appears as `resolution_edited` even if the same window includes `resolved`.
@@ -353,6 +363,13 @@ the same filters, including completions followed by reopening. If you receive a
 page. Keep your saved ID when a poll is empty. Set `include_values:false`
 to skip reading and returning the before and after snapshots.
 
+`list_lists` and `search_tasks` order creation times by instant, then ID.
+Moving a nested list to a different parent advances its revision and those
+of its descendants. Refresh observations before assigning or removing them.
+If an edit or removal would lose invalid text bytes or repeated JSON keys,
+Ledger refuses it. Removal also fails if a stored column outside the work
+snapshot has a non-null value. Inspect the reported field before retrying.
+
 Both `list_items` and `search_tasks` accept `include_resolution:false` to omit
 completion bodies independently of `include_data`. To guard a batch update,
 request `include_list_revision:true` in `search_tasks`. Copy each task's
@@ -436,14 +453,16 @@ Compare `scanned_file_sha256` with `current_file_sha256`, or use `file_changed`.
 True means the bytes differ. Null means the original or current hash is
 unavailable. Each page checks the current files independently. Neither checking
 nor re-adding a tracked path resets coverage. Both options default to false.
-The first fingerprinted completion creates an optional table in the Ledger
-database. Earlier completions are never backfilled.
+The first fingerprinted completion or reset of a completed file can create
+the optional scan history table. A reset records the prior completion even
+without a hash. Ledger never infers an earlier hash from the current file.
 
 To schedule a rescan, call `reset_files` on the completed paths. It clears
 their completion and assignee. To guard against a later completion, copy
-`path`, `done_at` and `done_by` for each distinct path into `expected_completions`.
-A missing, pending or different completion cancels the batch. Two completions
-by the same actor in the same millisecond are indistinguishable. Use fresh
+`path`, `done_at`, `done_by` and any `completion_id` from `list_files` for each
+distinct path into `expected_completions`. If the same actor completed the
+path twice in one millisecond, the current ID is required for a guarded reset.
+A missing, pending, changed or ambiguous completion cancels the batch. Use fresh
 request IDs for the reset and new scan. Pending files do not block
 `close_ledger`. Unfinished queue entries, including parked ones, do.
 
@@ -697,11 +716,17 @@ schema version and compiled build. Check these before allowing it to write.
 The installer checks supported global settings, but app or project overrides
 can select different settings.
 
-Without an explicit path, Ledger uses a versioned file under `~/.ledger`. An
-older versioned default makes startup refuse implicit selection rather than
-quietly create a new empty database. Startup does not upgrade or replace an
-existing database. It may add a missing search index, which changes no data and
-which earlier builds of the same schema version ignore.
+Without an explicit path, Ledger uses a versioned file under `~/.ledger`.
+Another versioned default requires explicit selection. If the default is
+missing and a `.db` file or its SQLite sidecars are present, even a one-shot
+call refuses to create a new database. Set `LEDGER_DB` to the verified file.
+Keep databases outside this package's `dist/`. A build stops before swapping
+output if it finds a SQLite database there, including in a subdirectory.
+
+Startup leaves existing records and the schema version intact. It can add
+indexes for global and list-scoped task reads, queue references and incoming
+duplicates. These use extra space and add work to writes. A missing optional
+index is retried on a later open. Earlier schema-20 builds can use the file.
 
 ## Connect an LLM app
 

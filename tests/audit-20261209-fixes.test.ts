@@ -90,6 +90,23 @@ describe("audit 2026-12-09 regressions", () => {
     expect(row.c).toBe(1);
   });
 
+  it.each([false, true])("keeps capture protection until the last handle closes (first opened closes first %s)", first => {
+    db.close();
+    dbPath = join(repo, "shared.db");
+    const one = openDb(dbPath), two = openDb(dbPath);
+    const closing = first ? one : two;
+    db = first ? two : one;
+    closing.close(); closing.close();
+    const version = db.pragma("user_version", { simple: true });
+    db.pragma("user_version = 999");
+    try { expect(() => openDb(dbPath, { initialize: false })).toThrow(); }
+    finally { db.pragma(`user_version = ${version}`); }
+    const id = ledger("shared");
+    expect(() => bug(id, { location: { path: "shared.db", start_line: 1 } }))
+      .toThrowError(expect.objectContaining({ code: "LOCATION_IS_LEDGER_DATABASE" }));
+    expect(bug(id).bug_id).toBeTruthy();
+  });
+
   it("007: refuses a location on the open database file and its sidecars", () => {
     db.close();
     dbPath = join(repo, "ledger.db"); db = openDb(dbPath);

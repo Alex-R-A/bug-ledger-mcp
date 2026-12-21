@@ -56,6 +56,10 @@ export function canonicalDbPath(path: string): string {
   }
   if (missing.includes("..")) throw new Error(`Ledger database path traverses an unresolved directory: "${path}".`);
   const canonical = join(realpathSync.native(existing), ...missing);
+  const output = join(import.meta.dirname, "..", "dist");
+  if (canonical === output || canonical.startsWith(output + "/")) {
+    throw new Error("Keep the Ledger database outside this package's dist directory. Builds replace the entire directory.");
+  }
   // The SQLite driver trims filenames, so filesystem checks must use the same
   // path even when a symlink resolves to a whitespace-suffixed filename.
   if (canonical !== canonical.trim()) throw new Error("Ledger database path must not start or end with whitespace.");
@@ -66,9 +70,14 @@ export function canonicalDbPath(path: string): string {
 }
 
 export function defaultDbPath(): string {
-  return canonicalDbPath(
-    process.env.LEDGER_DB ?? join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`),
-  );
+  if (process.env.LEDGER_DB !== undefined) return canonicalDbPath(process.env.LEDGER_DB);
+  const directory = join(homedir(), ".ledger");
+  const path = join(directory, `ledger-v${SCHEMA_VERSION}.db`);
+  if (!existsSync(path) && existsSync(directory) &&
+      readdirSync(directory).some(name => /\.db(?:-wal|-shm|-journal)?$/i.test(name))) {
+    throw new Error("Found other database files in ~/.ledger. Set LEDGER_DB explicitly to the verified file. No database was created.");
+  }
+  return canonicalDbPath(path);
 }
 
 export function assertSafeDefaultSelection(
@@ -1525,18 +1534,21 @@ function initializeOrVerify(db: Db, path: string, allowInitialization: boolean):
   }).immediate();
 }
 
-// Task columns follow large data and resolution values in each row, so scanning
-// the table reads hundreds of megabytes from a cold disk cache. This index holds
-// everything search_tasks needs to match and order tasks.
-const TASK_SEARCH_INDEX = "idx_list_items_search";
-function ensureTaskSearchIndex(db: Db): void {
-  // It only affects speed, so it needs no schema version: older builds ignore it,
-  // and a locked or read-only database stays usable and is retried on next start.
-  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?").get(TASK_SEARCH_INDEX)) return;
-  try {
-    db.exec(`CREATE INDEX IF NOT EXISTS ${TASK_SEARCH_INDEX} ON list_items(created_at, id, list_id, kind, status, content)`);
-  } catch (error) {
-    if (!(error instanceof Database.SqliteError)) throw error;
+function ensureSearchIndexes(db: Db): void {
+  // Optional on older databases. Retry missing indexes at the next open if busy.
+  const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?");
+  for (const [name, definition] of Object.entries({
+    idx_list_items_search: "list_items(created_at, id, list_id, kind, status, content)",
+    idx_list_items_scoped: "list_items(list_id, kind, created_at, id, status)",
+    idx_queue_items_reference: "queue_items(reference_kind, reference_id) WHERE reference_kind IS NOT NULL",
+    idx_bugs_duplicate_target: "bugs(duplicate_of_uid, uid) WHERE duplicate_of_uid IS NOT NULL",
+  })) {
+    if (exists.get(name)) continue;
+    try {
+      db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${definition}`);
+    } catch (error) {
+      if (!(error instanceof Database.SqliteError)) throw error;
+    }
   }
 }
 
@@ -1600,13 +1612,17 @@ export function openDb(
     guard ??= acquireDatabaseGuard(dbPath);
     guard.assertPath();
     const connection = db, retained = guard, close = db.close.bind(db);
-    openLedgerDatabasePaths.add(dbPath);
+    let registered = true;
+    openLedgerDatabasePaths.set(dbPath, (openLedgerDatabasePaths.get(dbPath) ?? 0) + 1);
     db.close = () => {
       try { return close(); }
       finally {
-        if (!connection.open) {
+        if (!connection.open && registered) {
+          registered = false;
           if (configUmask !== undefined) { process.umask(configUmask); configUmask = undefined; }
-          openLedgerDatabasePaths.delete(dbPath);
+          const count = openLedgerDatabasePaths.get(dbPath)!;
+          if (count === 1) openLedgerDatabasePaths.delete(dbPath);
+          else openLedgerDatabasePaths.set(dbPath, count - 1);
           retained.release();
         }
       }
@@ -1618,7 +1634,7 @@ export function openDb(
     db.pragma("foreign_keys = ON");
     initializeOrVerify(db, dbPath, allowInitialization);
     configureConnection(db, dbPath);
-    ensureTaskSearchIndex(db);
+    ensureSearchIndexes(db);
     return db;
   } catch (e) {
     db?.close();

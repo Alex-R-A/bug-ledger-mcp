@@ -120,13 +120,16 @@ function replacePrimaryLocation(db: Db, args: AppendBugLocationsArgs, preflight:
     const revision = incrementBugRevision(db, ledger.id, bug.seq);
     // The new primary may already be recorded as an additional location.
     const promoted = existing.slice(1).filter(location => key(location) === locationRangeKey(captured));
+    const displaced = promoted.map(({ idx }) => db.prepare(`SELECT idx,path,start_line,end_line,excerpt,truncated,content_hash,file_hash,metadata_only
+      FROM bug_locations WHERE ledger_id=? AND bug_seq=? AND idx=?`).get(ledger.id, bug.seq, idx));
+    const archived = displaced.length ? { ...previous, displaced_additional: displaced } : previous;
     for (const location of promoted) db.prepare("DELETE FROM bug_locations WHERE ledger_id=? AND bug_seq=? AND idx=?").run(ledger.id, bug.seq, location.idx);
     db.prepare(`UPDATE bug_locations SET path=?,start_line=?,end_line=?,excerpt=?,truncated=?,content_hash=?,file_hash=?,metadata_only=?
       WHERE ledger_id=? AND bug_seq=? AND idx=0`).run(captured.path, captured.start_line, captured.end_line, captured.excerpt, captured.truncated ? 1 : 0,
       captured.content_hash, captured.file_hash ?? null, captured.metadata_only ? 1 : 0, ledger.id, bug.seq);
     requireEditLogCapacity(db);
     db.prepare(`INSERT INTO edit_log (ledger_id,bug_seq,at,actor,field,old_value,new_value,forced,reason) VALUES (?,?,?,?,?,?,?,0,NULL)`)
-      .run(ledger.id, bug.seq, nowIso(), args.actor_id, "primary_location", JSON.stringify(previous), JSON.stringify(view));
+      .run(ledger.id, bug.seq, nowIso(), args.actor_id, "primary_location", JSON.stringify(archived), JSON.stringify(view));
     return result(revision, true, existing.length - promoted.length);
   }).immediate();
 }

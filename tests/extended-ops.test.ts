@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { openDb, type Db } from "../src/db.js";
-import { addAttachment, addBug, addListItem, appendBugNote, closeLedger, createLedger, createList, getListItem, listWorkHistory, MAX_LIST_DEPTH, removeListItem, searchBugs, setListItemsDone, summarizeLedgers } from "../src/ops.js";
+import { addAttachment, addBug, addListItem, appendBugNote, closeLedger, createLedger, createList, getListItem, listLists, listWorkHistory, MAX_LIST_DEPTH, removeListItem, searchBugs, setListItemsDone, summarizeLedgers } from "../src/ops.js";
 import { resolveBug } from "../src/workflow.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "../src/identity.js";
 import { addRelatedLink, appendLedgerNote, listLedgerNotes, listRelatedLinks, moveBug, moveTask, removeRelatedLink, searchTasks, setItemTags, tagCloud } from "../src/extended-ops.js";
@@ -43,6 +43,38 @@ function moved(itemId: string, targetList: string) {
 }
 
 describe("ledger notes and task discovery", () => {
+  it("uses creation instants and tied IDs for list and task pages", () => {
+    const rows = [task(), task(), task()];
+    for (const [i, at] of ["2026-11-01T10:00:00+02:00", "2026-11-01T08:00:00Z", "2026-11-01T09:00:00Z"].entries()) {
+      db.prepare("UPDATE lists SET created_at=? WHERE id=?").run(at, rows[i].listId);
+      db.prepare("UPDATE list_items SET created_at=? WHERE id=?").run(at, rows[i].itemId);
+    }
+    const lists = [rows[0].listId, rows[1].listId].sort().concat(rows[2].listId);
+    const items = [rows[0].itemId, rows[1].itemId].sort().concat(rows[2].itemId);
+    expect(searchTasks(db, {}).tasks.map(row => row.item_id)).toEqual(items);
+    let listCursor: string | undefined, taskCursor: string | undefined;
+    for (let i = 0; i < 3; i++) {
+      const page = listLists(db, { ledger_id: a, limit: 1, cursor: listCursor });
+      const result = searchTasks(db, { ledger_ids: [a], limit: 1, cursor: taskCursor, max_bytes: 4096 });
+      expect(page.lists.map(row => row.list_id)).toEqual([lists[i]]);
+      expect(result.tasks.map(row => row.item_id)).toEqual([items[i]]);
+      listCursor = page.next_cursor ?? undefined; taskCursor = result.next_cursor ?? undefined;
+    }
+    expect([listCursor, taskCursor]).toEqual([undefined, undefined]);
+  });
+
+  it("checks calendar validity before trusting the raw task index order", () => {
+    const { listId: list_id, itemId: first } = task();
+    const second = addListItem(db, { list_id, actor_id: "finder", content: "other" }).item_id;
+    const set = db.prepare("UPDATE list_items SET created_at=? WHERE id=?");
+    set.run("2026-01-01T00:00:00.000Z", first);
+    set.run("2026-02-28T00:00:00.000Z", second);
+    const ids = () => searchTasks(db, { list_id }).tasks.map(row => row.item_id);
+    expect(ids()).toEqual([first, second]);
+    set.run("2026-02-30T00:00:00.000Z", second);
+    expect(ids()).toEqual([second, first]);
+  });
+
   it("orders ledger notes by instant across offsets and pages", () => {
     const insert = db.prepare("INSERT INTO ledger_notes(id,ledger_id,actor_id,text,created_at) VALUES(?,?,'fixture',?,?)");
     insert.run("N-unknown", a, "unknown", "unknown");
@@ -213,6 +245,26 @@ describe("related records", () => {
     const view = listRelatedLinks(db, left).links[0];
     expect([view.left, view.right]).toContainEqual(expect.objectContaining({ kind: "item", record_id: t.itemId, ledger_id: b, available: false }));
     expect(removeRelatedLink(db, { link_id: linked.link_id, actor_id: "remover" })).toMatchObject({ removed: true });
+  });
+
+  it("keeps a link readable at the last owners after both guarded removals", () => {
+    const actor_id = "editor", one = task(), two = task(), target = task(b);
+    moved(one.itemId, target.listId);
+    const left = { kind: "item" as const, ledger_id: b, record_id: one.itemId };
+    const right = { kind: "item" as const, ledger_id: a, record_id: two.itemId };
+    const removals = [[target.listId, one.itemId], [two.listId, two.itemId]].map(([list_id, item_id]) => ({
+      item_id, actor_id, expected_owner: { list_id, list_revision: rev(list_id) },
+    }));
+    const other = openDb(join(work, "ledger.db"));
+    try { addRelatedLink(other, { actor_id, left, right }); } finally { other.close(); }
+    for (const input of removals) removeListItem(db, input);
+    for (const owner of [left, right]) {
+      const result = listRelatedLinks(db, owner);
+      expect(result).toMatchObject({ total: 1, links: [{ left: { available: false }, right: { available: false } }] });
+      expect([result.links[0].left, result.links[0].right]).toContainEqual(expect.objectContaining(owner));
+    }
+    expect(() => listRelatedLinks(db, { ...left, ledger_id: a })).toThrowError(expect.objectContaining({ code: "ITEM_WRONG_LEDGER" }));
+    expect(() => addRelatedLink(db, { actor_id, left, right })).toThrowError(expect.objectContaining({ code: "ITEM_NOT_FOUND" }));
   });
 
   it("deduplicates reversed links and follows moved bugs by stable identity", () => {

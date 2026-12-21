@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import Database from "better-sqlite3";
 
 let work = "";
 afterEach(() => { if (work) rmSync(work, { recursive: true, force: true }); });
@@ -147,5 +148,20 @@ describe("build publication and source identity", () => {
     expect(git("status", "--porcelain")).toBe("");
     expect(call("server_info").commit).toBe(`${shortA}-dirty`);
     expect(call("how_to_use_this_mcp").guide).toContain("DIRTY_SNAPSHOT_MARKER");
+    const nested = join(repo, "dist", "state");
+    mkdirSync(nested);
+    const path = join(nested, "ledger");
+    const live = new Database(path);
+    try {
+      live.pragma("journal_mode=WAL");
+      live.exec("CREATE TABLE findings(value TEXT); INSERT INTO findings VALUES('before')");
+      const refused = build();
+      expect(refused.status).not.toBe(0);
+      expect(refused.stderr).toContain("Database in build output");
+      live.exec("INSERT INTO findings VALUES('after')");
+    } finally { live.close(); }
+    const reopened = new Database(path, { readonly: true });
+    try { expect(reopened.prepare("SELECT value FROM findings ORDER BY rowid").pluck().all()).toEqual(["before", "after"]); }
+    finally { reopened.close(); }
   }, 120000);
 });

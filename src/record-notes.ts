@@ -29,9 +29,9 @@ export function matchingNoteColumn(kind: Kind, query: string | undefined, since:
   params: (string | number | bigint)[]): string {
   const owner = kind === "queue" ? "i.id" : "mcp_feedback.id";
   if (query !== undefined) params.unshift(query);
-  if (since !== undefined) params.unshift(since);
+  if (since !== undefined) params.unshift(Date.parse(since));
   return `,(SELECT id FROM ledger_record_notes WHERE kind='${kind}' AND subject_id=${owner}
-    ${since === undefined ? "" : "AND created_at>=?"} ${query === undefined ? "" : "AND ledger_text_contains(text,?)=1"}
+    ${since === undefined ? "" : "AND ledger_timestamp_millis(created_at,'created_at',NULL,id)>=?"} ${query === undefined ? "" : "AND ledger_text_contains(text,?)=1"}
     ORDER BY seq DESC LIMIT 1) AS matching_note_id`;
 }
 

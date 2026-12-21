@@ -132,7 +132,7 @@ function sameFile(path: string, target: BigIntStats): boolean {
 }
 
 export function refuseOpenDatabase(path: string, target: BigIntStats, use: "location" | "attachment" = "location"): void {
-  for (const database of openLedgerDatabasePaths) {
+  for (const database of openLedgerDatabasePaths.keys()) {
     if (["", "-wal", "-shm", "-journal"].some(suffix => sameFile(database + suffix, target))) {
       throw new LedgerError(`"${path}" is a database file Ledger has open. Reading it here would release Ledger's SQLite locks, so it cannot be ${use === "location" ? "a bug location" : "an attachment"}.`, {
         code: use === "location" ? "LOCATION_IS_LEDGER_DATABASE" : "ATTACHMENT_IS_LEDGER_DATABASE",

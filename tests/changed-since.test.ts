@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
 import { appendBugLocations } from "../src/bug-locations.js";
 import { searchCompactBugs } from "../src/compact-search.js";
+import { getCompactBugs } from "../src/compact-reads.js";
 import { moveBug } from "../src/extended-ops.js";
-import { addAttachment, addBug, appendBugNote, closeBug, createLedger, searchBugs, type AddBugArgs } from "../src/ops.js";
+import { addAttachment, addBug, appendBugNote, closeBug, closeLedger, createLedger, ledgerDetail, listBugs, projectSummary, remainingWork, searchBugs, summarizeLedgers, type AddBugArgs } from "../src/ops.js";
 import { correctBug, reopenBug, resolveBug, setBugWork, verifyBug } from "../src/workflow.js";
 
 let db: Db, work: string, id: string;
@@ -27,6 +28,45 @@ const ref = (bug_id: string) => ({ ledger_id: id, bug_id, actor_id: "b" });
 const since = (minute: number, extra = {}) => Object.fromEntries(searchBugs(db, { changed_since: at(minute).toISOString(), ...extra }).bugs.map(found => [found.title, (found as { changes?: string[] }).changes]));
 
 describe("search_bugs changed_since", () => {
+  it.each(["bug_notes", "attachments"])("validates %s timestamps inside the current scope in both views", table => {
+    const outside = createLedger(db, { project_key: "outside", repo_path: join(work, "repo"), name: "other" }).ledger_id;
+    const other = { ...ref(bug("other", { ledger_id: outside })), ledger_id: outside };
+    const clean = bug("selected");
+    if (table === "bug_notes") appendBugNote(db, { ...other, text: "evidence" });
+    else addAttachment(db, { ...other, name: "trace", content: "body" });
+    db.prepare("UPDATE " + table + " SET created_at='2020' WHERE ledger_id=?").run(outside);
+    const changed_since = at(0).toISOString();
+    for (const read of [searchBugs, searchCompactBugs]) {
+      for (const scope of [{ ledger_ids: [id] }, { project_key: "p" }, { ledger_ids: [id, outside], project_key: "p" }]) {
+        expect(read(db, { changed_since, ...scope }).bugs).toMatchObject([{ bug_id: clean }]);
+      }
+      expect(() => read(db, { changed_since, ledger_ids: [outside] }))
+        .toThrowError(expect.objectContaining({ code: "INVALID_STORED_TIMESTAMP", field: "created_at" }));
+      expect(read(db, { ledger_ids: [outside] }).total).toBe(1);
+    }
+    db.prepare("UPDATE " + table + " SET created_at='2026-01-01T01:10:00+01:00' WHERE ledger_id=?").run(outside);
+    expect(since(10, { ledger_ids: [outside] })).toEqual({ other: [table === "bug_notes" ? "note_added" : "attachment_added"] });
+  });
+
+  it("refuses false completion on a stored cycle but follows an external root", () => {
+    bug("first"); bug("second");
+    const external = ledger("external");
+    bug("external", { ledger_id: external });
+    const link = db.prepare("UPDATE bugs SET duplicate_of_uid=(SELECT uid FROM bugs WHERE ledger_id=? AND seq=?) WHERE ledger_id=? AND seq=?");
+    link.run(id, 2, id, 1); link.run(id, 1, id, 2);
+    const owner = { ledger_id: id };
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+    for (const read of [
+      () => listBugs(db, owner), () => ledgerDetail(db, owner), () => remainingWork(db, owner),
+      () => summarizeLedgers(db, { ledger_ids: [id] }), () => projectSummary(db, { project_key: "p" }),
+      () => searchBugs(db, { ledger_ids: [id], actionable_only: true }), () => closeLedger(db, owner),
+    ]) expect(read).toThrowError(expect.objectContaining({ code: "DUPLICATE_GRAPH_INVALID" }));
+    expect(db.prepare("SELECT status FROM ledgers WHERE id=?").pluck().get(id)).toBe("open");
+    expect(listBugs(db, { ledger_id: external }).total).toBe(1);
+    link.run(external, 1, id, 2);
+    expect(closeLedger(db, owner).status).toBe("closed");
+  });
+
   it("distinguishes past fixes, corrections and live references at tied timestamps in both search views", () => {
     const verified = { verdict: "confirmed", verdict_rationale: "r", counter_evidence: "c" };
     const old = bug("regression", verified), wrong = bug("typo", verified), current = bug("still current", verified);
@@ -124,6 +164,21 @@ describe("search_bugs changed_since", () => {
     clock(20);
     expect(resolveBug(db, { ...ref(later), ...fix, expected_revision: 3, commit_hash }).revision).toBe(3);
     expect(since(15)).toEqual({});
+  });
+
+  it("counts attachments by current sequence for a moved public ID after other records in a batch", () => {
+    const other = ledger("target");
+    id = createLedger(db, { project_key: "p", repo_path: join(work, "repo"), name: "source", bug_prefix: "SOURCE" }).ledger_id;
+    const existing = bug("existing", { ledger_id: other }), moving = bug("moving");
+    expect(moving).toBe("B-SOURCE-001");
+    addAttachment(db, { ...ref(moving), name: "proof", content: "body" });
+    appendBugNote(db, { ...ref(moving), text: "note" });
+    const moved = moveBug(db, { ...ref(moving), target_ledger_id: other, expected_revision: 1 });
+    expect(moved.bug_id).toBe(moving);
+    const references = [existing, moving].map(bug_id => ({ ledger_id: other, bug_id }));
+    expect(getCompactBugs(db, { references, fields: ["evidence_counts"] }).outcomes).toMatchObject([
+      { evidence_counts: { attachments: 0, notes: 0 } }, { evidence_counts: { attachments: 1, notes: 1 } },
+    ]);
   });
 
   it("includes bug attachments at the cutoff and follows the owner across moves", () => {

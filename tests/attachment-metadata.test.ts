@@ -251,8 +251,17 @@ describe("metadata-only attachment discovery", () => {
     const sql = prepare.mock.calls.map(([value]) => value).join("\n");
     expect(sql).not.toMatch(/\ba\.content\b|SELECT\s+\*|JOIN list_items/i);
     expect(sql).toContain("a.content_hash=?");
+    expect(sql).toContain("ledger_text_contains(a.name,?)");
     expect(() => searchAttachments(db, { ledger_ids: [ledger], language: "typescript" })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
     expect(() => searchAttachments(db, { ledger_ids: [ledger], hash: "g".repeat(64) })).toThrowError(expect.objectContaining({ code: "INVALID_HASH" }));
+  });
+
+  it("reports invalid stored names even if the SQL name matcher would exclude them", () => {
+    const evidence = attach();
+    db.prepare("UPDATE attachments SET name=? WHERE id=?").run(Buffer.from([255]), evidence.attachment_id);
+    expect(() => searchAttachments(db, { ledger_ids: [ledger], query: "unrelated" }))
+      .toThrowError(expect.objectContaining({ code: "INVALID_STORED_DATA", field: "name" }));
+    expect(searchAttachments(db, { ledger_ids: [other], query: "unrelated" }).total).toBe(0);
   });
 
   it("binds normalized filters and raw metadata changes to cursors for both search and owner lists", () => {

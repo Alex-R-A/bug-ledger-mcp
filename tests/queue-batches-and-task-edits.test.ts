@@ -21,6 +21,27 @@ const entries = () => listQueueItems(db, { queue_id, include_data: true }).items
 const take = (request_id: string) => { const taken = takeQueueItem(db, { queue_id, request_id, actor_id: "w" }); return { queue_id, item_id: taken.item!.item_id, reservation_token: taken.claim.reservation_token, actor_id: "w" }; };
 
 describe("enqueueing several entries", () => {
+  it.each([false, true])("separates literal retry keys from batch members (single first %s)", singleFirst => {
+    const solo = () => enqueueQueueItem(db, { queue_id, request_id: "r\tbatch\t1", actor_id: "boss", content: "single" });
+    const multi = () => batch([{ content: "one" }, { content: "two" }]);
+    const actions = singleFirst ? [solo, multi] : [multi, solo];
+    for (const action of actions) expect(action().created).toBe(true);
+    for (const action of actions) expect(action().created).toBe(false);
+    expect(entries().map(row => row.content).sort()).toEqual(["one", "single", "two"]);
+  });
+
+  it("replays receipts from the original batch and literal key formats", () => {
+    const items = [{ content: "one" }, { content: "two" }];
+    const saved = batch(items);
+    const input = { queue_id, request_id: "other\tbatch\t0", actor_id: "boss", content: "solo" };
+    const solo = enqueueQueueItem(db, input);
+    const change = db.prepare("UPDATE queue_items SET enqueue_request_id=? WHERE seq=?");
+    change.run("r\tbatch\t0", 1); change.run("r\tbatch\t1", 2); change.run(input.request_id, 3);
+    expect(batch(items)).toEqual({ ...saved, created: false });
+    expect(enqueueQueueItem(db, input)).toEqual({ ...solo, created: false });
+    expect(entries()).toHaveLength(3);
+  });
+
   it("keeps order and data, and returns the same entries on a retry", () => {
     enqueueQueueItem(db, { queue_id, request_id: "single", actor_id: "boss", content: "zero" });
     const first = batch([{ content: "one", data: { b: 1, a: 2 } }, { content: "two" }]);

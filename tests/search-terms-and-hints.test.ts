@@ -99,6 +99,26 @@ describe("add_files from Git", () => {
 });
 
 describe("task search index", () => {
+  it("restores optional lookup indexes on reopen without losing null-status tasks", () => {
+    const id = ledger("lookups"), { list_id } = createList(db, { ledger_id: id, name: "l", actor_id: "a" });
+    const { item_id } = addListItem(db, { list_id, content: "pending", actor_id: "a" });
+    db.prepare("UPDATE list_items SET status=NULL WHERE id=?").run(item_id);
+    const probes = {
+      idx_list_items_scoped: "SELECT id,created_at,status FROM list_items WHERE list_id='x' AND kind='task' AND status IS NOT 'done' ORDER BY created_at,id",
+      idx_queue_items_reference: "SELECT id FROM queue_items WHERE reference_kind='item' AND reference_id='x'",
+      idx_bugs_duplicate_target: "SELECT uid FROM bugs WHERE duplicate_of_uid='x' ORDER BY uid",
+    };
+    for (const name of Object.keys(probes)) db.exec("DROP INDEX " + name);
+    const pending = searchTasks(db, { list_id, status: "pending" });
+    expect(pending.tasks).toMatchObject([{ item_id, status: "pending" }]);
+    db.close(); db = openDb(dbPath, { initialize: false });
+    expect(searchTasks(db, { list_id, status: "pending" })).toEqual(pending);
+    for (const [name, sql] of Object.entries(probes)) {
+      const plan = db.prepare("EXPLAIN QUERY PLAN " + sql).all() as { detail: string }[];
+      expect(plan.map(row => row.detail).join()).toContain(name);
+    }
+  });
+
   it("is added to an existing database on open and lets a search avoid the task rows", () => {
     const id = ledger("tasks"), { list_id } = createList(db, { ledger_id: id, name: "l", actor_id: "a" });
     addListItem(db, { list_id, content: "Find me", data: { big: "x".repeat(20000) }, actor_id: "a" });
