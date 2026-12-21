@@ -780,11 +780,20 @@ function resolveFileLines(
   return result;
 }
 
-/** Use the same per-project cache as detectDrift for a consistent first-read view. */
+/** Scan fingerprints need validated bytes but no text or line index. */
+export function hashScanFile(projectPath: string, relativePath: string): string {
+  const file = resolveProjectFile(projectPath, relativePath);
+  return createHash("sha256").update(readValidatedFile(file)).digest("hex");
+}
+
+/** Bug reads share the first-read view with detectDrift. Standalone checks read fresh bytes. */
 export function getCurrentFileHash(projectPath: string, relativePath: string, cache?: DriftCache): string | null {
-  const current = cache ?? makeDriftCache();
-  if (!current.hashes?.has(relativePath)) resolveFileLines(projectPath, relativePath, current);
-  return current.hashes?.get(relativePath) ?? null;
+  if (!cache) {
+    try { return hashScanFile(projectPath, relativePath); }
+    catch { return null; }
+  }
+  if (!cache.hashes?.has(relativePath)) resolveFileLines(projectPath, relativePath, cache);
+  return cache.hashes?.get(relativePath) ?? null;
 }
 
 export function detectDrift(

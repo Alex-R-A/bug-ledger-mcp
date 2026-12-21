@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { openDb, type Db } from "../src/db.js";
-import { validateAndCapture } from "../src/locations.js";
+import { SOURCE_FILE_LIMIT_BYTES, validateAndCapture } from "../src/locations.js";
 import {
   addScanTargets, assignFiles, closeLedger, createLedger, listScanTargets, markFilesScanned, resetScanFiles,
 } from "../src/ops.js";
@@ -174,12 +174,42 @@ describe("optional file fingerprints", () => {
     expect(check()).toMatchObject({ done: true, current_file_sha256: null, file_changed: null });
   });
 
+  it("checks and captures the raw bytes at the file size limit without decoding source lines", () => {
+    const args = { ledger_id: makeLedger(), paths: [FILES[0]], actor_id: "reader" };
+    const bytes = Buffer.alloc(SOURCE_FILE_LIMIT_BYTES, 65);
+    const expected = createHash("sha256").update(bytes).digest("hex");
+    writeFileSync(join(project, FILES[0]), bytes);
+    addScanTargets(db, args);
+    const decoder = vi.spyOn(Buffer.prototype, "toString");
+    try {
+      markFilesScanned(db, { ...args, capture_hashes: true });
+      const page = listScanTargets(db, { ledger_id: args.ledger_id, status: "done", check_files: true });
+      expect(page.files).toMatchObject([{ scanned_file_sha256: expected, current_file_sha256: expected, file_changed: false }]);
+      expect(decoder.mock.contexts.some(value => Buffer.isBuffer(value) && value.length === bytes.length)).toBe(false);
+    } finally { decoder.mockRestore(); }
+  });
+
+  it("identifies oversized scan inputs without completing or saving a receipt for any path", () => {
+    const args = { ledger_id: makeLedger(), paths: FILES.slice(0, 2), actor_id: "reader" };
+    const size = SOURCE_FILE_LIMIT_BYTES + 1;
+    fs.truncateSync(join(project, FILES[1]), size);
+    addScanTargets(db, args);
+    expect(() => markFilesScanned(db, { ...args, capture_hashes: true, request_id: "large" }))
+      .toThrowError(expect.objectContaining({
+        code: "FILE_HASH_UNAVAILABLE", retry: "never", message: expect.stringContaining("16 MiB"),
+        extra: { path: FILES[1], source_bytes: size, source_limit_bytes: SOURCE_FILE_LIMIT_BYTES },
+      }));
+    expect(listScanTargets(db, { ledger_id: args.ledger_id }).counts.remaining).toBe(2);
+    expect(db.prepare("SELECT count(*) FROM operation_receipts").pluck().get()).toBe(0);
+    expect(markFilesScanned(db, { ...args, paths: [FILES[0]], capture_hashes: true }).marked_done).toBe(1);
+  });
+
   it("rolls back the entire batch on an unavailable file and permits a fresh retry", () => {
     const ledger_id = makeLedger(), paths = FILES.slice(0, 2), actor_id = "reader";
     addScanTargets(db, { ledger_id, paths, actor_id });
     const mark = { ledger_id, paths: [...paths, "unknown.ts"], actor_id, capture_hashes: true, request_id: "scan" };
     rmSync(join(project, paths[1]));
-    expect(() => markFilesScanned(db, mark)).toThrowError(expect.objectContaining({ code: "FILE_HASH_UNAVAILABLE" }));
+    expect(() => markFilesScanned(db, mark)).toThrowError(expect.objectContaining({ code: "FILE_HASH_UNAVAILABLE", retry: "after_refresh" }));
     expect(listScanTargets(db, { ledger_id }).counts).toMatchObject({ remaining: 2 });
     expect(db.prepare("SELECT count(*) FROM operation_receipts").pluck().get()).toBe(0);
     writeFileSync(join(project, paths[1]), "restored");

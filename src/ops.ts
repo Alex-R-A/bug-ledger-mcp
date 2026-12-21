@@ -3,7 +3,7 @@ import type { Statement } from "better-sqlite3";
 import { visit } from "jsonc-parser";
 import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, nextBugSeq, publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
 import { captureTreeState, trackedFiles } from "./git.js";
-import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, requireProjectRoot, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
+import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, hashScanFile, makeDriftCache, recordedRelativePath, registerLocationPath, requireProjectRoot, SOURCE_FILE_LIMIT_BYTES, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
 import {
   ATTACHMENT_LIMIT_BYTES, CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
   assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
@@ -733,10 +733,12 @@ export function closeLedger(db: Db, args: { ledger_id: string }) {
       WHERE l.ledger_id=? AND i.kind='task' AND i.status IS NOT 'done'`).get(ledger.id) as { c: number };
     const queued = pendingQueueItems(db, { ledger_id: ledger.id });
     if (bugs.c > 0 || tasks.c > 0 || queued > 0) {
-      throw new LedgerError("Ledger still has actionable work and cannot be closed.", {
+      throw new LedgerError(queued > 0
+        ? "Unfinished work blocks closure. Use find_queue_items with this ledger in ledger_ids to check waiting, reserved and parked entries."
+        : "Ledger still has actionable work and cannot be closed.", {
         code:"WORK_REMAINS",retry:"after_refresh",
         extra:{actionable_bugs:bugs.c,pending_tasks:tasks.c,...(queued > 0 ? {pending_queue_items:queued} : {}),
-          suggested_tools:["remaining_work","ledger_summary",...(queued > 0 ? ["list_queues","list_queue_items"] : [])]},
+          suggested_tools:["remaining_work","ledger_summary",...(queued > 0 ? ["find_queue_items","list_queues","list_queue_items"] : [])]},
       });
     }
     db.prepare("UPDATE ledgers SET status = 'closed' WHERE id = ?").run(ledger.id);
@@ -2829,13 +2831,19 @@ export function markFilesScanned(db: Db, args: {
   // Capture only tracked, pending paths before taking the write lock. Recheck
   // the selected keys in the transaction, including exact-path alias precedence.
   const hashes = new Map<string, string>();
+  const oversized = new Map<string, number>();
   const capture = args.capture_hashes || args.expected_hashes !== undefined;
   if (capture) {
     const pending = db.prepare("SELECT 1 FROM scan_targets WHERE ledger_id=? AND path=? AND done_at IS NULL");
     for (const rel of selectScanPaths(db, ledger.id, paths)) {
       if (!pending.get(ledger.id, rel)) continue;
-      const hash = getCurrentFileHash(ledger.repo_path, rel);
-      if (hash) hashes.set(rel, hash);
+      try { hashes.set(rel, hashScanFile(ledger.repo_path, rel)); }
+      catch (error) {
+        // Only report failed reads if the path is still pending in the write transaction.
+        if (error instanceof LedgerError && error.code === "LOCATION_SOURCE_TOO_LARGE" && typeof error.extra?.source_bytes === "number") {
+          oversized.set(rel, error.extra.source_bytes);
+        }
+      }
     }
   }
   const at = nowIso();
@@ -2878,7 +2886,14 @@ export function markFilesScanned(db: Db, args: {
       }
       const hash = hashes.get(rel) ?? null;
       if (capture && !hash) {
-        throw new LedgerError("Cannot fingerprint this pending file. Check the tracked path and file size, then retry. No files were marked done.",
+        const size = oversized.get(rel);
+        if (size !== undefined) {
+          throw new LedgerError(`File exceeds the ${SOURCE_FILE_LIMIT_BYTES / 1024 / 1024} MiB hash limit. No files were marked done. Leave this file pending and exclude it from paths and expected_hashes to complete the others.`, {
+            code: "FILE_HASH_UNAVAILABLE", field: "paths", retry: "never",
+            extra: { path: rel, source_bytes: size, source_limit_bytes: SOURCE_FILE_LIMIT_BYTES },
+          });
+        }
+        throw new LedgerError("Cannot fingerprint this pending file. Check the tracked path and read access before retrying. No files were marked done.",
           { code: "FILE_HASH_UNAVAILABLE", field: "paths", retry: "after_refresh", extra: { path: rel } });
       }
       if (expected && expected.get(rel)!.sha256.toLowerCase() !== hash) {

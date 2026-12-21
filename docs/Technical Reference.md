@@ -613,9 +613,13 @@ Ledger cannot prevent edits after the hash is read.
 Set `capture_hashes:true` on `mark_files_done` to save a SHA-256 fingerprint
 of each newly completed file. Ledger reads the bytes at completion time, which
 can differ from what the worker saw earlier. If a pending file cannot be read
-or exceeds 16 MiB, the whole batch fails. Already completed files retain
-their original attribution and baseline. A retry with the same `request_id`
-and arguments returns the saved result without reading the files again.
+or exceeds 16 MiB, the whole batch fails. Leave oversized files pending
+when hashes are required. Exclude those paths from both `paths` and
+`expected_hashes` to finish the rest. Already completed files retain their
+original attribution and baseline, even if you supply a different hash.
+Use `reset_files` before recording a new scan. A retry with the same
+`request_id` and arguments returns the saved result without reading the
+files again.
 
 Scan counts cover the paths already added to the ledger. Zero remaining
 can miss new files. After Git additions or renames, repeat `add_files` with

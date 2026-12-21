@@ -576,7 +576,7 @@ const sectionIndex = sections.map(([key, heading]) => `${key}: ${heading}`).join
 
 server.registerTool("how_to_use_this_mcp", {
   description: "Start with section=index for the short menu, then request one section by name. Omit section only for the full guide. Read structuredContent.guide or the equivalent JSON text.",
-  inputSchema: z.strictObject({ section: z.enum(["index", ...Object.keys(guideHeadings)]).optional() }),
+  inputSchema: z.strictObject({ section: lenientEnum(["index", ...Object.keys(guideHeadings)]).optional() }),
   outputSchema: z.strictObject({ guide: z.string() }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, ({ section }) => {
@@ -1421,14 +1421,14 @@ server.registerTool("assign_files", {
 }, args => run(() => assignFiles(db, args)));
 
 server.registerTool("mark_files_done", {
-  description: "Mark tracked paths from add_files done. Use capture_hashes=true to detect later edits. Completed files keep their assignee and completion until reset. Unknown paths appear in not_tracked. Retrying a request_id returns the original counts even after a reset. Check list_files(status=all) for current coverage. Use a new ID for a new scan.",
+  description: "Mark original paths from list_files done. Use capture_hashes=true to detect later edits. Completed files keep their assignee and any saved hash until reset_files. Unknown paths appear in not_tracked. Retrying a request_id returns the original counts even after a reset. Check list_files(status=all) for current coverage. Use a new ID for a new scan.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
     actor_id: actor,
     assigned_to: nonBlank.optional().describe("Override the pending assignment on completion. Omit to preserve it."),
     expected_assigned_to: nullableNonBlank.optional().describe("Require this worker on every selected pending file. Null requires unassigned."),
-    expected_hashes: z.array(z.strictObject({ path: nonBlank, sha256: z.string().regex(/^[a-f0-9]{64}$/i) })).min(1).max(1000).optional().describe("One {path,sha256} per distinct path. Before review, copy current_file_sha256 from list_files(check_files=true) into sha256. A changed pending file cancels the batch. Enables capture_hashes."),
+    expected_hashes: z.array(z.strictObject({ path: nonBlank, sha256: z.string().regex(/^[a-f0-9]{64}$/i) })).min(1).max(1000).optional().describe("One {path,sha256} per distinct path. Before review, copy current_file_sha256 from list_files(check_files=true) into sha256. Checks pending files only. A mismatch cancels the batch. Enables capture_hashes."),
     capture_hashes: z.boolean().optional().describe("Default false unless expected_hashes is supplied. Save SHA-256 for newly completed files only. Reads raw files up to 16 MiB each. If any pending file cannot be hashed, the batch fails."),
     request_id: writeRequestId.optional().describe("Optional retry ID scoped to this ledger and mark_files_done. Reuse the same actor and exact arguments to recover the original result after an uncertain response. Use a new ID for a new scan. Without an ID, a delayed retry can undo a later reset."),
   }),

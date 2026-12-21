@@ -868,7 +868,11 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(await call("remaining_work", { project_key: "customer-sdk", kind: "task", assigned_to: "unrelated" }))
       .toMatchObject({ total: 0, pending_queue_items: 1 });
     expect(await call("ledger_summary", { ledger_id: ledger })).toMatchObject({ pending_queue_items: 1, suggested_action: null });
-    await failure("close_ledger", { ledger_id: ledger }, "WORK_REMAINS", { pending_queue_items: 1 });
+    await failure("close_ledger", { ledger_id: ledger }, "WORK_REMAINS", {
+      pending_queue_items: 1, suggested_tools: expect.arrayContaining(["find_queue_items", "list_queues", "list_queue_items"]),
+    });
+    expect(await call("find_queue_items", { ledger_ids: [ledger], state: "waiting" }))
+      .toMatchObject({ total: 1, items: [{ queue_id }] });
 
     const filing = { ...reportArguments("Another finding"), request_id: "triage-hint-retry" };
     const filingCounts = () => db.prepare(`SELECT (SELECT count(*) FROM bugs) AS bugs,
@@ -963,6 +967,9 @@ describe("customer workflow features through the compiled MCP SDK", () => {
       }
     }
     const limits = await call<{ guide: string }>("how_to_use_this_mcp", { section: "limits" });
+    expect(await call("how_to_use_this_mcp", { section: " Limits " })).toEqual(limits);
+    expect(await call("how_to_use_this_mcp", { section: "Work Lists" }))
+      .toEqual(await call("how_to_use_this_mcp", { section: "work_lists" }));
     expect(limits.guide).toContain("list_bug_notes");
     expect(limits.guide).toContain("Get the metadata_only flag in full bug records from get_bugs");
     expect(limits.guide).not.toContain("RESULTS, CONFLICTS AND TRUST");
