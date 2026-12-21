@@ -126,12 +126,36 @@ it("hydrates each current change-feed UID once", () => {
   expect(tracked.calls.filter(call => call.sql === "SELECT ledger_id,seq,public_id FROM bugs WHERE uid=?")).toHaveLength(2);
   expect(changes.changes.map(value => value.current_bug_id)).toEqual(["B-EFF-001", "B-EFF-002", "B-EFF-001", "B-EFF-002"]);
 });
+it("reads only the requested cross-ledger pairs from SQLite while counting all matches", () => {
+  const other = createLedger(db, { project_key: "fixture", repo_path: project, name: "other" }).ledger_id;
+  for (const owner of [ledger, other]) for (let i = 0; i < 3; i++) bug(owner);
+  const args = { ledger_ids: [ledger, other] };
+  const all = findCrossLedgerDuplicates(db, args);
+  const tracked = trace();
+  const page = findCrossLedgerDuplicates(db, { ...args, limit: 2 });
+  tracked.restore();
+  expect(page).toEqual({ total: 9, returned: 2, truncated: true, pairs: all.pairs.slice(0, 2) });
+  const query = tracked.calls.find(call => call.sql.includes("FROM bug_locations"))!;
+  expect(db.prepare(query.sql).all(...query.args)).toHaveLength(2);
+});
+it("skips cross-ledger reads after validating a single distinct ledger", () => {
+  bug(); bug();
+  for (const mode of ["location", "title"] as const) {
+    const tracked = trace();
+    const page = findCrossLedgerDuplicates(db, { ledger_ids: [ledger, ledger], mode });
+    tracked.restore();
+    expect(page).toEqual({ total: 0, returned: 0, truncated: false, pairs: [] });
+    expect(tracked.calls.some(call => /\b(bugs|bug_locations)\b/.test(call.sql))).toBe(false);
+    expect(() => findCrossLedgerDuplicates(db, { ledger_ids: ["absent"], mode }))
+      .toThrowError(expect.objectContaining({ code: "LEDGER_NOT_FOUND" }));
+  }
+});
 it("skips tokenization for a single populated ledger", () => {
   bug(); bug(); const lower = String.prototype.toLowerCase; let calls = 0;
   vi.spyOn(String.prototype, "toLowerCase").mockImplementation(function (this: string) {
     if (String(this).includes("sharedtoken")) calls++; return Reflect.apply(lower, this, []);
   });
-  expect(findCrossLedgerDuplicates(db, { ledger_ids: [ledger], mode: "title", min_similarity: 0 })).toEqual({ total: 0, returned: 0, truncated: false, pairs: [] }); expect(calls).toBe(0);
+  expect(findCrossLedgerDuplicates(db, { mode: "title", min_similarity: 0 })).toEqual({ total: 0, returned: 0, truncated: false, pairs: [] }); expect(calls).toBe(0);
 });
 it("stops maximum cluster scoring at one without losing members", () => {
   for (let i = 0; i < 12; i++) bug(); const has = Set.prototype.has; let comparisons = 0;

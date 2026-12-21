@@ -5,7 +5,7 @@ import { z } from "zod";
 import { MAX_CURSOR_CHARS } from "./cursors.js";
 import { assertSafeDefaultSelection, defaultDbPath, openDb, requireExistingDb, SCHEMA_VERSION } from "./db.js";
 import {
-  addScanTargets, findDuplicateCandidates, findLedgers, findSimilarBugs, hotspots, ledgerDetail, projectSummary, remainingWork,
+  addScanTargets, DUPLICATE_CLUSTER_MEMBER_CAP, findDuplicateCandidates, findLedgers, findSimilarBugs, hotspots, ledgerDetail, projectSummary, remainingWork,
   listBugs, listScanTargets, assignFiles, markFilesScanned, resetScanFiles, createList, addListItem, moveListItem,
   removeListItem, setListItemsDone, reopenListItems, listItems,
   assignListItems, listLists, getListTree, getListItem, readListItemField, removeList, assignLists, listWorkHistory,
@@ -1338,7 +1338,7 @@ server.registerTool("find_overlapping_bugs", {
         end: z.number().int().min(1),
       }),
       title_similarity: z.number().min(0).max(1).describe("Maximum pairwise title-token overlap among cluster members, rounded to two decimals. Ranking uses the unrounded score; one identical pair can score 1 while other members differ."),
-      members_total: z.number().int().min(0).describe("Total bugs in the cluster; bugs is capped, so this may exceed bugs.length."),
+      members_total: z.number().int().min(0).describe(`Full cluster size. Check for members_total > bugs.length. Only the first ${DUPLICATE_CLUSTER_MEMBER_CAP} members are listed.`),
       bugs: z.array(z.strictObject({
         bug_id: z.string(),
         revision: z.number().int().min(1),
@@ -1356,7 +1356,7 @@ server.registerTool("find_overlapping_bugs", {
 }, (args) => run(() => findDuplicateCandidates(db, args)));
 
 server.registerTool("find_similar_titles", {
-  description: "Find ranked possible-duplicate pairs by shared title words within one ledger, regardless of location. Already-marked duplicates are excluded. Review evidence before mark_duplicate; top bounds results, not comparison work.",
+  description: "Rank pairs by title tokens within one ledger, regardless of location. Excludes marked duplicates. Short numbers can differ even at score 1. Review evidence before mark_duplicate.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     min_title_similarity: z.number().min(0.1).max(1).optional().describe("Range 0.1 to 1; default 0.5. Pair bugs whose title-token Jaccard meets this threshold. top bounds returned pairs, not comparison work."),
@@ -2081,7 +2081,7 @@ const similarMatch = z.strictObject({
   }
 });
 server.registerTool("find_similar_to_bug", {
-  description: "Compare one qualified seed bug with exactly the selected candidate ledgers. Rank by title-token Jaccard similarity or recorded location overlap. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. Returns qualified canonical references and stored metadata under a strict UTF-8 result-data budget, with no source-file reads.",
+  description: "Compare one bug with exactly the selected ledgers by title-token Jaccard or recorded location overlap. Title matching ignores tokens shorter than three UTF-16 units, so short numbers can differ at score 1. If all tokens are short, identical normalized titles score 1. Returns canonical references and stored metadata within a UTF-8 byte budget. Reads no source files.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId, ledger_ids: discoveryLedgerSelection,
     mode: lenientEnum(["title", "location"]).optional(), threshold: z.number().min(0).max(1).optional().describe("Default 0.5. Location overlap scores 1; nonoverlaps are excluded."),
     include_resolved: z.boolean().optional().describe("Default true. False requires currently unresolved candidates."),
@@ -2096,7 +2096,7 @@ const draftSimilarMatch = similarMatch.safeExtend({ preview: z.strictObject({
   code_path: z.string().max(400), failure: z.string().max(400),
 }).optional().describe("Optional stored prose prefixes, at most 400 UTF-16 units each; omitted before identity stubs when the byte budget is tight.") });
 server.registerTool("find_similar_to_draft", {
-  description: "Check an unfiled title or line locations against reports in ledgers sharing the context ledger's original project_key, including closed ledgers and reviewed duplicates. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers and pass them to search_bugs. Use search_prior_work to include tasks and prior decisions. Creates no report. mode=location finds reports on the same lines, however they are worded. mode=title finds only titles that share words, so an empty result there does not mean the bug is new. Title matching normalizes Unicode; when there are no tokens of at least three UTF-16 units, identical normalized titles score 1. A match is only a candidate: read it before deciding that it is the same bug.",
+  description: "Check a draft without filing it. Searches the original project_key, including closed ledgers and marked duplicates. It does not search ledgers that are linked only through a project_id. For those, get IDs from list_project_ledgers and pass them to search_bugs. Use search_prior_work for tasks and prior decisions. Try mode=location for differently worded reports on the same lines. Title matching ignores tokens shorter than three UTF-16 units, so short numbers can differ at score 1. If all tokens are short, identical normalized titles score 1. Read the evidence before deciding.",
   inputSchema: z.strictObject({ ledger_id: nonBlank.describe("Existing context ledger determines the original project_key and repository; linked project membership does not expand the search."), title: nonBlank.optional(),
     locations: z.array(lineLocation).min(1).max(1000).optional().describe("Resolved positive line ranges for location mode; snippets are not accepted. Absolute or repository-relative paths are compared using physical path identity, without reading file contents."),
     mode: lenientEnum(["title", "location"]).optional().describe("Default title requires title. location requires locations. Only the selected signal is used."),
@@ -2146,12 +2146,12 @@ const crossLedgerBug = z.strictObject({
   canonical_bug_ref: qualifiedBugOutput.optional().describe("Present on a marked duplicate. Points to the current root, even outside the selection."),
 });
 server.registerTool("find_cross_ledger_duplicates", {
-  description: "Find possible-duplicate pairs from different ledgers by overlapping locations or title similarity. Both sides include ledger and bug IDs. Review candidates before reconciliation; limit bounds results, not comparison work.",
+  description: "Compare bugs across ledgers by location overlap or title similarity. Both sides include ledger and bug IDs. Marked duplicates stay eligible. If truncated, narrow ledger_ids or review a specific bug with find_similar_to_bug.",
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection, mode: lenientEnum(["location", "title"]).optional().describe("Default location: overlap in the same absolute file. title compares title-token sets."),
     include_resolved: z.boolean().optional().describe("Default true. False excludes resolved bugs, but unresolved refuted findings and duplicates remain eligible."),
     min_similarity: z.number().min(0).max(1).optional().describe("Title-mode threshold, default 0.6."),
-    limit: z.number().int().min(1).max(500).optional().describe("Default 100; range 1..500 candidate pairs. Bounds returned pairs, not comparison work."),
+    limit: z.number().int().min(1).max(500).optional().describe("Default 100. Range 1..500 pairs. All candidates are compared. No continuation cursor."),
   }),
   outputSchema: z.strictObject({
     total: z.number().int().min(0), returned: z.number().int().min(0), truncated: z.boolean(),

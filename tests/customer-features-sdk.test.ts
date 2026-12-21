@@ -222,6 +222,18 @@ describe("customer workflow features through the compiled MCP SDK", () => {
       .toMatchObject({ clusters: [{ file: "zzz.js", title_similarity: 1 }] });
   });
 
+  it("warns when score 1 can hide different short numbers in titles", async () => {
+    const { tools } = await client!.listTools();
+    for (const name of ["find_similar_to_draft", "find_similar_to_bug", "find_similar_titles"]) {
+      expect(tools.find(tool => tool.name === name)?.description).toMatch(/short numbers can differ/i);
+    }
+    const saved = await report("Handler 1 drops values");
+    expect(await call("find_similar_to_draft", { ledger_id: ledger, title: "Handler 2 drops values", threshold: 1 }))
+      .toMatchObject({ matches: [{ bug_id: saved.bug_id, score: 1, why: { overlap_tokens: ["drops", "handler", "values"] } }] });
+    expect(await call("find_similar_to_draft", { ledger_id: ledger, title: "Unrelated issue", threshold: 0 }))
+      .toMatchObject({ matches: [{ bug_id: saved.bug_id, score: 0 }] });
+  });
+
   it("finds exact short titles and canonically equivalent Unicode titles", async () => {
     const tools = (await client!.listTools()).tools;
     for (const name of ["find_similar_to_draft", "find_similar_to_bug"]) {

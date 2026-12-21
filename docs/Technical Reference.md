@@ -452,15 +452,22 @@ Location checks compare physical paths. Separate Git worktrees count as
 different locations even at the same commit. To compare reports across
 worktrees, try `find_cross_ledger_duplicates` with `mode:"title"`.
 Its `min_similarity` defaults to 0.6. Set it to 0.5 to match the default
-`threshold` of `find_similar_to_bug`. Both compare title tokens and can
-miss differently worded reports.
+`threshold` of `find_similar_to_bug`. Title comparisons can miss differently
+worded reports. A score of 1 can also hide differences. For example,
+`Handler 1 drops values` and `Handler 2 drops values` share all the tokens
+used for scoring. Tokens shorter than three UTF-16 units are ignored unless
+all tokens are short, in which case the whole normalized title is compared.
 
 `find_overlapping_bugs`, `find_similar_titles` and `find_cross_ledger_duplicates`
 return each candidate's `revision`. After reviewing the evidence, pass the
 source and target revisions to `mark_duplicate` as `expected_revision` and
 `expected_target_revision`. Cross-ledger results retain marked duplicates.
 Their `canonical_bug_ref` identifies the current root. Skip pairs that already
-share a root.
+share a root. If `truncated` is true, raising `limit` can show up to 500
+pairs. There is no next page. Narrow `ledger_ids` or use
+`find_similar_to_bug` to check a specific report. For same-ledger overlap
+clusters, compare `members_total` with the number of bugs listed. Each
+cluster lists at most 1,000 bugs.
 
 Before reviewing a bug, request `fields=["evidence_counts"]` in either compact
 reader. Save the returned `revision` and `evidence_counts` (notes and attachments)

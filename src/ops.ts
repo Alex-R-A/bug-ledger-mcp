@@ -5615,6 +5615,7 @@ export function findCrossLedgerDuplicates(db: Db, args: {
       };
     };
     const selected = changeFeedSelection(db, args.ledger_ids);
+    if (selected?.length === 1) return { total: 0, returned: 0, truncated: false, pairs: [] };
     const where: string[] = [];
     const params: string[] = [];
     if (selected !== null) { where.push(`b.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
@@ -5624,37 +5625,42 @@ export function findCrossLedgerDuplicates(db: Db, args: {
       registerLocationPath(db);
       // Full-path equality excludes unrelated repositories sharing a relative
       // filename. Grouping collapses repeated and additional-anchor overlaps.
-      // Resolve every candidate path once before joining it to other anchors.
+      // Count the same grouped pairs used for ordering. Only join full bug
+      // details and send them to JS for the requested prefix.
       const matches = db.prepare(`WITH candidate_locations AS MATERIALIZED (
         SELECT b.ledger_id, b.seq, loc.start_line, loc.end_line, ${ABSOLUTE_LOCATION_SQL} AS absolute_path
         FROM bug_locations loc JOIN bugs b ON b.ledger_id=loc.ledger_id AND b.seq=loc.bug_seq
         JOIN ledgers l ON l.id=b.ledger_id${whereSql}${whereSql ? " AND " : " WHERE "}
           typeof(loc.start_line)='integer' AND typeof(loc.end_line)='integer'
           AND loc.start_line>=1 AND loc.end_line>=loc.start_line AND loc.end_line<=9007199254740991
-      ), overlap_pairs AS (
+      ), overlap_pairs AS MATERIALIZED (
         SELECT a.ledger_id AS left_ledger_id, a.seq AS left_seq, z.ledger_id AS right_ledger_id, z.seq AS right_seq,
           json_group_array(DISTINCT a.absolute_path) AS files_json
         FROM candidate_locations a JOIN candidate_locations z
           ON a.absolute_path=z.absolute_path AND a.ledger_id<z.ledger_id
           AND a.start_line<=z.end_line AND z.start_line<=a.end_line
         GROUP BY a.ledger_id,a.seq,z.ledger_id,z.seq
-      ) SELECT p.*, ba.public_id AS left_public_id, ba.title AS left_title, ba.resolution AS left_resolution,
+      ), first_pairs AS (
+        SELECT * FROM overlap_pairs ORDER BY left_ledger_id,left_seq,right_ledger_id,right_seq LIMIT ?
+      ) SELECT p.*, (SELECT COUNT(*) FROM overlap_pairs) AS total,
+          ba.public_id AS left_public_id, ba.title AS left_title, ba.resolution AS left_resolution,
           ba.revision AS left_revision, ba.duplicate_of_uid AS left_duplicate,
           bz.public_id AS right_public_id, bz.title AS right_title, bz.resolution AS right_resolution,
           bz.revision AS right_revision, bz.duplicate_of_uid AS right_duplicate
-        FROM overlap_pairs p JOIN bugs ba ON ba.ledger_id=p.left_ledger_id AND ba.seq=p.left_seq
+        FROM first_pairs p JOIN bugs ba ON ba.ledger_id=p.left_ledger_id AND ba.seq=p.left_seq
           JOIN bugs bz ON bz.ledger_id=p.right_ledger_id AND bz.seq=p.right_seq
         ORDER BY p.left_ledger_id,p.left_seq,p.right_ledger_id,p.right_seq`);
       const pairs: { left: ReturnType<typeof publicBug>; right: ReturnType<typeof publicBug>; similarity: number; files: string[] }[] = [];
       let total = 0;
-      for (const row of matches.iterate(...params) as IterableIterator<{
+      for (const row of matches.iterate(...params, limit) as IterableIterator<{
+        total: number;
         left_ledger_id: string; left_seq: number; left_public_id: string | null; left_title: string; left_resolution: string;
         left_revision: number; left_duplicate: string | null;
         right_ledger_id: string; right_seq: number; right_public_id: string | null; right_title: string; right_resolution: string; files_json: string;
         right_revision: number; right_duplicate: string | null;
       }>) {
-        total++;
-        if (pairs.length < limit) pairs.push({
+        total = row.total;
+        pairs.push({
           left: publicBug({ ledger_id: row.left_ledger_id, seq: row.left_seq, public_id: row.left_public_id, title: row.left_title,
             resolution: row.left_resolution, revision: row.left_revision, duplicate_of_uid: row.left_duplicate }),
           right: publicBug({ ledger_id: row.right_ledger_id, seq: row.right_seq, public_id: row.right_public_id, title: row.right_title,
