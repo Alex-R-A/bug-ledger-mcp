@@ -118,6 +118,7 @@ describe("compiled MCP cursor bounds", () => {
       "list_attachments.cursor": MAX_CURSOR_CHARS,
       "list_bug_changes.cursor": MAX_CURSOR_CHARS,
       "search_bugs.cursor": MAX_CURSOR_CHARS,
+      "find_cross_ledger_duplicates.cursor": MAX_CURSOR_CHARS,
       "search_prior_work.cursor": 512,
       "search_attachments.cursor": 512,
       "list_bug_references.cursor": MAX_CURSOR_CHARS,

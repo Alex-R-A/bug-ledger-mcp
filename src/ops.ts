@@ -3060,7 +3060,9 @@ export function listScanTargets(db: Db, args: {
       }
       afterPath = cursor.after_path;
       if (!args.live) {
-        if (!cursor.fingerprint) throw new LedgerError("Invalid list_files cursor. Restart without a cursor.", { code: "INVALID_CURSOR", field: "cursor" });
+        if (!cursor.fingerprint) throw new LedgerError("Invalid list_files cursor. Restart without a cursor.", {
+          code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+        });
         previousFingerprint = cursor.fingerprint;
       }
     }
