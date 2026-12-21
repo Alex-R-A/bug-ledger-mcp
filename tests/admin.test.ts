@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { APPLICATION_ID, canonicalDbPath, openDb, SCHEMA_VERSION, type Db } from "../src/db.js";
-import { addBug, addScanTargets, appendBugNote, editBug, createList, addListItem, addAttachment } from "../src/ops.js";
+import { addBug, addScanTargets, markFilesScanned, appendBugNote, editBug, createList, addListItem, addAttachment } from "../src/ops.js";
+import { appendQueueItemNote } from "../src/queues.js";
 import { createLedgerIntent } from "../src/workflow.js";
 import { addRelatedLink, appendLedgerNote } from "../src/extended-ops.js";
 import { addBugReference } from "../src/bug-references.js";
@@ -144,6 +145,30 @@ afterEach(() => {
 });
 
 describe("db:empty task", () => {
+  it.each(["ledger_record_notes", "ledger_project_note_receipts", "ledger_scan_fingerprints"])(
+    "refuses before deleting any owners when %s has data", table => {
+      populateEveryTable();
+      const note = { request_id: "note", actor_id: "reviewer", text: "Keep this evidence" };
+      if (table === "ledger_record_notes") appendQueueItemNote(db, { ...note, queue_id: "Q-kept", item_id: "QI-kept" });
+      if (table === "ledger_project_note_receipts") {
+        const { project_id } = findProjects(db, { project_key: "test_project" }).projects[0];
+        appendProjectNote(db, { ...note, project_id });
+      }
+      if (table === "ledger_scan_fingerprints") {
+        const ledger_id = db.prepare("SELECT id FROM ledgers").pluck().get() as string;
+        markFilesScanned(db, { ledger_id, paths: ["app.ts"], actor_id: "scanner", capture_hashes: true });
+      }
+      const rows = () => db.prepare(`SELECT * FROM ${table}`).all();
+      const before = tableCounts(db), retained = rows();
+      expect(retained).toHaveLength(1);
+      const result = runEmpty("--confirm-empty", dbPath);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Reset refused because " + table);
+      expect(tableCounts(db)).toEqual(before);
+      expect(rows()).toEqual(retained);
+    },
+  );
+
   it("requires an explicit confirmation and absolute existing path without deleting data", () => {
     populateEveryTable();
     const before = tableCounts(db);

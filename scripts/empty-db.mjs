@@ -21,11 +21,15 @@ const tables = [
   "bug_references", "record_links", "ledger_notes", "bug_move_aliases", "attachments", "bug_events", "work_events",
   "list_items", "lists", "edit_log", "bug_notes", "bug_locations", "bugs", "scan_targets", "ledgers",
 ];
-// Created only once a queue result has been saved.
-if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ledger_queue_results'").get()) tables.unshift("ledger_queue_results");
-
 try {
   const counts = db.transaction(() => {
+    const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
+    for (const table of ["ledger_record_notes", "ledger_project_note_receipts", "ledger_scan_fingerprints"]) {
+      if (exists.get(table) && db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) {
+        throw new Error(`Reset refused because ${table} contains data that would lose its owner. No rows were deleted.`);
+      }
+    }
+    if (exists.get("ledger_queue_results")) tables.unshift("ledger_queue_results");
     const deletedLedgers = db.prepare("SELECT COUNT(*) AS count FROM ledgers").get().count;
     const deletedBugs = db.prepare("SELECT COUNT(*) AS count FROM bugs").get().count;
     for (const table of tables) db.prepare(`DELETE FROM ${table}`).run();

@@ -141,6 +141,7 @@ describe("staged feature contracts through the compiled MCP SDK", () => {
       if (!Array.isArray(response.content) || response.content[0]?.type !== "text") throw new Error("Expected structured error text");
       const error = JSON.parse(response.content[0].text) as { code: string; existing_project_id: string; suggested_tools: string[] };
       expect(error).toMatchObject({ code: "PROJECT_KEY_TAKEN", existing_project_id: created.project_id, suggested_tools: ["get_project"] });
+      expect(error).toMatchObject({ error: expect.stringContaining("existing_project_id as project_id to get_project") });
       expect(await call("get_project", { project_id: error.existing_project_id })).toMatchObject({ project_id: created.project_id, project_key: "safety_audit" });
     }
   });
@@ -366,11 +367,30 @@ describe("staged feature contracts through the compiled MCP SDK", () => {
     const link = async (parent_id: string, child_id: string) => call<ReturnType<typeof linkChildProject>>("link_child_project", { parent_id, child_id, expected_revision: (await project(parent_id)).revision, actor_id: actor });
     await link(parent.project_id, child.project_id); await link(parent.project_id, middle.project_id); await link(middle.project_id, child.project_id);
     expect(await call("find_projects", { parent_id: parent.project_id })).toMatchObject({ total: 2 });
+    const parents = { child_id: child.project_id }, members = { ledger_id: ledger };
+    type Page = { projects: { project_id: string }[]; total: number; next_cursor: string };
+    const first = await call<Page>("find_projects", { ...parents, limit: 1 });
+    expect(first.total).toBe(2);
+    const second = await call<Page>("find_projects", { ...parents, cursor: first.next_cursor });
+    expect([...first.projects, ...second.projects].map(p => p.project_id).sort()).toEqual([parent.project_id, middle.project_id].sort());
+    expect(second.next_cursor).toBeNull();
+    const linked = await call<Page>("find_projects", { ...members, limit: 1 });
+    expect(linked.total).toBe(3); // Includes the original project, excludes the indirect middle project.
+    expect(await call("find_projects", { ...parents, ...members })).toMatchObject({ total: 1, projects: [{ project_id: parent.project_id }] });
+    expect(await call("find_projects", { ...parents, parent_id: parent.project_id })).toMatchObject({ total: 1, projects: [{ project_id: middle.project_id }] });
+    await failure("find_projects", { ...members, cursor: first.next_cursor }, "CURSOR_MISMATCH");
+    await failure("find_projects", { cursor: linked.next_cursor }, "CURSOR_MISMATCH");
+    await failure("find_projects", { ledger_id: "missing" }, "LEDGER_NOT_FOUND");
+    await failure("find_projects", { child_id: "missing" }, "PROJECT_NOT_FOUND");
     expect(await call("list_project_ledgers", { project_id: parent.project_id, include_descendants: true })).toMatchObject({ total: 1, returned: 1, ledgers: [{ kind: "ledger", ledger_id: ledger }] });
     await failure("link_child_project", { parent_id: child.project_id, child_id: parent.project_id, expected_revision: (await project(child.project_id)).revision, actor_id: actor }, "PROJECT_CYCLE");
     await call("unlink_project_ledger", { project_id: parent.project_id, ledger_id: ledger, expected_revision: (await project(parent.project_id)).revision, actor_id: actor });
+    await failure("find_projects", { ...members, cursor: linked.next_cursor }, "CURSOR_STALE");
+    expect(await call("find_projects", members)).toMatchObject({ total: 2 });
     expect(await call("list_project_ledgers", { project_id: parent.project_id })).toMatchObject({ total: 0 });
     await call("unlink_child_project", { parent_id: parent.project_id, child_id: child.project_id, expected_revision: (await project(parent.project_id)).revision, actor_id: actor });
+    await failure("find_projects", { ...parents, cursor: first.next_cursor }, "CURSOR_STALE");
+    expect(await call("find_projects", parents)).toMatchObject({ total: 1, projects: [{ project_id: middle.project_id }] });
     expect(await call("list_project_ledgers", { project_id: parent.project_id, include_descendants: true })).toMatchObject({ total: 1 });
     expect(await call("project_summary", { project_key: "staged-sdk" })).toMatchObject({ ledger_counts: { total: 1 } });
     await failure("project_summary", { project_key: "parent" }, "PROJECT_NOT_FOUND");

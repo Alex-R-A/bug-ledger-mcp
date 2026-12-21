@@ -9,6 +9,43 @@ let work = "";
 afterEach(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
 describe("build publication and source identity", () => {
+  it("keeps npm pack output valid JSON and still checks bundled files", () => {
+    work = mkdtempSync(join(tmpdir(), "ledger-pack-json-"));
+    const dep = join(work, "node_modules/better-sqlite3");
+    for (const path of ["dist", "scripts", "docs", "native", "node_modules/better-sqlite3"]) mkdirSync(join(work, path), { recursive: true });
+    copyFileSync("scripts/build-prebuilds.mjs", join(work, "scripts/build-prebuilds.mjs"));
+    const { prepack } = JSON.parse(readFileSync("package.json", "utf8")).scripts;
+    writeFileSync(join(work, "package.json"), JSON.stringify({
+      name: "fixture", version: "1.0.0", files: ["dist"], dependencies: { "better-sqlite3": "1.0.0" },
+      scripts: { build: "echo build-output", prepack },
+    }));
+    writeFileSync(join(dep, "package.json"), JSON.stringify({ name: "better-sqlite3", version: "1.0.0" }));
+    writeFileSync(join(work, "README.md"), "fixture");
+    writeFileSync(join(work, "dist/build-info.json"), JSON.stringify({ commit: "fixture" }));
+    const sums = [];
+    for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
+      const dir = join(work, "prebuilds", platform);
+      mkdirSync(dir, { recursive: true });
+      const files = ["db-file-helper", "native-capture.node"];
+      if (platform.startsWith("linux")) files.push("better_sqlite3.node", "better-sqlite3.version");
+      for (const file of files) {
+        writeFileSync(join(dir, file), "1.0.0");
+        sums.push(createHash("sha256").update("1.0.0").digest("hex") + "  " + platform + "/" + file);
+      }
+    }
+    writeFileSync(join(work, "prebuilds/SHA256SUMS"), sums.join("\n") + "\n");
+    const check = () => spawnSync("npm", ["pack", "--dry-run", "--json"], {
+      cwd: work, env: { ...process.env, HOME: work, npm_config_offline: "true" }, encoding: "utf8",
+    });
+    const clean = check();
+    expect(clean.status, clean.stderr).toBe(0);
+    expect(JSON.parse(clean.stdout)).toMatchObject([{ name: "fixture" }]);
+    writeFileSync(join(dep, "fixture.txt"), work);
+    const rejected = check();
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr + rejected.stdout).toContain("fixture.txt");
+  });
+
   it("preserves the last complete build on compiler failure and binds successful output to its source snapshot", async () => {
     work = mkdtempSync(join(tmpdir(), "ledger-build-safety-"));
     const repo = join(work, "repo"), barrier = join(work, "barrier");

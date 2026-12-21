@@ -114,7 +114,7 @@ export function createProject(db: Db, args: { project_key: string; name: string;
   const projectKey = key(args.project_key), description = args.description === undefined ? "" : args.description; text(description, "description", false);
   return immediate(db, () => {
     const existing = db.prepare("SELECT id FROM projects WHERE project_key=?").get(projectKey) as { id: string } | undefined;
-    if (existing) throw new LedgerError("A project already has this normalized project_key. Use get_project with existing_project_id to recover it.", {
+    if (existing) throw new LedgerError("A project already has this normalized project_key. Pass existing_project_id as project_id to get_project.", {
       code: "PROJECT_KEY_TAKEN", field: "project_key", extra: { existing_project_id: existing.id, suggested_tools: ["get_project"] },
     });
     const projectId = id("P"), at = nowIso();
@@ -293,7 +293,7 @@ function page<T>(rows: Iterable<T>, args: { limit: number; maxChars: number; tot
     max_chars: args.maxChars, budget_scope: "records", records };
 }
 
-export function findProjects(db: Db, args: PageArgs & { project_key?: string; name_fragment?: string; parent_id?: string } = {}) {
+export function findProjects(db: Db, args: PageArgs & { project_key?: string; name_fragment?: string; parent_id?: string; child_id?: string; ledger_id?: string } = {}) {
   const options = pageOptions(args);
   if (args.project_key !== undefined) {
     if (typeof args.project_key !== "string" || !args.project_key.trim()) throw new LedgerError("project_key must be non-empty text.", { code: "INVALID_TEXT", field: "project_key" });
@@ -303,12 +303,18 @@ export function findProjects(db: Db, args: PageArgs & { project_key?: string; na
   if (args.name_fragment !== undefined) registerTextContains(db);
   return snapshot(db, () => {
     if (args.parent_id !== undefined) projectRow(db, args.parent_id);
+    if (args.child_id !== undefined) projectRow(db, args.child_id);
+    if (args.ledger_id !== undefined) requireLedger(db, args.ledger_id);
     // Explicit project keys include preserved legacy keys; discovery matches raw keys exactly.
-    const scope = createHash("sha256").update(JSON.stringify(["projects", args.project_key ?? null, args.name_fragment ?? null, args.parent_id ?? null])).digest("hex"), previous = cursor(args.cursor, scope);
+    const scope = createHash("sha256").update(JSON.stringify(["projects", args.project_key ?? null, args.name_fragment ?? null, args.parent_id ?? null,
+      ...(args.child_id === undefined && args.ledger_id === undefined ? [] : [args.child_id ?? null, args.ledger_id ?? null])])).digest("hex");
+    const previous = cursor(args.cursor, scope);
     const where: string[] = [], params: unknown[] = [];
     if (args.project_key !== undefined) { where.push("p.project_key=?"); params.push(args.project_key); }
     if (args.name_fragment !== undefined) { where.push("ledger_text_contains(p.name,?)=1"); params.push(args.name_fragment); }
     if (args.parent_id !== undefined) { where.push("EXISTS(SELECT 1 FROM project_links e WHERE e.parent_id=? AND e.child_id=p.id)"); params.push(args.parent_id); }
+    if (args.child_id !== undefined) { where.push("p.id IN (SELECT parent_id FROM project_links WHERE child_id=?)"); params.push(args.child_id); }
+    if (args.ledger_id !== undefined) { where.push("p.id IN (SELECT project_id FROM project_ledgers WHERE ledger_id=?)"); params.push(args.ledger_id); }
     const filter = where.length ? where.join(" AND ") : "1";
     const info = fingerprint(db.prepare(`SELECT p.id,p.revision FROM projects p WHERE ${filter} ORDER BY p.id`).raw().iterate(...params) as Iterable<unknown[]>); stale(previous, info.fingerprint);
     const after = previous === undefined ? "" : " AND p.id>?", pageParams = previous === undefined ? params : [...params, previous.after];

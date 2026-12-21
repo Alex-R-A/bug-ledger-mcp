@@ -10,7 +10,9 @@ const protectedFields: Record<string, readonly string[]> = {
   create_list: ["data"],
   add_list_item: ["data", "child_list_data"],
   mark_list_items_done: ["resolution"],
-  enqueue_queue_item: ["data"],
+  edit_task: ["data"],
+  enqueue_queue_item: ["data", "items"],
+  finish_queue_item: ["result"],
 };
 const numberToken = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
 

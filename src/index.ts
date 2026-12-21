@@ -511,6 +511,7 @@ MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
 
 PROJECTS AND PRODUCT FEEDBACK
 - create_project/find_projects/get_project/update_project manage named first-class projects. create_ledger automatically links its legacy key project. link_project_ledger/unlink_project_ledger support multiple memberships without rewriting ledger.project_key; project_summary(project_key) retains legacy grouping.
+- In find_projects, pass parent_id for direct children, child_id for direct parents or ledger_id for direct memberships. All filters must match.
 - link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain project context. Use request_id for retries and query to filter notes. For the latest project note use order=newest and limit=1. For metadata alone use include_text=false. Project pages budget serialized records or explicit discovery stubs and have no first-record exception, except that list_project_notes with max_chars omitted always returns its first note. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
 - report_mcp_feedback submits an explicit suspected Ledger MCP bug or feature request to the shared product inbox, not a project defect. actor_id, model and request_id are mandatory. Only supplied content/references and server build context are captured; no automatic private argument or database-path capture. Do not submit secrets.
 - Reply to needs_info with append_mcp_feedback_note. Replies leave status unchanged. Repeating a status saves no new reason.
@@ -667,15 +668,19 @@ const projectMutationInput = { project_id: nonBlank, expected_revision: expected
 const projectLedgerMutationOutput = z.strictObject({ project_id: z.string(), ledger_id: z.string(), linked: z.boolean(), changed: z.boolean(), revision: z.number().int().min(1) });
 const projectChildMutationOutput = z.strictObject({ parent_id: z.string(), child_id: z.string(), linked: z.boolean(), changed: z.boolean(), revision: z.number().int().min(1), child_revision: z.number().int().min(1) });
 server.registerTool("create_project", {
-  description: "Create a first-class project with a unique normalized project_key, name and optional description. On PROJECT_KEY_TAKEN, use existing_project_id with get_project. Projects organize multiple ledgers and shared child projects. Existing project_summary(project_key) continues grouping legacy ledger keys independently of these memberships.",
+  description: "Create a first-class project with a unique normalized project_key, name and optional description. On PROJECT_KEY_TAKEN, pass existing_project_id as project_id to get_project. Projects organize multiple ledgers and shared child projects. Existing project_summary(project_key) continues grouping legacy ledger keys independently of these memberships.",
   inputSchema: z.strictObject({ project_key: nonBlank, name: nonBlank, description: inputText.optional(), actor_id: actor, model: nonBlank.optional() }),
   outputSchema: projectRecord, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, args => run(() => createProject(db, args)));
 server.registerTool("find_projects", {
-  description: "Discover first-class projects by exact stored project_key, name substring or direct parent. Normal kind=project records omit descriptions. Oversized legacy records become kind=truncated identity/revision stubs with explicit omitted_fields, so discovery can progress. Preserved legacy keys match literally. Matching metadata changes invalidate cursors.",
+  description: "Find projects by exact stored key, name substring, direct parent, direct child or directly linked ledger. All filters must match. Results omit descriptions. Oversized records keep project_id, revision and omitted_fields. Restart if matching metadata changes.",
   inputSchema: z.strictObject({ project_key: z.string().refine(value => {
     try { assertWellFormedText(value, "project_key"); return value.trim().length > 0; } catch { return false; }
-  }, "Must be nonblank well-formed text.").optional().describe("Exact stored key, preserving legacy spelling and length; not normalized on read."), name_fragment: nonBlank.optional().describe("Case-insensitive name substring; uses Unicode lowercase with Greek sigma forms treated alike."), parent_id: nonBlank.optional(), ...projectPageInput }),
+  }, "Must be nonblank well-formed text.").optional().describe("Exact stored key, preserving legacy spelling and length; not normalized on read."), name_fragment: nonBlank.optional().describe("Case-insensitive name substring; uses Unicode lowercase with Greek sigma forms treated alike."),
+    parent_id: nonBlank.optional().describe("Return direct children of this project."),
+    child_id: nonBlank.optional().describe("Return direct parents of this project."),
+    ledger_id: nonBlank.optional().describe("Return projects directly linked to this ledger. Excludes inherited memberships."),
+    ...projectPageInput }),
   outputSchema: z.strictObject({ ...projectPageOutput, projects: z.array(z.discriminatedUnion("kind", [
     projectRecord.omit({ description: true }).extend({ kind: z.literal("project") }),
     z.strictObject({ kind: z.literal("truncated"), project_id: z.string(), revision: z.number().int().min(1),
@@ -684,7 +689,7 @@ server.registerTool("find_projects", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => findProjects(db, args)));
 server.registerTool("get_project", {
-  description: "Read one first-class project's metadata, current revision and direct ledger, child, parent and note counts. Use list_project_ledgers for its ledgers and find_projects(parent_id) for direct children.",
+  description: "Read one first-class project's metadata, current revision and direct ledger, child, parent and note counts. Use list_project_ledgers for its ledgers, find_projects(parent_id) for direct children and find_projects(child_id) for direct parents.",
   inputSchema: z.strictObject({ project_id: nonBlank }),
   outputSchema: projectRecord.extend({ counts: z.strictObject({ direct_ledgers: z.number().int().min(0), child_projects: z.number().int().min(0), parent_projects: z.number().int().min(0), notes: z.number().int().min(0) }) }),
   annotations: { readOnlyHint: true, openWorldHint: false },
@@ -1552,7 +1557,7 @@ server.registerTool("take_queue_item", {
 
 server.registerTool("finish_queue_item", {
   description: "Finish queue work using its current reservation token and reserving actor. The ledger must be open to finish an entry; repeating completed work with that token is a no-op even after closure. Never closes a linked bug or completes a linked task. Pass result to save the outcome. Once finished, use append_queue_item_note for corrections.",
-  inputSchema: queueReservationInput.extend({ expected_note_count: expectedNoteCount, result: boundedJson.optional().describe("The outcome, for example {\"summary\":\"No issues in this file\",\"bug_ids\":[]}. JSON up to 40000 serialized characters. It cannot be changed after finishing.") }),
+  inputSchema: queueReservationInput.extend({ expected_note_count: expectedNoteCount, result: boundedJson.optional().describe("The outcome, for example {\"summary\":\"No issues in this file\",\"bug_ids\":[]}. JSON up to 40000 serialized characters. Send precise decimals as strings. The saved result is final.") }),
   outputSchema: queueSettlementOutput,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, args => run(() => finishQueueItem(db, args)));
@@ -2213,7 +2218,7 @@ server.registerTool("edit_task", {
   inputSchema: z.strictObject({ item_id: storedWorkId, list_id: storedWorkId.describe("The item's owning list from the same read as expected_list_revision."),
     expected_list_revision: expectedRevision.describe("Owning list_revision from the same get_list_item read as list_id."), actor_id: actor,
     content: nonBlank.optional().describe("The complete new text. Omit to keep the current text."),
-    data: z.union([z.null(), boundedJson]).optional().describe("The complete new JSON data, replacing all of the current data. null removes it; omit to keep it.") })
+    data: z.union([z.null(), boundedJson]).optional().describe("The complete new JSON data, replacing all of the current data. null removes it; omit to keep it. Send precise decimals as strings.") })
     .refine(args => args.content !== undefined || args.data !== undefined, "Pass content, data or both."),
   outputSchema: z.strictObject({ item_id: z.string(), ledger_id: z.string(), changed: z.array(z.enum(["content", "data"])).describe("Empty when the task already had these values."), list_revision: z.number().int().min(1) }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },

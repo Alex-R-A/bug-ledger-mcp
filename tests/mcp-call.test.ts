@@ -51,6 +51,38 @@ function runCli(tool: string, args?: unknown): Promise<CliResult> {
 }
 
 describe("mcp-call.mjs process exit codes", () => {
+  it("rejects lossy task edits, batched data and final results before writing", async () => {
+    const actor_id = "cli";
+    async function call(tool: string, args: object) {
+      const result = await runCli(tool, args);
+      expect(result.code, result.stderr + result.stdout).toBe(0);
+      return JSON.parse(result.stdout);
+    }
+    const { ledger_id } = await call("create_ledger", { project_key: "decimal", repo_path: work, name: "measurements" });
+    const { list_id } = await call("create_list", { ledger_id, name: "tasks", actor_id });
+    const { item_id } = await call("add_list_item", { actor_id, list_id, content: "Original" });
+    const { list_revision } = await call("get_list_item", { item_id });
+    const { queue: { queue_id } } = await call("create_queue", { ledger_id, actor_id, name: "results", mode: "fifo" });
+    const value = { readings: ["literal"] };
+    const edit = { list_id, item_id, actor_id, expected_list_revision: list_revision, content: "Edited", data: value };
+    const batch = { queue_id, actor_id, request_id: "add", items: [{ content: "First" }, { content: "Second", data: value }] };
+    async function reject(tool: string, args: object, number: string) {
+      const result = await runCliArgv([tool, JSON.stringify(args).replace('"literal"', number)]);
+      expect(result.code, result.stderr + result.stdout).toBe(1);
+      expect(result.stdout).toContain("exact decimal value");
+    }
+    await reject("edit_task", edit, "0.10000000000000001");
+    expect(await call("get_list_item", { item_id })).toMatchObject({ list_revision, item: { content: "Original" } });
+    await reject("enqueue_queue_item", batch, "1e-400");
+    expect(await call("list_queue_items", { queue_id })).toMatchObject({ items: [] });
+    expect(await call("enqueue_queue_item", batch)).toMatchObject({ created: true });
+    const held = await call("take_queue_item", { queue_id, actor_id, request_id: "take" });
+    const finish = { queue_id, actor_id, item_id: held.item.item_id, reservation_token: held.claim.reservation_token };
+    await reject("finish_queue_item", { ...finish, result: value }, "0.10000000000000001");
+    const exact = { readings: ["0.10000000000000001", 0.1, "1e-400"] };
+    expect(await call("finish_queue_item", { ...finish, result: exact })).toMatchObject({ changed: true, item: { result: exact } });
+  });
+
   it("preserves numeric input literals for the server to reject before writing", async () => {
     const created = await runCli("create_ledger", { project_key: "cli-numbers", repo_path: work, name: "numeric evidence" });
     expect(created.code, created.stderr).toBe(0);

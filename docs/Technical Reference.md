@@ -133,13 +133,20 @@ full current task. Stored tasks and historical link receipts stay intact.
 
 Recorded queue outcomes can be recovered after ledger closure without changing
 the archive. New work still requires an open ledger. Retrying JSON data permits
-reordered object keys; array order and actual values must remain the same.
+reordered object keys. Keep array order and values unchanged. For task and
+queue data, including batch entries and final results, send exact decimals
+as strings if JSON number conversion would round them. Ledger rejects lossy
+numeric literals it receives. It cannot detect rounding in the sending client.
 
 First-class project links do not redefine a ledger's original `project_key`.
-`project_summary` and existing project-key searches keep that grouping. Use
-`find_projects` to discover project records and `list_project_ledgers` for explicit
-membership, optionally including descendants. Project metadata and membership
-changes use revision checks.
+`project_summary` and project-key searches keep that grouping. For direct
+links, use `find_projects` with `ledger_id` for projects containing a ledger,
+`child_id` for a project's parents, or `parent_id` for its children. All
+filters must match. Use `list_project_ledgers` to go from a project to its
+ledgers, optionally including descendants. On `PROJECT_KEY_TAKEN`, pass
+`existing_project_id` as `project_id` to `get_project`. Project metadata and
+membership changes use revision checks.
+
 Project and membership discovery preserve raw legacy keys. Oversized metadata
 becomes an explicit `kind=truncated` identity stub with `omitted_fields`, plus
 the project revision for project records. Use `get_project` or `ledger_summary`
@@ -702,7 +709,11 @@ package's `dist/`, and a helper in `dist/` is used in preference to the prebuilt
 one. Setup stops if either helper is missing. It reuses the database and
 requires the same server path as other registered clients. On first setup it uses
 `--database`, then `LEDGER_DB`, then the versioned default under `~/.ledger`.
-It can create a new database. If other database files make the default
+Before creating a database, setup checks the settings location and stages
+the proposed JSON or JSONC edit in memory. Give OpenCode an object such as
+`{}` if its settings file is empty or contains only comments. Setup rejects
+duplicate Ledger enablement keys and checks that saved Node commands are
+executable. If other database files make the default
 ambiguous, select the verified current file explicitly. Repeating setup from
 the same release repairs a missing `LEDGER_REQUIRE_EXISTING_DB=1` setting.
 That flag stops future launches from replacing a missing file with an empty
@@ -851,7 +862,13 @@ Continue in the same shell. For a built source checkout, substitute
 
 1. Check the database path, schema, ledger count and registered clients in
    the doctor output. Record the old `server` path for rollback. Doctor reads
-   global settings and cannot see project overrides.
+   global settings and cannot see project overrides. For a startup check,
+   run `"$ledger" doctor --probe`. It starts the configured server with each
+   distinct saved Node command on a temporary empty database. It checks
+   the build, schema and database path, then removes the temporary files.
+   `startup_probe` reports `passed` or `skipped` on success. You can combine
+   `--probe` with `--running-commit`. Only the client can confirm its live
+   connection.
 2. Close clients and stop writers. Keep the old installation. Run
    `"$ledger" upgrade` to select the new package for all registered clients.
    A switch makes a verified backup and tests the new server on a disposable
@@ -870,7 +887,11 @@ For a standalone backup at any time, run `"$ledger" backup`. It includes
 committed writes in the write-ahead log and checks schema, integrity, foreign
 keys and ledger count. The backup closes its source connection once copying
 finishes, so verification of the copy does not hold a read transaction on the
-source. Keep the verified file under `~/.ledger/backups/`.
+source. The registered database may be read-only if SQLite can read its
+current state, including any required sidecars. The backup command syncs
+the file and its directory entries before reporting success. If directory
+sync fails after the rename, keep the reported copy and retry the backup
+before relying on it. Keep verified files under `~/.ledger/backups/`.
 To also check the stored length and hash of every attachment, including
 task notes, run `"$ledger" backup --deep`. This reads the attachment bodies
 from the snapshot and takes extra time for large collections. A mismatch
@@ -1007,11 +1028,10 @@ match that file, and unless the build is stamped with a clean commit
 
 `npm run db:empty` is a destructive maintenance reset. It requires an absolute
 database path and explicit confirmation, and also rebuilds this checkout first.
-It leaves optional scan fingerprint history in `ledger_scan_fingerprints`,
-including paths, actors, timestamps and hashes. Queue and feedback notes
-in `ledger_record_notes` also remain after their parent records are reset.
-Project note receipt IDs, request keys and revisions in
-`ledger_project_note_receipts` also survive the reset.
+It refuses before deleting any rows if `ledger_scan_fingerprints`,
+`ledger_record_notes` or `ledger_project_note_receipts` contains data.
+This keeps scan history, queue and feedback notes, and project note
+receipts together with the records they reference.
 Task notes share the existing attachment reset behavior. The reset does
 not securely erase storage. Do not use it on data you intend to keep.
 If the reset commits but its WAL checkpoint fails, the JSON result reports

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -37,6 +37,61 @@ describe("bug-ledger-mcp setup", () => {
     }
     expect(refused(run(["setup", "codex"], { env: { PATH: home } }))).toContain("codex CLI");
     expect(readdirSync(home)).toEqual(["first"]);
+  });
+
+  it("refuses uneditable or ambiguous settings before initializing the database", () => {
+    const config = join(home, ".config/opencode/opencode.jsonc");
+    mkdirSync(dirname(config), { recursive: true });
+    for (const body of ["", "// local servers", '{"mcp":{"ledger":{"enabled":false,"enabled":true}}}',
+      '{"mcp":{"ledger":{"disabled":true,"disabled":false}}}']) {
+      writeFileSync(config, body);
+      const result = run(["setup", "opencode"]);
+      expect(refused(result)).toContain(body.startsWith("{") ? "duplicate Ledger" : "unsupported structure");
+      expect(result.stdout).not.toContain("Creating");
+      expect(readFileSync(config, "utf8")).toBe(body);
+      expect(existsSync(defaultDatabase())).toBe(false);
+    }
+  });
+
+  it("rejects a saved Node file without execute permission on repeat setup", () => {
+    ok(run(["setup", "claude"]));
+    const command = join(home, "node");
+    writeFileSync(command, "fixture", { mode: 0o600 });
+    const source = JSON.stringify({ mcpServers: { ledger: { ...claude(), command } } });
+    const config = join(home, ".claude.json");
+    writeFileSync(config, source);
+    expect(refused(run(["setup", "claude"]))).toContain("not executable");
+    expect(readFileSync(config, "utf8")).toBe(source);
+  });
+
+  it("probes the configured release only on request and cleans up its disposable database", () => {
+    ok(run(["setup", "claude"]));
+    const other = copyPackage("diagnostics"), settings = claude(), before = readFileSync(defaultDatabase());
+    const env = { TMPDIR: home };
+    const doctor = (...args: string[]) => run(["doctor", ...args], { from: other, env });
+    const saved = JSON.parse(ok(doctor()));
+    expect(saved.startup_probe).toBe("skipped");
+    const marker = join(home, "path"), hook = join(home, "probe.mjs");
+    writeFileSync(hook, `
+      import { writeFileSync } from "node:fs";
+      if (process.argv[1] === ${JSON.stringify(settings.args[0])}) writeFileSync(${JSON.stringify(marker)}, process.env.LEDGER_DB);
+    `);
+    const result = run(["doctor", "--probe", "--running-commit", saved.configured_commit], {
+      from: other, env: { ...env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${JSON.stringify(hook)}` },
+    });
+    expect(JSON.parse(ok(result))).toMatchObject({ startup_probe: "passed", running_commit: saved.configured_commit });
+    const path = readFileSync(marker, "utf8");
+    expect(path).not.toBe(defaultDatabase());
+    expect(existsSync(dirname(path))).toBe(false);
+    rmSync(join(pkg, "dist/stdio-precision.js"));
+    expect(JSON.parse(ok(doctor("--running-commit", saved.configured_commit))).startup_probe).toBe("skipped");
+    expect(refused(doctor("--running-commit", saved.configured_commit, "--probe"))).toContain("Server startup probe failed");
+    for (const args of [["--probe", "--probe"], ["--running-commit", "--probe"], ["--probe", "extra"]]) {
+      expect(refused(doctor(...args))).toContain("Expected doctor");
+    }
+    expect(readdirSync(home).filter(name => name.startsWith("ledger-probe-"))).toEqual([]);
+    expect(claude()).toEqual(settings);
+    expect(readFileSync(defaultDatabase())).toEqual(before);
   });
 
   it("reports disabled clients without enabling them or preventing backup and setup elsewhere", () => {
@@ -79,6 +134,57 @@ describe("bug-ledger-mcp setup", () => {
       env: { HOME: home, ...claude().env, NODE_OPTIONS: process.env.NODE_OPTIONS, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME } });
     expect(result.stderr).toContain("does not exist");
     expect(existsSync(defaultDatabase())).toBe(false);
+  });
+
+  it("backs up a read-only source without relaxing setup or sidecar restrictions", () => {
+    ok(run(["setup", "claude"]));
+    const path = defaultDatabase(), db = openDb(path);
+    try {
+      const { ledger_id } = createLedger(db, { project_key: "readonly", name: "original", repo_path: home });
+      addAttachment(db, { ledger_id, actor_id: "test", name: "detail", content: "preserved" });
+    } finally { db.close(); }
+    const before = readFileSync(path);
+    chmodSync(path, 0o400);
+    const result = run(["backup", "--deep"]);
+    const file = ok(result).trim().split("Verified Ledger backup: ")[1];
+    expect(result.stderr).toContain("Verified attachment contents: 1");
+    const copy = new Database(file, { readonly: true, fileMustExist: true });
+    try { expect(copy.prepare("SELECT content FROM attachments").pluck().get()).toBe("preserved"); }
+    finally { copy.close(); }
+    if (process.getuid?.() !== 0) expect(refused(run(["setup", "claude"]))).toContain("writable");
+    expect(statSync(path).mode & 0o777).toBe(0o400);
+    expect(readFileSync(path)).toEqual(before);
+    const alias = join(home, "other.db-wal"), config = join(home, ".claude.json");
+    symlinkSync(path, alias);
+    writeFileSync(config, readFileSync(config, "utf8").replace(path, alias));
+    expect(refused(run(["backup"]))).toContain("sidecar");
+  });
+
+  it("retains the copy without claiming success if the backup directory cannot be synced", () => {
+    ok(run(["setup", "claude"]));
+    const hook = join(home, "sync.mjs");
+    writeFileSync(hook, `
+      import fs from "node:fs";
+      import { syncBuiltinESMExports } from "node:module";
+      const rename = fs.renameSync, sync = fs.fsyncSync;
+      let published = false;
+      fs.renameSync = (from, to) => {
+        rename(from, to);
+        if (from.endsWith("ledger.partial")) published = true;
+      };
+      fs.fsyncSync = fd => {
+        if (published && fs.fstatSync(fd).isDirectory()) throw Error("fixture sync failure");
+        sync(fd);
+      };
+      syncBuiltinESMExports();
+    `);
+    const result = run(["backup"], { env: { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${JSON.stringify(hook)}` } });
+    expect(refused(result)).toContain("Durability is unconfirmed. fixture sync failure");
+    expect(result.stdout).not.toContain("Verified Ledger backup");
+    const base = join(home, ".ledger/backups");
+    const file = join(base, readdirSync(base)[0], "ledger.db");
+    expect(result.stderr).toContain(file);
+    expect(existsSync(file)).toBe(true);
   });
 
   it("allows WAL checkpoints on the source while checking snapshot attachments", () => {

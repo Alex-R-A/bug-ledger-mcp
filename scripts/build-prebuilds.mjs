@@ -50,7 +50,13 @@ if (process.argv[2] === "--check") {
   // npm leaves build settings from this machine in better-sqlite3/build, with local paths.
   // The folder holds nothing the package uses, so it must not be bundled.
   rmSync(join(root, "node_modules/better-sqlite3/build"), { recursive: true, force: true });
-  const bundled = spawnSync("npm", ["ls", "--omit=dev", "--all", "--parseable"], { cwd: root, encoding: "utf8" }).stdout.trim().split("\n").filter(path => path !== root);
+  // npm pack --json passes its output format to nested npm commands.
+  const listing = spawnSync("npm", ["ls", "--omit=dev", "--all", "--parseable", "--json=false"], { cwd: root, encoding: "utf8" });
+  if (listing.status !== 0) {
+    process.stderr.write(`build-prebuilds: could not list bundled packages. ${listing.error?.message ?? listing.stderr}\n`);
+    process.exit(1);
+  }
+  const bundled = listing.stdout.trim().split(/\r?\n/).filter(path => path && path !== root);
   const personal = [...bundled, ...["dist", "docs", "native", "prebuilds", "scripts", "README.md"].map(path => join(root, path))].flatMap(path =>
     statSync(path).isDirectory() ? readdirSync(path, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)) : [path])
     .filter(path => readFileSync(path).includes(homedir()));

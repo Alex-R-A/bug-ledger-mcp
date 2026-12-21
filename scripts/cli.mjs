@@ -22,8 +22,9 @@ const usage = `Usage:
       Create the database if it does not exist and register this server with
       <client>: ${listed.join(", ")}.
       Omit --database to reuse the database already registered by another client.
-  bug-ledger-mcp doctor [--running-commit COMMIT]
+  bug-ledger-mcp doctor [--probe] [--running-commit COMMIT]
       Check saved global registrations. Supply the commit from server_info to compare.
+      --probe starts the saved server on a temporary database with each configured Node.
   bug-ledger-mcp backup [--deep]
       Verify a standalone snapshot. --deep also checks every attachment's content and length.
   bug-ledger-mcp upgrade [--server /absolute/path/dist/index.js]
