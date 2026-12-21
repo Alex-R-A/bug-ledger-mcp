@@ -3,7 +3,7 @@ import type { Db } from "./db.js";
 import { bugSearchMatches, makeCanonicalResolver, normalizeBugSearch, type BugSearchDetails, type BugSearchArgs } from "./ops.js";
 import {
   compactJsonBytes, compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer,
-  compactEvidenceReader, readCompactBug, validateCompactFields, type CompactBugField, type CompactBugRecord,
+  compactBugReader, compactEvidenceReader, validateCompactFields, type CompactBugField, type CompactBugRecord,
 } from "./compact-reads.js";
 import { LedgerError } from "./util.js";
 
@@ -41,8 +41,9 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
       budget_scope: "result_data" as const, max_bytes: maxBytes,
     });
     const counts = outputFields.includes("evidence_counts") ? compactEvidenceReader(db, keys) : undefined;
+    const readBug = compactBugReader(db, outputFields, resolveCanonical, counts);
     const hydrate = ({ matched_queries, details, ...key }: typeof keys[number]) => {
-      const record = readCompactBug(db, key.ledger_id, key.seq, outputFields, resolveCanonical, counts);
+      const record = readBug(key.ledger_id, key.seq);
       if (!record) throw new LedgerError("A matching bug is missing from its read snapshot.", { code: "INVALID_STORED_DATA" });
       return { ...record, ...details, ...(matched_queries === undefined ? {} : { matched_queries }) };
     };

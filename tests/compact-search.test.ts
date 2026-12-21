@@ -100,6 +100,14 @@ describe("compact search membership and metadata", () => {
         .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
     }
   });
+  it("prepares compact metadata and location reads once per page across ledgers", () => {
+    const prepare = vi.spyOn(db, "prepare");
+    const page = searchCompactBugs(db, { ledger_ids: [a, b], fields: ["title", "locations"] });
+    expect(page.bugs).toHaveLength(4);
+    expect(page.bugs).toContainEqual(expect.objectContaining({ ledger_id: b, title: "member other ledger", locations: ["app.ts"] }));
+    expect(prepare.mock.calls.filter(([sql]) => sql.startsWith("SELECT seq, public_id, revision"))).toHaveLength(1);
+    expect(prepare.mock.calls.filter(([sql]) => sql.startsWith("SELECT path FROM bug_locations"))).toHaveLength(1);
+  });
   it("never reads or hashes source files for metadata-only filters", () => {
     const prepare = vi.spyOn(db, "prepare"), transaction = vi.spyOn(db, "transaction");
     const fileSpies = [vi.spyOn(fs, "readFileSync"), vi.spyOn(fs, "existsSync"), vi.spyOn(fs, "statSync"), vi.spyOn(fs, "lstatSync"), vi.spyOn(fs, "realpathSync"), vi.spyOn(fs, "openSync")]; syncBuiltinESMExports();

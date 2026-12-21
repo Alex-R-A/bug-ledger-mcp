@@ -143,46 +143,52 @@ export function compactEvidenceReader(db: Db, keys: readonly (QualifiedBugId | {
 }
 
 // The caller owns the page snapshot. Projection selects no prose or body columns.
-export function readCompactBug(db: Db, ledgerId: string, seq: number, fields: readonly CompactBugField[], resolveCanonical?: ReturnType<typeof makeCanonicalResolver>, counts?: AttachmentCounts): CompactBugRecord | undefined {
+export function compactBugReader(db: Db, fields: readonly CompactBugField[], resolveCanonical?: ReturnType<typeof makeCanonicalResolver>, counts?: AttachmentCounts) {
   const columns = ["seq", "public_id", "revision", ...fields.filter(field => field !== "locations" && field !== "evidence_counts").map(field => COMPACT_BUG_PROJECTIONS[field] ?? field)];
-  const row = db.prepare(`SELECT ${columns.join(", ")} FROM bugs WHERE ledger_id=? AND seq=?`).get(ledgerId, seq) as Record<string, unknown> | undefined;
-  if (!row) return undefined;
-  const bugId = storedId(row.seq, row.public_id);
-  if (!Number.isSafeInteger(row.revision) || (row.revision as number) < 1) storedFault("revision");
-  const result: CompactBugRecord = { ledger_id: ledgerId, bug_id: bugId, revision: row.revision as number };
-  for (const field of fields) {
-    if (field === "evidence_counts") {
-      result.evidence_counts = counts ? counts(ledgerId, seq) : bugEvidenceCounts(db, ledgerId, seq);
-    } else if (field === "locations") {
-      const locations = db.prepare("SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx").all(ledgerId, seq) as { path: unknown }[];
-      result.locations = locations.map(location => { if (typeof location.path !== "string") storedFault("locations"); return location.path; });
-    } else if (field === "tags") {
-      if (typeof row.tags !== "string") storedFault("tags");
-      result.tags = parseJsonArray(row.tags, "tags");
-    } else if (field === "categories") {
-      if (typeof row.categories !== "string") storedFault("categories");
-      result.categories = parseJsonArray(row.categories, "categories");
-    } else if (field === "duplicate_of") {
-      if (row.duplicate_of_uid === null) result.duplicate_of = null;
-      else {
-        if (typeof row.duplicate_of_uid !== "string" || !row.duplicate_of_uid) storedFault("duplicate_of_uid");
-        result.duplicate_of = (resolveCanonical ?? makeCanonicalResolver(db))(row.duplicate_of_uid as string).ref;
+  const metadata = db.prepare<[string, number], Record<string, unknown>>(`SELECT ${columns.join(", ")} FROM bugs WHERE ledger_id=? AND seq=?`);
+  const paths = fields.includes("locations") ? db.prepare<[string, number], { path: unknown }>(
+    "SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx",
+  ) : undefined;
+  return (ledgerId: string, seq: number): CompactBugRecord | undefined => {
+    const row = metadata.get(ledgerId, seq);
+    if (!row) return undefined;
+    const bugId = storedId(row.seq, row.public_id);
+    if (!Number.isSafeInteger(row.revision) || (row.revision as number) < 1) storedFault("revision");
+    const result: CompactBugRecord = { ledger_id: ledgerId, bug_id: bugId, revision: row.revision as number };
+    for (const field of fields) {
+      if (field === "evidence_counts") {
+        result.evidence_counts = counts ? counts(ledgerId, seq) : bugEvidenceCounts(db, ledgerId, seq);
+      } else if (field === "locations") {
+        const locations = paths!.all(ledgerId, seq);
+        result.locations = locations.map(location => { if (typeof location.path !== "string") storedFault("locations"); return location.path; });
+      } else if (field === "tags") {
+        if (typeof row.tags !== "string") storedFault("tags");
+        result.tags = parseJsonArray(row.tags, "tags");
+      } else if (field === "categories") {
+        if (typeof row.categories !== "string") storedFault("categories");
+        result.categories = parseJsonArray(row.categories, "categories");
+      } else if (field === "duplicate_of") {
+        if (row.duplicate_of_uid === null) result.duplicate_of = null;
+        else {
+          if (typeof row.duplicate_of_uid !== "string" || !row.duplicate_of_uid) storedFault("duplicate_of_uid");
+          result.duplicate_of = (resolveCanonical ?? makeCanonicalResolver(db))(row.duplicate_of_uid as string).ref;
+        }
+      } else if (field === "actionable" || field === "self_verified") {
+        const value = row[field];
+        if (value !== 0 && value !== 1) storedFault(field);
+        result[field] = value === 1;
+      } else {
+        const value = row[field];
+        const nullable = ["assigned_to", "work_state", "blocking_reason", "commit_hash"].includes(field);
+        if (typeof value !== "string" && !(nullable && value === null)) storedFault(field);
+        if (field === "severity" && !SEVERITIES.includes(value as typeof SEVERITIES[number])) storedFault(field);
+        if (field === "verdict" && !VERDICTS.includes(value as typeof VERDICTS[number])) storedFault(field);
+        if (field === "resolution" && !RESOLUTIONS.includes(value as typeof RESOLUTIONS[number])) storedFault(field);
+        (result as Record<string, unknown>)[field] = value;
       }
-    } else if (field === "actionable" || field === "self_verified") {
-      const value = row[field];
-      if (value !== 0 && value !== 1) storedFault(field);
-      result[field] = value === 1;
-    } else {
-      const value = row[field];
-      const nullable = ["assigned_to", "work_state", "blocking_reason", "commit_hash"].includes(field);
-      if (typeof value !== "string" && !(nullable && value === null)) storedFault(field);
-      if (field === "severity" && !SEVERITIES.includes(value as typeof SEVERITIES[number])) storedFault(field);
-      if (field === "verdict" && !VERDICTS.includes(value as typeof VERDICTS[number])) storedFault(field);
-      if (field === "resolution" && !RESOLUTIONS.includes(value as typeof RESOLUTIONS[number])) storedFault(field);
-      (result as Record<string, unknown>)[field] = value;
     }
-  }
-  return result;
+    return result;
+  };
 }
 
 function normalizedReference(value: string): string {
@@ -204,25 +210,6 @@ function validateReferences(references: QualifiedBugId[]): QualifiedBugId[] {
     }
     return { ledger_id: reference.ledger_id, bug_id: normalizedReference(reference.bug_id) };
   });
-}
-
-function lookupOutcome(db: Db, reference: QualifiedBugId, fields: readonly CompactBugField[], index: number, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>, counts?: AttachmentCounts): CompactBugOutcome {
-  try {
-    if (!db.prepare("SELECT id FROM ledgers WHERE id=?").get(reference.ledger_id)) return { kind: "lookup_error", input_index: index, code: "LEDGER_NOT_FOUND" };
-    const seq = resolveBugSeq(db, reference.ledger_id, reference.bug_id);
-    const record = readCompactBug(db, reference.ledger_id, seq, fields, resolveCanonical, counts);
-    return record ? { kind: "record", input_index: index, ...record } : { kind: "lookup_error", input_index: index, code: "BUG_NOT_FOUND" };
-  } catch (error) {
-    if (!(error instanceof LedgerError) || !["LEDGER_NOT_FOUND", "BUG_NOT_FOUND", "BUG_MOVED", "BUG_WRONG_LEDGER", "INVALID_BUG_ID"].includes(error.code)) throw error;
-    const outcome: CompactBugOutcome = { kind: "lookup_error", input_index: index, code: error.code as CompactLookupCode };
-    if (error.code === "BUG_MOVED" || error.code === "BUG_WRONG_LEDGER") {
-      if (typeof error.extra?.current_ledger_id === "string" && typeof error.extra?.current_bug_id === "string") {
-        outcome.current_ledger_id = error.extra.current_ledger_id;
-        outcome.current_bug_id = error.extra.current_bug_id;
-      } else outcome.current_locator_omitted = true;
-    }
-    return outcome;
-  }
 }
 
 export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
@@ -247,10 +234,30 @@ export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
   return db.transaction(() => {
     const resolveCanonical = fields.includes("duplicate_of") ? makeCanonicalResolver(db) : undefined;
     const counts = fields.includes("evidence_counts") ? compactEvidenceReader(db, references.slice(start)) : undefined;
+    const ledgers = db.prepare("SELECT id FROM ledgers WHERE id=?");
+    const readBug = compactBugReader(db, fields, resolveCanonical, counts);
+    function lookupOutcome(reference: QualifiedBugId, index: number): CompactBugOutcome {
+      try {
+        if (!ledgers.get(reference.ledger_id)) return { kind: "lookup_error", input_index: index, code: "LEDGER_NOT_FOUND" };
+        const seq = resolveBugSeq(db, reference.ledger_id, reference.bug_id);
+        const record = readBug(reference.ledger_id, seq);
+        return record ? { kind: "record", input_index: index, ...record } : { kind: "lookup_error", input_index: index, code: "BUG_NOT_FOUND" };
+      } catch (error) {
+        if (!(error instanceof LedgerError) || !["LEDGER_NOT_FOUND", "BUG_NOT_FOUND", "BUG_MOVED", "BUG_WRONG_LEDGER", "INVALID_BUG_ID"].includes(error.code)) throw error;
+        const outcome: CompactBugOutcome = { kind: "lookup_error", input_index: index, code: error.code as CompactLookupCode };
+        if (error.code === "BUG_MOVED" || error.code === "BUG_WRONG_LEDGER") {
+          if (typeof error.extra?.current_ledger_id === "string" && typeof error.extra?.current_bug_id === "string") {
+            outcome.current_ledger_id = error.extra.current_ledger_id;
+            outcome.current_bug_id = error.extra.current_bug_id;
+          } else outcome.current_locator_omitted = true;
+        }
+        return outcome;
+      }
+    }
     // A tiny cap can fit the complete final page while its cursor cannot fit.
     // Read the bounded tail only when even the smallest continuation cannot fit.
     if (terminalOnly) {
-      const terminal = references.slice(start).map((reference, index) => lookupOutcome(db, reference, fields, start + index, resolveCanonical, counts));
+      const terminal = references.slice(start).map((reference, index) => lookupOutcome(reference, start + index));
       if (fits(terminal, references.length)) return finish(terminal, references.length);
       for (let index = 0; index < terminal.length; index++) {
         const outcome = terminal[index];
@@ -270,7 +277,7 @@ export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
     const outcomes: CompactBugOutcome[] = [];
     let next = start;
     for (; next < references.length; next++) {
-      let outcome = lookupOutcome(db, references[next], fields, next, resolveCanonical, counts);
+      let outcome = lookupOutcome(references[next], next);
       if (!fits([...outcomes, outcome], next + 1)) {
         if (fits([outcome], next + 1)) break;
         if (outcome.kind === "lookup_error" && (outcome.current_ledger_id !== undefined || outcome.current_bug_id !== undefined)) {

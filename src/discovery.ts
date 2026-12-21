@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
-import { compactJsonBytes, compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer, readCompactBug, type CompactBugField } from "./compact-reads.js";
+import { compactBugReader, compactJsonBytes, compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer, type CompactBugField } from "./compact-reads.js";
 import { resolveBugSeq } from "./identity.js";
 import { getLedger, jaccard, makeCanonicalResolver, queryTimestamp, titleTokens } from "./ops.js";
 import { formatBugId, LedgerError, MAX_FIELD_CHARS, assertWellFormedText, parseBugId } from "./util.js";
@@ -53,7 +53,7 @@ function budgetError(): never {
 
 function requireBug(db: Db, ledgerId: string, bugId: string, fields: readonly CompactBugField[] = [], resolveCanonical?: ReturnType<typeof makeCanonicalResolver>) {
   const seq = resolveBugSeq(db, ledgerId, bugId);
-  const record = readCompactBug(db, ledgerId, seq, fields, resolveCanonical);
+  const record = compactBugReader(db, fields, resolveCanonical)(ledgerId, seq);
   if (!record) throw new LedgerError("The requested bug does not exist in this ledger.", {
     code: "BUG_NOT_FOUND", field: "bug_id", retry: "after_refresh",
   });
@@ -162,8 +162,9 @@ function similarityPage<T extends object>(db: Db, base: T, ranked: RankedBug[], 
     CASE WHEN typeof(code_path)='text' THEN substr(CAST(code_path AS BLOB),1,${prefixBytes}) END AS code_path,
     CASE WHEN typeof(failure)='text' THEN substr(CAST(failure AS BLOB),1,${prefixBytes}) END AS failure
     FROM bugs WHERE ledger_id=? AND seq=?`) : undefined;
+  const readBug = compactBugReader(db, ["title", "severity", "verdict", "resolution", "duplicate_of"], resolveCanonical);
   for (const { bug, score } of ranked) {
-    const record = readCompactBug(db, bug.ledger_id, bug.seq, ["title", "severity", "verdict", "resolution", "duplicate_of"], resolveCanonical);
+    const record = readBug(bug.ledger_id, bug.seq);
     if (!record) throw new LedgerError("A selected discovery bug is missing.", { code: "INVALID_STORED_DATA", field: "bug_id" });
     const address = { ledger_id: record.ledger_id, bug_id: record.bug_id };
     const identity: SimilarityMatch = { ...address, revision: record.revision, score, canonical_ref: record.duplicate_of ?? address };
@@ -425,6 +426,7 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
       return finished;
     };
     const publicOwners = new Map<string, string>();
+    let readOwner: ReturnType<typeof compactBugReader> | undefined;
     const publicMetadata = (stored: StoredAttachmentMetadata): AttachmentMetadata => {
       const { metadata_json, ...row } = stored;
       const producerMetadata = readAttachmentMetadata(metadata_json);
@@ -443,7 +445,7 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
       if (subjectId === undefined) {
         let seq: number;
         try { seq = parseBugId(row.subject_id); } catch { storedFault("subject_id"); }
-        const ownerRecord = readCompactBug(db, row.ledger_id, seq!, []);
+        const ownerRecord = (readOwner ??= compactBugReader(db, []))(row.ledger_id, seq!);
         if (!ownerRecord) return storedFault("subject_id");
         subjectId = ownerRecord.bug_id; publicOwners.set(key, subjectId);
       }

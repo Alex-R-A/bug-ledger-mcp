@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
 import { addBug, closeBug, closeLedger, createLedger, editBug } from "../src/ops.js";
 import { moveBug } from "../src/extended-ops.js";
-import { COMPACT_MAX_BYTES, compactScope, decodeCompactCursor, encodeCompactCursor, getCompactBugs, makeCompactPageSizer, readCompactBug, type CompactBugsArgs, type CompactBugPage } from "../src/compact-reads.js";
+import { COMPACT_MAX_BYTES, compactBugReader, compactScope, decodeCompactCursor, encodeCompactCursor, getCompactBugs, makeCompactPageSizer, type CompactBugsArgs, type CompactBugPage } from "../src/compact-reads.js";
 import { duplicateEditArgs } from "./duplicate-test-helpers.js";
 
 let work: string, database: string, db: Db, writer: Db | undefined;
@@ -74,7 +74,9 @@ describe("compact metadata projection", () => {
     expect(getCompactBugs(db, { references: [ref(a), ref(prefixed)], fields: ["title", "locations"] }).outcomes).toHaveLength(2);
     for (const spy of fileSpies) expect(spy).not.toHaveBeenCalled();
     const sql = prepare.mock.calls.map(([statement]) => statement).join("\n");
-    expect(sql).toContain("SELECT seq, public_id, revision, title FROM bugs"); expect(sql).toContain("SELECT path FROM bug_locations");
+    expect(sql.match(/SELECT seq, public_id, revision, title FROM bugs/g)).toHaveLength(1);
+    expect(sql.match(/SELECT path FROM bug_locations/g)).toHaveLength(1);
+    expect(sql.match(/SELECT id FROM ledgers WHERE id=/g)).toHaveLength(1);
     expect(sql).not.toMatch(/SELECT\s+\*|\b(?:reproduction|evidence|excerpt|content|file_hash|content_hash|bug_notes|edit_log|attachments|categories|tags|blocking_reason)\b/i);
   });
 });
@@ -280,7 +282,7 @@ describe("validation, cursors and selected storage faults", () => {
   });
   it.each(["b-audit-1", "B-001", "B-AUDIT-0001", " B-AUDIT-001 "])("rejects stored noncanonical public_id %s", public_id => {
     db.prepare("UPDATE bugs SET public_id=? WHERE ledger_id=?").run(public_id, a);
-    expect(() => readCompactBug(db, a, 1, [])).toThrowError(expect.objectContaining({ code: "INVALID_STORED_DATA", field: "public_id" }));
+    expect(() => compactBugReader(db, [])(a, 1)).toThrowError(expect.objectContaining({ code: "INVALID_STORED_DATA", field: "public_id" }));
   });
   it("permits a canonical public suffix different from the current local sequence", () => {
     db.prepare("UPDATE bugs SET public_id='B-AUDIT-099' WHERE ledger_id=?").run(a);
