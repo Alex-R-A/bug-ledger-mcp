@@ -351,6 +351,43 @@ describe("evidence, coverage and continuations", () => {
     expect(() => run({ ...args, cursor: fourth.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
   });
 
+  it("keeps original reader offsets across case expansion, composition and paragraph boundaries", () => {
+    const match = "cafe\u0301 caf\u00e9";
+    const text = "\u0130e\u0301\u{1f601}".repeat(900) + "\n\n" + "e\u0301 ".repeat(600) + match;
+    const id = task(text);
+    for (const query of ["caf\u00e9 cafe\u0301", match.normalize("NFC"), match.normalize("NFD")]) {
+      const hit = full(run({ questions: [query], whole_word: true }));
+      const excerpt = hit.excerpts[0];
+      expect(excerpt.excerpt.endsWith(match)).toBe(true);
+      expect(excerpt.offset).toBeGreaterThan(5000);
+      expect(readListItemField(db, { item_id: id, field_path: excerpt.field_path, offset: excerpt.offset,
+        expected_hash: excerpt.expected_hash }).value).toBe(excerpt.excerpt);
+    }
+    expect(run({ questions: ["\u0301"] }).total).toBe(1);
+    expect(run({ questions: ["caf\u00e9s"] }).total).toBe(0);
+  });
+
+  it("bounds composed matches in stored units and counts equivalent alternatives once", () => {
+    const prefix = "x".repeat(450) + " ";
+    for (const [needle, stored] of [
+      ["\u00e9".repeat(275), "e\u0301".repeat(275)],
+      ["\u00e9", "e\u0301" + "\u0300".repeat(19000)],
+      ["\uac01".repeat(100), "\u1100\u1161\u11a8".repeat(100)],
+    ]) {
+      const hit = compileQuestions([needle], false).scan(prefix + stored, new Set())!;
+      expect(hit.offset).toBe(prefix.length);
+      expect(hit.end - hit.offset).toBe(275);
+    }
+    const phrase = "q".repeat(274);
+    const text = prefix + "\ud83c\udf15" + phrase + " back";
+    const edge = compileQuestions([phrase], false).scan(text, new Set())!;
+    expect(text.slice(edge.offset, edge.end)).toContain(phrase);
+    expect(edge.end - edge.offset).toBeLessThanOrEqual(275);
+    const same = compileQuestions(["\u00e9", "e\u0301"], false);
+    expect(same.questions.map(q => q.terms)).toEqual([[0], [0]]);
+    expect(same.scan("e\u0301", new Set())?.votes).toBe(1);
+  });
+
   it("matches folded text, original offsets, shared alternatives and literal keys above bit 32", () => {
     const content = "\u0130" + "x".repeat(500) + " \ud83c\udf15 alpha beta";
     const id = task(content, { "": { "x.y": ["hidden value"] } });

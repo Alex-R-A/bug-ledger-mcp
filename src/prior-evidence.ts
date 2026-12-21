@@ -12,28 +12,54 @@ export function clipEnd(value: string, end: number): number {
 }
 
 export function excerptBounds(value: string, start: number, end: number, left = 0, right = value.length): [number, number] {
-  const offset = Math.max(left, Math.min(right - WINDOW, Math.floor((start + end - WINDOW) / 2)));
-  return [clipEnd(value, offset), Math.max(end, clipEnd(value, Math.min(right, offset + WINDOW)))];
+  // A single normalized phrase can occupy more than a window in storage.
+  const center = Math.max(left, Math.min(right - WINDOW, Math.floor((start + end - WINDOW) / 2)));
+  const clipped = clipEnd(value, center);
+  const offset = end - start > WINDOW || end - clipped > WINDOW ? start : clipped;
+  return [offset, clipEnd(value, Math.min(right, offset + WINDOW))];
 }
 
-// Only allocate a translation table when lowercasing actually expands the text.
-// A partial match inside an expansion still points at the entire original character.
-function originalOffsets(value: string, text: string) {
-  if (text.length === value.length) return undefined;
-  const offsets = new Uint32Array(text.length + 1);
+const graphemes = new Intl.Segmenter("und", { granularity: "grapheme" });
+
+// Translate hits back to the stored UTF-16 text. Case expansion and composition
+// can cancel out in total length while shifting the hit inside the string.
+function originalOffsets(value: string, text: string, composed: boolean) {
+  if (!composed && text.length === value.length) return undefined;
+  const starts = new Uint32Array(text.length + 1), ends = new Uint32Array(text.length + 1);
   let position = 0, original = 0;
-  for (const point of value) {
-    const width = point.toLowerCase().length;
-    offsets.fill(original, position, position + width);
+  function mapSpan(length: number, width: number) {
+    starts.fill(original, position, position + width);
+    original += length;
+    ends.fill(original, position + 1, position + width + 1);
     position += width;
-    original += point.length;
   }
-  offsets[position] = original;
-  return offsets;
+  function asciiUntil(stop: number) {
+    while (original < stop) {
+      starts[position++] = original++;
+      ends[position] = original;
+    }
+  }
+  // Only an ASCII run's last character can combine with a following mark.
+  for (const match of value.matchAll(/\p{ASCII}?\P{ASCII}+/gu)) {
+    const chunk = match[0];
+    asciiUntil(match.index);
+    if (composed && chunk.toLowerCase().normalize("NFC").length === 1) {
+      mapSpan(chunk.length, 1);
+    } else if (composed) {
+      for (const { segment } of graphemes.segment(chunk)) {
+        mapSpan(segment.length, segment.toLowerCase().normalize("NFC").length);
+      }
+    } else {
+      for (const point of chunk) mapSpan(point.length, point.toLowerCase().length);
+    }
+  }
+  asciiUntil(value.length);
+  starts[position] = value.length;
+  return { starts, ends };
 }
 
 export function compileQuestions(input: Question[], wholeWord: boolean) {
-  const terms: string[] = [], needles: string[] = [], memberships: number[][] = [];
+  const terms: string[] = [], needles: string[] = [], canonical: string[] = [], memberships: number[][] = [];
   let count = 0;
   const questions = input.map((q, index) => {
     const alternatives = typeof q === "string" ? [q] : q.alternatives;
@@ -46,11 +72,11 @@ export function compileQuestions(input: Question[], wholeWord: boolean) {
       if (!term.trim() || term.length > WINDOW || /\r?\n[ \t]*\r?\n/.test(term)) {
         throw new LedgerError("Supply single-paragraph literal phrases of 1 to 275 characters. Split a long draft into questions.", { code: "INVALID_FILTER", field: "questions" });
       }
-      const needle = folded(term);
-      let id = needles.indexOf(needle);
+      const needle = folded(term), normalized = needle.normalize("NFC");
+      let id = canonical.indexOf(normalized);
       if (id < 0) {
         id = terms.length;
-        terms.push(term); needles.push(needle); memberships.push([]);
+        terms.push(term); needles.push(needle); canonical.push(normalized); memberships.push([]);
       }
       if (!ids.has(id)) memberships[id].push(index);
       ids.add(id);
@@ -78,10 +104,9 @@ export function compileQuestions(input: Question[], wholeWord: boolean) {
     return assigned.size;
   }
 
-  function scan(value: string, found: Set<number>): Passage | undefined {
-    if (!value || !terms.length) return;
-    const text = folded(value), original = originalOffsets(value, text);
-    let best: Passage | undefined;
+  const changed = needles.some((term, i) => term !== canonical[i]);
+  function scanText(value: string, text: string, queries: string[], found: Set<number>, composed: boolean, best?: Passage) {
+    let original: ReturnType<typeof originalOffsets>;
     let left = 0;
     // One live occurrence per term. Move past the leftmost start to find
     // later clusters, even when the first occurrence was in an unrelated line.
@@ -89,22 +114,20 @@ export function compileQuestions(input: Question[], wholeWord: boolean) {
       const part = text.slice(left, right);
       const occurrences: Occurrence[] = [];
       function advance(id: number, from: number): Occurrence | undefined {
-        const needle = needles[id];
+        const needle = queries[id];
         for (let i = part.indexOf(needle, from - left); i >= 0; i = part.indexOf(needle, i + 1)) {
           const at = i + left;
           if (!wholeWord || wordBoundaries(text, at, at + needle.length)) return { term: id, start: at, end: at + needle.length };
         }
       }
-      for (let id = 0; id < needles.length; id++) {
+      for (let id = 0; id < queries.length; id++) {
         const item = advance(id, left);
         if (item) { occurrences.push(item); found.add(id); }
       }
-      const begin = (i: number) => original ? original[i] : i;
-      const finish = (i: number) => {
-        if (!original || i === 0) return i;
-        const last = original[i - 1];
-        return last + (value.codePointAt(last)! > 0xffff ? 2 : 1);
-      };
+      if (!occurrences.length) return;
+      original ??= originalOffsets(value, text, composed);
+      const begin = (i: number) => original ? original.starts[i] : i;
+      const finish = (i: number) => original ? original.ends[i] : i;
       while (occurrences.length) {
         const start = Math.min(...occurrences.map(o => o.start));
         const close = occurrences.filter(o => o.start === start || finish(o.end) <= begin(start) + WINDOW);
@@ -129,6 +152,15 @@ export function compileQuestions(input: Question[], wholeWord: boolean) {
     }
     paragraph(text.length);
     return best;
+  }
+  function scan(value: string, found: Set<number>): Passage | undefined {
+    if (!value || !terms.length) return;
+    const raw = folded(value);
+    const literal = scanText(value, raw, needles, found, false);
+    if (literal?.terms.length === terms.length) return literal;
+    const normalized = raw.normalize("NFC");
+    if (!changed && normalized === raw) return literal;
+    return scanText(value, normalized, canonical, found, normalized !== raw, literal);
   }
   return { terms, questions, votes, scan };
 }

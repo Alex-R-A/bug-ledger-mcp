@@ -423,6 +423,9 @@ Use an absolute path or file URL for `file` and `dir` across ledgers.
 With one entry in `ledger_ids`, you can also use a path relative to that
 ledger's repository root.
 Use `actionable_only:true` in searches to exclude refuted and duplicate reports.
+Text searches match literal substrings and their Unicode NFC equivalents.
+For example, an accented letter matches the same letter typed with a separate
+combining accent. This does not strip accents or change stored text.
 Whole-word search distinguishes currency from concurrency but does not stem
 words or judge meaning.
 
@@ -655,8 +658,10 @@ attachment bodies other than task notes are outside this search.
 
 Direct addresses, seed relationships, ID mentions and file clues precede
 ordinary text. Ranking favors distinct questions together in one paragraph
-within 275 units, then across a record, then distinct terms. A repeated
-literal cannot earn two votes. Term indexes start at zero. `total` counts
+within 275 units, then across a record, then distinct terms. Equivalent
+spellings of the same literal earn one vote. Offsets use the original text.
+If a match spans more than 275 stored UTF-16 units, follow the excerpt's
+reader from its offset to see the full match. Term indexes start at zero. `total` counts
 unique records, and `visible` counts records showing the match in this
 page's excerpts. Check unmatched questions and matches without visible
 evidence separately. Try other terms or widen the selected ledgers when

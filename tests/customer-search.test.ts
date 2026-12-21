@@ -69,7 +69,7 @@ describe("whole-word bug search", () => {
     createProject(db, { project_key: "unicode", name: "CAF\u00c9 \u039f\u03a3\u0391", actor_id: "fixture" });
     reportMcpFeedback(db, { actor_id: "fixture", model: "fixture/model", request_id: "unicode", kind: "bug",
       title: "CAF\u00c9 \u039f\u03a3\u0391", description: "A test report" }, () => ({ version: "test", schema: 20 }));
-    for (const query of ["\u039f\u03a3", "\u03bf\u03c3", "\u03bf\u03c2", "caf\u00e9"]) {
+    for (const query of ["\u039f\u03a3", "\u03bf\u03c3", "\u03bf\u03c2", "caf\u00e9", "cafe\u0301"]) {
       expect(findLedgers(db, { name_fragment: query }).total).toBe(1);
       expect(listBugs(db, { ledger_id: ledgerId, title_fragment: query }).total).toBe(2);
       expect(searchBugs(db, { ledger_ids: [ledgerId], query }).bugs.map(bug => bug.bug_id)).toEqual([first, second]);
@@ -82,6 +82,21 @@ describe("whole-word bug search", () => {
     expect(searchBugs(db, { ledger_ids: [ledgerId], query: "\u039f\u03a3", whole_word: true }).bugs.map(bug => bug.bug_id)).toEqual([second]);
     const page = searchBugs(db, { ledger_ids: [ledgerId], query: "\u039f\u03a3", limit: 1 });
     expect(searchBugs(db, { ledger_ids: [ledgerId], query: "\u039f\u03a3", limit: 1, cursor: page.next_cursor! }).bugs.map(bug => bug.bug_id)).toEqual([second]);
+  });
+
+  it("matches mixed composition in both directions while retaining literal and whole-word matches", () => {
+    const mixed = "caf\u00e9 cafe\u0301", reversed = "cafe\u0301 caf\u00e9";
+    expect(textMatcher(mixed, true)(reversed)).toBe(true);
+    expect(textMatcher(mixed, true)("x" + reversed)).toBe(false);
+    expect(textMatcher("\u0301")(mixed)).toBe(true);
+    expect(textMatcher("cafe")("caf\u00e9")).toBe(false);
+    expect(textMatcher("\u00e9")("e")).toBe(false);
+    const id = finding(mixed);
+    const ledger_ids = [ledgerId];
+    for (const query of [reversed, mixed.normalize("NFC"), mixed.normalize("NFD")]) {
+      expect(searchBugs(db, { ledger_ids, queries: [query, "\u00e9"], whole_word: false }).bugs.map(b => b.bug_id)).toEqual([id]);
+      expect(searchCompactBugs(db, { ledger_ids, query, whole_word: true, fields: [] }).total).toBe(1);
+    }
   });
 
   it("preserves lowercase expansions and word boundaries without building an unbounded regex", () => {
