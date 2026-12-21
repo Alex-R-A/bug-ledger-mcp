@@ -351,6 +351,22 @@ describe("evidence, coverage and continuations", () => {
     expect(() => run({ ...args, cursor: fourth.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
   });
 
+  it("ranks single terms across text and data and keeps blank separators outside phrases", () => {
+    const both = task("first cafe\u0301", { memo: "caf\u00e9" });
+    const only = task("different", { memo: "cafe\u0301" });
+    const plain = task("caf\u00e9");
+    task("caf\u00e9s");
+    const args = { questions: ["caf\u00e9"], whole_word: true, data_mode: "values" as const, limit: 2 };
+    const page = run(args);
+    expect(page).toMatchObject({ total: 3, data_hits: 2, data_only: 1, terms: [{ total: 3, visible: 2 }] });
+    expect(new Set(page.results.map(r => r.record_id))).toEqual(new Set([only, both]));
+    expect(full(run({ ...args, cursor: page.next_cursor! }))).toMatchObject({ record_id: plain, proximity: "single" });
+    task("break\n\nnext");
+    expect(run({ questions: ["break\n"] }).total).toBe(0);
+    const one = task("break\nnext");
+    expect(full(run({ questions: ["break\n"] })).record_id).toBe(one);
+  });
+
   it("keeps original reader offsets across case expansion, composition and paragraph boundaries", () => {
     const match = "cafe\u0301 caf\u00e9";
     const text = "\u0130e\u0301\u{1f601}".repeat(900) + "\n\n" + "e\u0301 ".repeat(600) + match;

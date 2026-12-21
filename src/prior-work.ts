@@ -8,6 +8,7 @@ import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
 import { canonicalTags, formatBugId, isDeferredJsonNumber, LedgerError, parseJsonArray, parseStoredJson } from "./util.js";
 import { clipEnd, compileQuestions, excerptBounds, WINDOW, type Passage, type Question } from "./prior-evidence.js";
+import { textMatcher } from "./text-search.js";
 
 export interface PriorWorkArgs {
   ledger_ids?: string[];
@@ -118,6 +119,10 @@ function fileOffset(value: string, path: string) {
 }
 
 function readers(db: Db, selected: Set<string>, data: boolean) {
+  // The read snapshot keeps these emptiness checks valid for this page only.
+  const present = db.prepare(`SELECT EXISTS(SELECT 1 FROM record_links) AS links,
+    EXISTS(SELECT 1 FROM bug_references) AS refs, EXISTS(SELECT 1 FROM bug_notes) AS notes,
+    EXISTS(SELECT 1 FROM attachments) AS attachments`).get() as Record<string, number>;
   const bugSql = "SELECT ledger_id,uid,seq,public_id,duplicate_of_uid,revision,verdict,resolution,severity,verifier_actor,reporter_actor,reproduction,tags,"
     + prose.join(",") + " FROM bugs WHERE ledger_id=?";
   const taskSql = "SELECT l.ledger_id,i.list_id,i.id,i.content,i.status,i.completed_at,i.resolution_json,i.tags,"
@@ -160,14 +165,14 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
     const kind = "uid" in row ? "bug" : "item", id = "uid" in row ? row.uid : row.id;
     type Edge = { id: string; left_kind: Address["kind"]; right_kind: Address["kind"]; left_id: string; right_id: string;
       left_ledger_id: string; right_ledger_id: string };
-    for (const edge of links.iterate(kind, id, kind, id) as Iterable<Edge>) {
+    if (present.links) for (const edge of links.iterate(kind, id, kind, id) as Iterable<Edge>) {
       const other = edge.left_kind === kind && edge.left_id === id
         ? target(edge.right_kind, edge.right_id, edge.right_ledger_id)
         : target(edge.left_kind, edge.left_id, edge.left_ledger_id);
       result.push({ relation: "related", id: edge.id, target: other });
     }
     if ("uid" in row) {
-      for (const ref of refs.iterate(id, id) as Iterable<{ id: string; source_bug_uid: string; target_bug_uid: string }>) {
+      if (present.refs) for (const ref of refs.iterate(id, id) as Iterable<{ id: string; source_bug_uid: string; target_bug_uid: string }>) {
         const incoming = ref.target_bug_uid === id;
         result.push({ relation: incoming ? "incoming" : "outgoing", id: ref.id,
           target: target("bug", incoming ? ref.source_bug_uid : ref.target_bug_uid, row.ledger_id) });
@@ -201,9 +206,10 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
   }
   function* recordNotes(row: Bug | Task): Generator<Note> {
     if ("uid" in row) {
-      yield* notes.iterate(row.ledger_id, row.seq) as Iterable<Note>;
+      if (present.notes) yield* notes.iterate(row.ledger_id, row.seq) as Iterable<Note>;
       return;
     }
+    if (!present.attachments) return;
     type Metadata = Parameters<typeof verifiedAttachmentBody>[1] & { created_at: string; created_by: string };
     for (const entry of taskNotes.iterate(row.ledger_id, row.id) as Iterable<Metadata>) {
       yield { note_id: entry.attachment_id, actor: entry.created_by, created_at: entry.created_at,
@@ -247,6 +253,9 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     fail("Use up to 50 paths, 50 tags and 50 references.", "paths");
   }
   const query = compileQuestions(questions, whole_word);
+  // One term needs no proximity or offset calculation until display. Leave
+  // line breaks to the paragraph scanner, which excludes blank separators.
+  const single = query.terms.length === 1 && !/[\r\n]/.test(query.terms[0]) ? textMatcher(query.terms[0], whole_word) : undefined;
   const max_bytes = compactMaxBytes(args.max_bytes);
   const scope = compactScope([1, ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word, search_task_notes]);
   const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
@@ -313,7 +322,11 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
       const { value, field_path, note } = source;
       if (mode === "seed") indexCitations(value);
       const isData = field_path[0] === "data";
-      const passage = query.scan(value, isData ? data : ordinary);
+      const found = isData ? data : ordinary;
+      let passage: Passage | undefined;
+      if (single && mode === "rank") {
+        if (!found.size && single(value)) found.add(0);
+      } else passage = query.scan(value, found);
       if (passage) {
         matchingFields++;
         const m = { source, passage };
@@ -382,7 +395,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     const close = strongest?.passage.terms.length ?? 0;
     const candidate: Candidate = { address: a, terms, data: data.size > 0, ordinary: ordinary.size > 0,
       score: [Number(data.size > 0), Number(direct), Number(fromSeed), Number(mentionsTarget || citedByInput), Number(fileHits.size > 0),
-        strongest?.passage.votes ?? 0, query.votes(terms), terms.length, matchedTags.length],
+        terms.length === 1 ? 1 : strongest?.passage.votes ?? 0, query.votes(terms), terms.length, matchedTags.length],
       digest: digest.digest("hex"), proximity: !terms.length ? "none" : terms.length === 1 ? "single" : close > 1 ? "together" : "scattered" };
     if (mode === "rank") { candidates.push(candidate); return; }
 

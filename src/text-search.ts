@@ -45,17 +45,17 @@ function queryMatcher(query: string, wholeWord: boolean) {
   const needle = folded(query), matches = foldedMatcher(needle, wholeWord);
   const canonical = needle.normalize("NFC");
   const equivalent = canonical === needle ? matches : foldedMatcher(canonical, wholeWord);
-  return (text: string, normalized: string) => matches(text)
-    || ((normalized !== text || canonical !== needle) && equivalent(normalized));
+  return (text: string, normalized?: string) => {
+    if (matches(text)) return true;
+    normalized ??= text.normalize("NFC");
+    return (normalized !== text || canonical !== needle) && equivalent(normalized);
+  };
 }
 
 /** Literal Unicode-lowercase matching. This is not full Unicode case folding. */
 export function textMatcher(query: string, wholeWord = false): (value: string) => boolean {
   const matches = queryMatcher(query, wholeWord);
-  return value => {
-    const text = folded(value);
-    return matches(text, text.normalize("NFC"));
-  };
+  return value => matches(folded(value));
 }
 
 /** Tracks which of several queries occur in one record's texts, folding each text once. */
@@ -67,7 +67,7 @@ export function multiTextMatcher(queries: readonly string[], wholeWord = false) 
     return {
       /** Returns true once every query has matched, so callers can stop reading. */
       add(value: string): boolean {
-        const text = folded(value), normalized = text.normalize("NFC");
+        const text = folded(value), normalized = missing > 1 ? text.normalize("NFC") : undefined;
         for (let index = 0; index < matchers.length; index++) {
           if (found[index]) continue;
           if (matchers[index](text, normalized)) { found[index] = true; missing--; }
