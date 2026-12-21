@@ -34,7 +34,7 @@ export function resolutionCommit(repoPath: string, value: string, requireGit?: b
       if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(full) && (value === "HEAD" || full.startsWith(value.toLowerCase()))) return full;
     } catch { /* Unknown or ambiguous commit. */ }
   }
-  throw new LedgerError("Use HEAD or an unambiguous hexadecimal commit ID in this ledger's repository.", {
+  throw new LedgerError("Use an unambiguous local hexadecimal commit ID or HEAD after the first commit. Before then, omit commit_hash in resolve_bug. For external references, set top-level verify_commit=false.", {
     code: "INVALID_COMMIT", field: "commit_hash",
   });
 }

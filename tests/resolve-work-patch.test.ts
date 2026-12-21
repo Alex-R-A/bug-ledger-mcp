@@ -70,6 +70,12 @@ describe("atomic resolution and advisory work patch", () => {
     expect(() => resolveBug(db, { ...args(), commit_hash: "HEAD", verify_commit: true }))
       .toThrowError(expect.objectContaining({ code: "GIT_UNAVAILABLE" }));
     git("init", "-q");
+    const initial = state();
+    expect(() => resolveBug(db, { ...args(), commit_hash: "HEAD" })).toThrowError(expect.objectContaining({
+      code: "INVALID_COMMIT", field: "commit_hash",
+      message: expect.stringMatching(/first commit.*omit commit_hash in resolve_bug.*verify_commit=false/),
+    }));
+    expect(state()).toEqual(initial);
     git("add", "app.ts");
     git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "-qm", "Fixture");
     const hash = git("rev-parse", "HEAD"), before = state();
