@@ -4218,7 +4218,7 @@ export function listWorkHistory(db: Db, args: {
   }
   if (args.item_id !== undefined) {
     const historical = db.prepare("SELECT 1 FROM work_events WHERE ledger_id=? AND subject_kind='item' AND subject_id=? LIMIT 1").get(args.ledger_id,args.item_id);
-    const current = db.prepare("SELECT 1 FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=? AND l.ledger_id=?").get(args.item_id,args.ledger_id);
+    const current = !historical && db.prepare("SELECT 1 FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=? AND l.ledger_id=?").get(args.item_id,args.ledger_id);
     if (!historical && !current) throw new LedgerError("The item has no current or historical membership in this ledger.",{code:"ITEM_NOT_FOUND",field:"item_id"});
   } else { where.push("ledger_id=?"); params.push(args.ledger_id); }
   const limit=boundedReadLimit(args.limit,LIST_LIMIT_DEFAULT);
@@ -4236,6 +4236,20 @@ export function listWorkHistory(db: Db, args: {
   const values = args.include_values === false ? "" : ",old_value_json,new_value_json";
   const rows=db.prepare(`SELECT id,ledger_id,list_id,related_list_id,subject_kind,subject_id,actor_id,event_type,created_at${values}
     FROM work_events WHERE ${where.join(" AND ")} ORDER BY id LIMIT ?`).safeIntegers(true).all(...params) as {id:bigint;ledger_id:string;list_id:string|null;related_list_id:string|null;subject_kind:string;subject_id:string;actor_id:string;event_type:string;old_value_json:string|null;new_value_json:string|null;created_at:string}[];
+  if (!rows.length && args.list_id !== undefined && args.item_id === undefined) {
+    // A poll can be quiet even after a list has moved or been removed.
+    const historical = after !== undefined && db.prepare(`
+      SELECT 1 FROM work_events WHERE ledger_id=? AND list_id=?
+      UNION ALL SELECT 1 FROM work_events WHERE ledger_id=? AND related_list_id=? LIMIT 1`)
+      .get(args.ledger_id, args.list_id, args.ledger_id, args.list_id);
+    if (!historical) {
+      const owner = getList(db, args.list_id, false).ledger_id;
+      if (owner !== args.ledger_id) throw new LedgerError("No list history in this ledger. Retry with current_ledger_id as ledger_id and the same list_id, without a cursor or after_event_id.", {
+        code: "LIST_LEDGER_MISMATCH", field: "ledger_id", retry: "after_refresh",
+        extra: { current_ledger_id: owner, suggested_tools: ["list_work_history"] },
+      });
+    }
+  }
   const hasNext=rows.length>limit;const page=rows.slice(0,limit);const last=page.at(-1);
   return{returned:page.length,next_cursor:hasNext&&last?encodeWorkCursor({version:1,scope,after:String(last.id)}):null,events:page.map(r=>{
     const identity={event_id:r.id.toString(),ledger_id:r.ledger_id,list_id:r.list_id,...(r.subject_kind==="item"?{item_id:r.subject_id}:{})};
@@ -4511,7 +4525,11 @@ export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: nu
         }
         if (!owner) {
           const last = lastItemEvent(db, subject.id);
-          if (last?.event_type === "removed" && last.ledger_id !== args.ledger_id) {
+          if (!last) throw new LedgerError("Unknown item_id. Check the ID with list_items or search_tasks.", {
+            code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh",
+            extra: { suggested_tools: ["list_items", "search_tasks"] },
+          });
+          if (last.event_type === "removed" && last.ledger_id !== args.ledger_id) {
             return { total, returned: 0, next_cursor: null, attachments: [], removed: true as const, last_ledger_id: last.ledger_id };
           }
         }

@@ -477,6 +477,11 @@ the same filters, including completions followed by reopening. If you receive a
 page. Keep your saved ID when a poll is empty. Set `include_values:false`
 to skip reading and returning the before and after snapshots.
 
+With `item_id`, start from any ledger that held the item. Its history
+follows moves, and `list_id` filters that history. With `list_id` alone,
+read each ledger separately. On `LIST_LEDGER_MISMATCH`, start over with
+`current_ledger_id` as `ledger_id` and the same list ID.
+
 `create_list` trims root list names and compares them case-sensitively
 within a ledger. On `LIST_NAME_TAKEN`, pass `existing_list_id` as `list_id`
 to `list_items`. Check the creator and contents before reusing the list.
@@ -759,6 +764,8 @@ continue with `read_attachment` using `note_id` as `attachment_id` and
 
 If `list_attachments` returns `ITEM_MOVED`, repeat the read with
 `current_ledger_id` as `ledger_id`, the same `item_id` and no cursor.
+If the address has no attachments and the item has no current owner or
+history, you get `ITEM_NOT_FOUND`. Check the ID with `list_items` or `search_tasks`.
 If a task note or attachment write returns `ATTACHMENT_OWNER_MISMATCH`,
 check `current_ledger_id` and `current_list_id` against `get_list_item`
 before writing. Changing the ledger starts a new request.

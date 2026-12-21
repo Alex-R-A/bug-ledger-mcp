@@ -7,7 +7,7 @@ import { findSimilarToBug, findSimilarToDraft } from "../src/discovery.js";
 import {
   addRelatedLink, appendLedgerNote, editTask, listLedgerNotes, listRelatedLinks, moveBug, moveTask, removeRelatedLink, searchTasks, setItemTags, tagCloud,
 } from "../src/extended-ops.js";
-import { addBug, addListItem, closeBug, createLedger, createList, getBug, getListItem, listWorkHistory, MAX_LIST_DEPTH, removeListItem, setListItemsDone, type AddBugArgs } from "../src/ops.js";
+import { addBug, addListItem, closeBug, createLedger, createList, getBug, getListItem, listAttachments, listWorkHistory, MAX_LIST_DEPTH, removeList, removeListItem, setListItemsDone, type AddBugArgs } from "../src/ops.js";
 import { appendProjectNote, createProject, findProjects, getProject, linkChildProject, linkProjectLedger, listProjectLedgers, listProjectNotes, unlinkChildProject, updateProject } from "../src/projects.js";
 import { MAX_FIELD_CHARS } from "../src/util.js";
 
@@ -118,6 +118,32 @@ describe("moving records", () => {
     expect(db.prepare("SELECT DISTINCT ledger_id FROM lists WHERE id IN (?,?)").pluck().all(source.lists[1], source.lists[2])).toEqual([two]);
     const history = listWorkHistory(db, { ledger_id: two, item_id }).events.at(-1)!; expect(history).toMatchObject({ event_type: "moved_in", list_id: target.lists.at(-2), related_list_id: source.lists[0] });
     expect(listWorkHistory(db, { ledger_id: one, item_id: source.items[1] }).events.filter(event => event.ledger_id === one).at(-1)).toMatchObject({ event_type: "moved_out", list_id: source.lists[1], related_list_id: null });
+  });
+});
+
+describe("empty work reads", () => {
+  it("distinguishes unknown lists from quiet polls, including historical and related-only membership", () => {
+    const list_id = list(one), address = { ledger_id: one, list_id };
+    for (const id of ["", "not-a-list"]) refuses(() => listWorkHistory(db, { ...address, list_id: id }), "LIST_NOT_FOUND", "list_id");
+    expect(() => listWorkHistory(db, { ledger_id: two, list_id })).toThrowError(expect.objectContaining({
+      code: "LIST_LEDGER_MISMATCH", field: "ledger_id", extra: expect.objectContaining({ current_ledger_id: one }),
+    }));
+    removeList(db, { list_id, actor_id: a });
+    const last = listWorkHistory(db, address).events.at(-1)!;
+    expect(last.event_type).toBe("removed");
+    const poll = { ...address, after_event_id: last.event_id };
+    expect(listWorkHistory(db, poll).returned).toBe(0);
+    db.exec("UPDATE work_events SET related_list_id=list_id, list_id=NULL");
+    expect(listWorkHistory(db, address).events.at(-1)?.event_id).toBe(last.event_id);
+    expect(listWorkHistory(db, poll).returned).toBe(0);
+  });
+
+  it("keeps legacy owners without history readable and rejects an unknown attachment owner", () => {
+    const list_id = list(one), item_id = task(list_id, "legacy");
+    db.exec("DELETE FROM work_events");
+    expect(listWorkHistory(db, { ledger_id: one, list_id }).returned).toBe(0);
+    expect(listAttachments(db, { ledger_id: one, item_id }).total).toBe(0);
+    refuses(() => listAttachments(db, { ledger_id: one, item_id: "typo" }), "ITEM_NOT_FOUND", "item_id");
   });
 });
 
