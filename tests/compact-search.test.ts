@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs, { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { openDb, type Db } from "../src/db.js";
-import { addBug, appendBugNote, bugSearchMatches, createLedger, normalizeBugSearch, searchBugs } from "../src/ops.js";
+import { addBug, appendBugNote, bugSearchMatches, createLedger, findCrossLedgerDuplicates, normalizeBugSearch, searchBugs } from "../src/ops.js";
+import { registerLocationPath } from "../src/locations.js";
 import { searchCompactBugs } from "../src/compact-search.js";
 import { compactScope, validateCompactFields, type CompactBugField } from "../src/compact-reads.js";
 
@@ -24,6 +25,47 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); db.close(); rmSync(work, { recursive: true, force: true }); });
 
 describe("compact search membership and metadata", () => {
+  function countResolutions() {
+    registerLocationPath(db);
+    const paths: string[] = [];
+    db.function("ledger_absolute_location", { deterministic: true }, (root, path) => {
+      if (typeof root !== "string" || typeof path !== "string") return null;
+      paths.push(path);
+      return resolve(root, path);
+    });
+    return paths;
+  }
+
+  it("checks an alias once per ledger and preserves recorded paths independently", () => {
+    const file = join(work, "alias.ts");
+    fs.symlinkSync(join(work, "app.ts"), file);
+    for (let i = 0; i < 21; i++) finding(a, "extra " + i);
+    db.prepare("UPDATE bug_locations SET path='unrelated.ts' WHERE ledger_id=?").run(b);
+    const paths = countResolutions();
+    for (const search of [searchBugs, searchCompactBugs]) {
+      paths.length = 0;
+      expect(search(db, { ledger_ids: [a], file, limit: 1 })).toMatchObject({ total: 24 });
+      expect(paths).not.toContain("unrelated.ts");
+      expect(paths.length).toBeLessThanOrEqual(24 * 4);
+    }
+    db.prepare("UPDATE bug_locations SET path='app.ts' WHERE ledger_id=?").run(b);
+    db.prepare("UPDATE bug_locations SET path='alias.ts' WHERE ledger_id=? AND bug_seq=1").run(a);
+    for (const search of [searchBugs, searchCompactBugs]) {
+      const rows = search(db, { project_key: "compact-search", file }).bugs;
+      expect(rows.map(row => [row.ledger_id, row.bug_id]).sort()).toEqual([[a, "B-001"], [b, "B-001"]].sort());
+      expect(search(db, { ledger_ids: [a], file, bug_id: "B-002" }).total).toBe(0);
+    }
+  });
+
+  it("resolves each cross-ledger location once even for a large overlap", () => {
+    for (let i = 0; i < 12; i++) finding(a, "extra " + i);
+    const paths = countResolutions();
+    const page = findCrossLedgerDuplicates(db, { ledger_ids: [a, b], mode: "location", limit: 2 });
+    expect(page).toMatchObject({ total: 15, returned: 2, truncated: true });
+    expect(page.pairs[0].files).toEqual([join(work, "app.ts")]);
+    expect(paths).toHaveLength(16);
+  });
+
   it("returns replacement metadata with mandatory identity and preserves default summary reads", () => {
     const result = searchCompactBugs(db, { ledger_ids: [a], fields: ["title"], limit: 1 });
     expect(result).toMatchObject({ view: "compact", total: 3, returned: 1, budget_scope: "result_data", max_bytes: 16_384,

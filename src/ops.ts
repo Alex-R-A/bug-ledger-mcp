@@ -5307,11 +5307,17 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     if (args.has_blocker !== undefined) where.push(args.has_blocker ? "b.blocking_reason IS NOT NULL" : "b.blocking_reason IS NULL");
     if (file !== undefined) {
       if (fileExact !== undefined && fileExact !== file) {
+        // A ledger with the literal path keeps its historical identity. Build
+        // that set once, independent of the outer bug and its other filters.
+        const owners: string[] = [];
+        if (selected !== null) { owners.push(`owner.id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
+        if (project !== undefined) { owners.push("owner.project_key COLLATE BINARY=?"); params.push(project); }
+        owners.push(`EXISTS (SELECT 1 FROM bug_locations original WHERE original.ledger_id=owner.id
+          AND ledger_absolute_location(owner.repo_path,original.path)=?)`);
         where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq AND
-          (${ABSOLUTE_LOCATION_SQL}=? OR (${ABSOLUTE_LOCATION_SQL}=? AND NOT EXISTS
-            (SELECT 1 FROM bug_locations original WHERE original.ledger_id=b.ledger_id AND
-              ledger_absolute_location(l.repo_path,original.path)=?))))`);
-        params.push(fileExact, file, fileExact);
+          ${ABSOLUTE_LOCATION_SQL}=CASE WHEN b.ledger_id IN (SELECT owner.id FROM ledgers owner
+            WHERE ${owners.join(" AND ")}) THEN ? ELSE ? END)`);
+        params.push(fileExact, fileExact, file);
       } else {
         where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq AND ${ABSOLUTE_LOCATION_SQL}=?)`);
         params.push(file);
@@ -5546,7 +5552,8 @@ export function findCrossLedgerDuplicates(db: Db, args: {
       registerLocationPath(db);
       // Full-path equality excludes unrelated repositories sharing a relative
       // filename. Grouping collapses repeated and additional-anchor overlaps.
-      const matches = db.prepare(`WITH candidate_locations AS (
+      // Resolve every candidate path once before joining it to other anchors.
+      const matches = db.prepare(`WITH candidate_locations AS MATERIALIZED (
         SELECT b.ledger_id, b.seq, loc.start_line, loc.end_line, ${ABSOLUTE_LOCATION_SQL} AS absolute_path
         FROM bug_locations loc JOIN bugs b ON b.ledger_id=loc.ledger_id AND b.seq=loc.bug_seq
         JOIN ledgers l ON l.id=b.ledger_id${whereSql}${whereSql ? " AND " : " WHERE "}
