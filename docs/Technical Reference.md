@@ -761,7 +761,11 @@ before writing. Changing the ledger starts a new request.
 Keep the original ledger ID when retrying a keyed write.
 
 `search_tasks` and `search_prior_work` skip removed tasks and their notes.
-To recover a note, page through `list_work_history` with `item_id` and any
+If `ITEM_NOT_FOUND` or an empty `list_attachments` result includes
+`removed:true`, use `last_ledger_id` as `ledger_id` with the same `item_id`
+in `list_attachments` or `list_work_history`. Start without a cursor. Check
+the removal event before assuming who removed the task.
+Otherwise, page through `list_work_history` with `item_id` and any
 `ledger_id` that held the task. Call `list_attachments` with the same
 `item_id` and the `ledger_id` from the `removed` event. For entries with
 `metadata.role` equal to `note`, pass `attachment_id` to `read_attachment`.

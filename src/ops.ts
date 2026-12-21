@@ -550,9 +550,24 @@ export function isActionableBug(bug: Pick<BugRow, "resolution" | "verdict" | "du
   return bucketOf(bug) === "actionable_open";
 }
 
+function lastItemEvent(db: Db, itemId: string) {
+  return db.prepare("SELECT ledger_id,event_type FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
+    .get(itemId) as { ledger_id: string; event_type: string } | undefined;
+}
+
 export function lastItemLedger(db: Db, itemId: string) {
-  return db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
-    .pluck().get(itemId) as string | undefined;
+  return lastItemEvent(db, itemId)?.ledger_id;
+}
+
+export function missingItem(db: Db, itemId: string, message = "Item not found.", field = "item_id", retry: "never" | "after_refresh" = "never"): never {
+  const last = lastItemEvent(db, itemId);
+  if (last?.event_type === "removed") {
+    throw new LedgerError("Item removed. Use last_ledger_id as ledger_id with the same item_id in list_work_history or list_attachments.", {
+      code: "ITEM_NOT_FOUND", field, retry: "never",
+      extra: { removed: true, last_ledger_id: last.ledger_id, suggested_tools: ["list_work_history", "list_attachments"] },
+    });
+  }
+  throw new LedgerError(message, { code: "ITEM_NOT_FOUND", field, retry });
 }
 
 // One reader per transaction. Historical write replies omit live status.
@@ -3069,7 +3084,7 @@ function getWorkItem(db: Db, id: string, includeData = true): WorkItemRow & { le
   const columns = workItemColumns(includeData);
   const row = db.prepare(`SELECT ${columns}, l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?`)
     .get(id) as (WorkItemRow & { ledger_id: string }) | undefined;
-  if (!row) throw new LedgerError(`Item ${id} not found.`, { code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh" });
+  if (!row) missingItem(db, id, `Item ${id} not found.`, "item_id", "after_refresh");
   return row;
 }
 
@@ -3317,7 +3332,7 @@ export function readListItemField(db: Db, args: {
         list_id: string; ledger_id: string; selected_value: string | null;
         kind?: "task" | "list"; status?: "pending" | "done" | null; child_list_id?: string | null;
       } | undefined;
-    if (!row) throw new LedgerError(`Item ${args.item_id} not found.`, { code: "ITEM_NOT_FOUND", field: "item_id", retry: "after_refresh" });
+    if (!row) missingItem(db, args.item_id, `Item ${args.item_id} not found.`, "item_id", "after_refresh");
     const identity = { list_id: row.list_id, item_id: args.item_id };
     let value: unknown;
     if (root === "done") value = row.kind === "task" ? row.status === "done" : null;
@@ -4483,7 +4498,7 @@ export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: nu
       });
     }
     // Keep retained evidence readable even when the item no longer exists.
-    // Only check live ownership when the requested address has no evidence.
+    // Only check ownership when the requested address has no evidence.
     if (total === 0) {
       if (subject.kind === "item") {
         const owner = db.prepare("SELECT i.list_id,l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?")
@@ -4493,6 +4508,12 @@ export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: nu
             code: "ITEM_MOVED", field: "ledger_id", retry: "after_refresh",
             extra: { current_ledger_id: owner.ledger_id, current_list_id: owner.list_id, suggested_tools: ["list_attachments", "get_list_item"] },
           });
+        }
+        if (!owner) {
+          const last = lastItemEvent(db, subject.id);
+          if (last?.event_type === "removed" && last.ledger_id !== args.ledger_id) {
+            return { total, returned: 0, next_cursor: null, attachments: [], removed: true as const, last_ledger_id: last.ledger_id };
+          }
         }
       }
       return { total, returned: 0, next_cursor: null, attachments: [] };

@@ -282,7 +282,9 @@ describe("related records", () => {
       expect([result.links[0].left, result.links[0].right]).toContainEqual(expect.objectContaining(owner));
     }
     expect(() => listRelatedLinks(db, { ...left, ledger_id: a })).toThrowError(expect.objectContaining({ code: "ITEM_WRONG_LEDGER" }));
-    expect(() => addRelatedLink(db, { actor_id, left, right })).toThrowError(expect.objectContaining({ code: "ITEM_NOT_FOUND" }));
+    expect(() => addRelatedLink(db, { actor_id, left, right })).toThrowError(expect.objectContaining({
+      code: "ITEM_NOT_FOUND", extra: expect.objectContaining({ removed: true, last_ledger_id: left.ledger_id }),
+    }));
   });
 
   it("deduplicates reversed links and follows moved bugs by stable identity", () => {

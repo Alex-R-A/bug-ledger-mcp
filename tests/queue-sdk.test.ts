@@ -202,7 +202,7 @@ it("finds retained queue references after a task moves and is removed, without a
     .toMatchObject({ total: 1, items: [{ item_id: queued.item_id, reference: { ...moved, available: false } }] });
   expect(await call(reader, name, { reference: moved, ledger_ids: [target] })).toMatchObject({ total: 0 });
   expect(error(await writer.callTool({ name: "enqueue_queue_item", arguments: { actor_id, queue_id, request_id: "new", reference: moved } })))
-    .toMatchObject({ code: "ITEM_NOT_FOUND" });
+    .toMatchObject({ code: "ITEM_NOT_FOUND", field: "reference.record_id", removed: true, last_ledger_id: target });
   expect(await call(reader, "list_queue_items", { queue_id })).toMatchObject({ total: 1 });
 });
 
@@ -539,7 +539,25 @@ describe("append-only follow-ups across two MCP sessions", () => {
     const history = await call<{ events: { event_type: string; ledger_id: string }[] }>(reader, "list_work_history", owner);
     const removed = history.events.at(-1)!;
     expect(removed).toMatchObject({ event_type: "removed", ledger_id: target });
-    expect(await call(reader, "list_attachments", owner)).toMatchObject({ total: 0 });
+    const recovery = { removed: true, last_ledger_id: target };
+    expect(await call(reader, "list_attachments", owner)).toMatchObject({ total: 0, attachments: [], ...recovery });
+    expect(await call(reader, "append_task_note", args)).toEqual(saved);
+    for (const [name, input] of [
+      ["get_list_item", { item_id }],
+      ["read_list_item_field", { item_id, field_path: ["content"] }],
+      ["remove_list_item", { item_id, actor_id }],
+      ["edit_task", { item_id, list_id: target_list_id, expected_list_revision: 2, actor_id, content: "changed" }],
+      ["append_task_note", { ...args, ledger_id: target, request_id: "after-removal" }],
+      ["search_prior_work", { ledger_ids: [target], seed: { ledger_id: target, kind: "item", record_id: item_id } }],
+    ] as const) {
+      expect(error(await reader.callTool({ name, arguments: input }))).toMatchObject({
+        ...recovery, code: "ITEM_NOT_FOUND", field: name === "search_prior_work" ? "record_id" : "item_id",
+        retry: "never", suggested_tools: ["list_work_history", "list_attachments"],
+      });
+    }
+    const missing = error(await reader.callTool({ name: "get_list_item", arguments: { item_id: "I-unknown" } }));
+    expect(missing).toMatchObject({ code: "ITEM_NOT_FOUND", retry: "after_refresh" });
+    expect(missing).not.toHaveProperty("removed");
     const retained = await call<{ attachments: { attachment_id: string; metadata: { role: string } }[] }>(
       reader, "list_attachments", { ledger_id: removed.ledger_id, item_id });
     const attachment = retained.attachments.find(a => a.attachment_id === saved.note_id);

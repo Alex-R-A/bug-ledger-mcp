@@ -5,7 +5,7 @@ import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef } from "./identity.js";
 import { appendRecordNote, hasRecordNotes, matchingNoteColumn, noteSince, requireNoteCount, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
 import { registerTextContains } from "./text-search.js";
-import { getLedger, lastItemLedger, makeReferenceReader, requireOpenLedger } from "./ops.js";
+import { getLedger, lastItemLedger, makeReferenceReader, missingItem, requireOpenLedger } from "./ops.js";
 import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
 
 type QueueMode = "fifo" | "lifo";
@@ -111,7 +111,7 @@ function reference(db: Db, input: QueueReference, search = false): { kind: "bug"
       .get(input.record_id, input.ledger_id)) {
       return { kind: "item", id: input.record_id, ledger_id: input.ledger_id, storedOnly: true };
     }
-    fail("The referenced list item does not exist.", "ITEM_NOT_FOUND", "reference.record_id");
+    missingItem(db, input.record_id, "The referenced list item does not exist.", "reference.record_id");
   }
   if (owner !== input.ledger_id) throw new LedgerError("The item belongs to another ledger. Retry with current_ledger_id as reference.ledger_id.", {
     code: "ITEM_WRONG_LEDGER", field: "reference.ledger_id", retry: "after_refresh", extra: { current_ledger_id: owner },

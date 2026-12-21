@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
+import { lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, missingItem, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -45,7 +45,7 @@ function list(db: Db, value: string): List {
 function item(db: Db, value: string): Item {
   workIdText(value, "item_id");
   const row = db.prepare("SELECT i.*, l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").get(value) as Item | undefined;
-  if (!row) fail("Item not found.", "ITEM_NOT_FOUND", "item_id");
+  if (!row) missingItem(db, value);
   return row;
 }
 function limit(value: number | undefined): number {
@@ -556,7 +556,7 @@ function endpoint(db: Db, input: RecordEndpoint, allowRemoved = false): Endpoint
   const current = db.prepare("SELECT l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?")
     .get(input.record_id) as { ledger_id: string } | undefined;
   const owner = current?.ledger_id ?? (allowRemoved ? lastItemLedger(db, input.record_id) : undefined);
-  if (owner === undefined) fail("Item not found.", "ITEM_NOT_FOUND", "item_id");
+  if (owner === undefined) missingItem(db, input.record_id);
   if (owner !== input.ledger_id) fail("Use the item's current or last owning ledger.", "ITEM_WRONG_LEDGER", "ledger_id", { current_ledger_id: owner });
   return { kind: "item", id: input.record_id, ledger_id: owner };
 }

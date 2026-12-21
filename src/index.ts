@@ -1892,7 +1892,7 @@ if (process.env.LEDGER_ATTACHMENT_DIR !== undefined) {
 }
 
 server.registerTool("list_attachments", {
-  description: "List metadata for one owner in attachment ID order. Use created_at for chronology. Omit bug_id and item_id for ledger evidence only. Restart without a cursor on CURSOR_STALE. On ITEM_MOVED, retry with current_ledger_id as ledger_id and the same item_id. For removed items use the removed event's ledger_id from list_work_history.",
+  description: "List metadata for one owner in attachment ID order. Use created_at for chronology. Omit bug_id and item_id for ledger evidence only. Restart without a cursor on CURSOR_STALE. For ITEM_MOVED use current_ledger_id. For removed items use last_ledger_id or the removed event's ledger_id from list_work_history. Keep item_id and restart without a cursor.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank, bug_id: bugId.optional().describe("Select this bug's attachments only; cannot combine with item_id."), item_id: storedWorkId.optional().describe("Select this item's retained attachments, including after removal; cannot combine with bug_id."),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(),
@@ -1900,6 +1900,7 @@ server.registerTool("list_attachments", {
   outputSchema: z.strictObject({
     total: z.number().int().min(0), returned: z.number().int().min(0),
     next_cursor: z.string().nullable(), attachments: z.array(attachmentRecord),
+    removed: z.literal(true).optional(), last_ledger_id: z.string().optional().describe("Empty here after removal elsewhere. Retry with this ledger_id and the same item_id."),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => listAttachments(db, args)));

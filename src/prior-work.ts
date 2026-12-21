@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Db } from "./db.js";
 import type { RecordEndpoint } from "./extended-ops.js";
 import { resolveBugRef } from "./identity.js";
-import { getLedger, makeCanonicalResolver, TASK_NOTE_ORDER, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
+import { getLedger, makeCanonicalResolver, missingItem, TASK_NOTE_ORDER, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
 import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer } from "./compact-reads.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
 import { canonicalTags, formatBugId, isDeferredJsonNumber, LedgerError, parseJsonArray, parseStoredJson } from "./util.js";
@@ -192,7 +192,7 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
     if (row) return row;
     const actual = target("item", input.record_id, input.ledger_id);
     if (actual.state === "structural") fail("Choose a task leaf, not a nested list.", "record_id", "INVALID_RECORD_KIND");
-    if (actual.state === "unavailable") fail("Task not found. Refresh its address.", "record_id", "ITEM_NOT_FOUND");
+    if (actual.state === "unavailable") missingItem(db, input.record_id, "Task not found. Refresh its address.", "record_id");
     throw new LedgerError("Refresh the task owner with get_list_item.", { code: "ITEM_WRONG_LEDGER", field: "ledger_id", extra: { current_ledger_id: actual.ledger_id } });
   }
   function* scan(ledger: string) {
