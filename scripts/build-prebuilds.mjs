@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -26,9 +26,11 @@ function run(command, args, env = process.env) {
 }
 
 const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
+const artifacts = platforms.flatMap(dir =>
+  ["db-file-helper", "native-capture.node", ...(dir.startsWith("linux-") ? ["better_sqlite3.node", "better-sqlite3.version"] : [])]
+    .map(file => `${dir}/${file}`));
 function checksums() {
-  return platforms.flatMap(dir => ["db-file-helper", "native-capture.node", ...(dir.startsWith("linux-") ? ["better_sqlite3.node", "better-sqlite3.version"] : [])].map(file =>
-    `${createHash("sha256").update(readFileSync(join(out, dir, file))).digest("hex")}  ${dir}/${file}`));
+  return artifacts.map(file => `${createHash("sha256").update(readFileSync(join(out, file))).digest("hex")}  ${file}`);
 }
 // --check (run by prepack): every platform's helpers exist and match SHA256SUMS, and the build is clean.
 if (process.argv[2] === "--check") {
@@ -39,6 +41,15 @@ if (process.argv[2] === "--check") {
   if (actual === undefined || actual !== expected) {
     process.stderr.write("build-prebuilds: prebuilds/ is missing a platform or does not match SHA256SUMS; run npm run prebuilds before packing.\n");
     process.exit(1);
+  }
+  const allowed = new Set(["SHA256SUMS", ...artifacts]);
+  for (const entry of readdirSync(out, { recursive: true, withFileTypes: true })) {
+    if (entry.isDirectory()) continue;
+    const file = relative(out, join(entry.parentPath, entry.name));
+    if (!entry.isFile() || !allowed.has(file)) {
+      process.stderr.write(`build-prebuilds: Unexpected release file: prebuilds/${file}. Preserve it outside prebuilds before packing.\n`);
+      process.exit(1);
+    }
   }
   for (const dir of ["linux-arm64", "linux-x64"]) {
     const built = readFileSync(join(out, dir, "better-sqlite3.version"), "utf8").trim();

@@ -792,7 +792,7 @@ async function main() {
   const query = action === "--registered-database";
   const manage = ["doctor", "backup", "upgrade", "rollback"].includes(action);
   const request = manage ? {} : requestFrom(process.argv.slice(query || action === "--setup" ? 3 : 2));
-  if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node 22.14 or newer is required.");
+  if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node.js 22.14 or newer is required (23.6 or newer on Node 23).");
   const all = await inventory();
   let shared;
   for (const item of all) {

@@ -41,6 +41,13 @@ describe("build publication and source identity", () => {
     const clean = check();
     expect(clean.status, clean.stderr).toBe(0);
     expect(JSON.parse(clean.stdout)).toMatchObject([{ name: "fixture" }]);
+    const leftover = "prebuilds/darwin-arm64/retired-file.txt";
+    writeFileSync(join(work, leftover), "preserve me");
+    const extra = check();
+    expect(extra.status).toBe(1);
+    expect(extra.stderr + extra.stdout).toContain(`Unexpected release file: ${leftover}`);
+    expect(readFileSync(join(work, leftover), "utf8")).toBe("preserve me");
+    rmSync(join(work, leftover));
     writeFileSync(join(dep, "fixture.txt"), work);
     const rejected = check();
     expect(rejected.status).toBe(1);
@@ -87,7 +94,12 @@ describe("build publication and source identity", () => {
     expect(readFileSync(join(foreign, ".git/index"))).toEqual(foreignIndex);
     expect(JSON.parse(readFileSync(join(repo, "dist/build-info.json"), "utf8")).commit).toBe(shortA);
     writeFileSync(join(repo, "dist/operator-extra.txt"), "retain this file\n");
+    writeFileSync(join(repo, "dist/removed-module.js"), "// local copy\n");
     const before = digest(join(repo, "dist")), info = call("server_info"), guide = call("how_to_use_this_mcp");
+    const prepack = spawnSync("npm", ["run", "prepack"], { cwd: repo, env, encoding: "utf8", timeout: 45000 });
+    expect(prepack.status).toBe(1);
+    expect(prepack.stderr).toContain("Unexpected release file: dist/removed-module.js");
+    expect(digest(join(repo, "dist"))).toEqual(before);
     const index = join(repo, "src/index.ts"), original = readFileSync(index, "utf8");
     writeFileSync(index, original.replace("LEDGER MCP stores", "FAILED_BUILD_MARKER stores") + '\nconst buildSafetyTypeError: number = "invalid";\n');
     const failedTs = build();
@@ -142,6 +154,7 @@ describe("build publication and source identity", () => {
     expect(call("server_info").commit).toBe(shortA);
     expect(call("how_to_use_this_mcp")).toEqual(guide);
     expect(readFileSync(join(repo, "dist/operator-extra.txt"), "utf8")).toBe("retain this file\n");
+    expect(readFileSync(join(repo, "dist/removed-module.js"), "utf8")).toBe("// local copy\n");
     writeFileSync(index, original.replace("LEDGER MCP stores", "DIRTY_SNAPSHOT_MARKER stores"));
     const dirtySnapshot = await race("dirty-snapshot");
     expect(dirtySnapshot.status, dirtySnapshot.output).toBe(0);

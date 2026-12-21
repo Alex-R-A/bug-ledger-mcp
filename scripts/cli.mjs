@@ -9,18 +9,17 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
-// "gemini" (the older Gemini CLI, replaced by Antigravity) stays accepted but unlisted.
-const listed = ["claude", "codex", "antigravity", "opencode"];
-const clients = [...listed, "gemini"];
+const clients = ["claude", "codex", "antigravity", "gemini", "opencode"];
 const usage = `Usage:
   bug-ledger-mcp                      Run the MCP server over stdio.
   bug-ledger-mcp --version            Print the installed version.
+  bug-ledger-mcp --commit             Print this installation's build commit.
   bug-ledger-mcp build-native         Compile the native helpers from the included C source on
                                       this machine; they are then used instead of the prebuilt
                                       ones. Needs a C compiler.
   bug-ledger-mcp setup <client> [--database /absolute/path.db]
       Create the database if it does not exist and register this server with
-      <client>: ${listed.join(", ")}.
+      <client>: ${clients.join(", ")}.
       Omit --database to reuse the database already registered by another client.
   bug-ledger-mcp doctor [--probe] [--running-commit COMMIT]
       Check saved global registrations. Supply the commit from server_info to compare.
@@ -39,13 +38,24 @@ function fail(message) {
 
 // Older versions lack the Node-API version the SQLite module needs, and crash without a message.
 if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) {
-  fail(`Node.js 22.14 or newer is required. This is ${process.version}, at ${process.execPath}.`);
+  fail(`Node.js 22.14 or newer is required (23.6 or newer on Node 23). This is ${process.version}, at ${process.execPath}.`);
 }
 
 function run(script, args, env = process.env) {
   const result = spawnSync(process.execPath, [join(here, script), ...args], { stdio: "inherit", env });
   if (result.error) fail(result.error.message);
   return result.status ?? 1;
+}
+
+function installedBuild() {
+  const path = join(here, "..", "dist", "build-info.json");
+  let build;
+  try { build = JSON.parse(readFileSync(path, "utf8")); }
+  catch (error) { fail(`Cannot read Ledger build identity at ${path}. ${error.message}`); }
+  if (typeof build?.commit !== "string" || !/^\S+$/.test(build.commit) || !build.version) {
+    fail("Missing Ledger build identity. No database was opened.");
+  }
+  return build;
 }
 
 async function setup(args) {
@@ -58,7 +68,7 @@ async function setup(args) {
     else if (!args[i].startsWith("-") && client === undefined) client = args[i];
     else fail(`unexpected argument ${JSON.stringify(args[i])}.\n${usage}`);
   }
-  if (!clients.includes(client)) fail(`choose a client: ${listed.join(", ")}.\n${usage}`);
+  if (!clients.includes(client)) fail(`choose a client: ${clients.join(", ")}.\n${usage}`);
   const server = join(here, "..", "dist", "index.js");
   // npx runs from a cache that npm may delete, which would break the client's
   // saved server path later.
@@ -103,8 +113,7 @@ async function setup(args) {
   // Pin the selected file before launch. A successful call alone does not
   // establish that the server opened this database or even this release.
   database = canonicalDbPath(database);
-  const build = JSON.parse(readFileSync(join(dirname(server), "build-info.json"), "utf8"));
-  if (!build?.commit || !build.version) fail("Missing Ledger build identity. No database was opened.");
+  const build = installedBuild();
   const before = statSync(database, { bigint: true, throwIfNoEntry: false });
   const existing = before !== undefined;
   if (!existing && registered.stdout) fail("The registered database disappeared. Refusing to create a replacement.");
@@ -146,4 +155,5 @@ else if (["doctor", "backup", "upgrade", "rollback"].includes(command)) {
 }
 else if (command === "build-native" && rest.length === 0) process.exit(run("build-native.mjs", []));
 else if (command === "--version" || command === "-v") process.stdout.write(`${JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")).version}\n`);
+else if (command === "--commit" && rest.length === 0) process.stdout.write(`${installedBuild().commit}\n`);
 else fail(`unknown command ${JSON.stringify(command)}.\n${usage}`);

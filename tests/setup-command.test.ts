@@ -28,6 +28,31 @@ const refused = (result: ReturnType<typeof run>) => { expect(result.status, resu
 const defaultDatabase = () => join(home, ".ledger", "ledger-v20.db");
 
 describe("bug-ledger-mcp setup", () => {
+  it("reports the selected installation's commit independently of its version and any database", () => {
+    const stamp = join(pkg, "dist/build-info.json");
+    const version = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version;
+    writeFileSync(stamp, JSON.stringify({ version, commit: "abc1234-dirty" }));
+    expect(ok(run(["--version"]))).toBe(version + "\n");
+    expect(ok(run(["-v"]))).toBe(version + "\n");
+    expect(ok(run(["--commit"]))).toBe("abc1234-dirty\n");
+    expect(ok(run(["--help"]))).toContain("--commit");
+    refused(run(["--commit", "extra"]));
+    for (const value of ["{}", "{", JSON.stringify({ version, commit: " " })]) {
+      writeFileSync(stamp, value);
+      expect(refused(run(["--commit"]))).toContain("build identity");
+    }
+    rmSync(stamp);
+    expect(refused(run(["--commit"]))).toContain("build-info.json");
+    expect(readdirSync(home)).toEqual(["first"]);
+  });
+
+  it("lists Gemini in setup help and errors and registers it separately from Antigravity", () => {
+    expect(ok(run(["setup", "--help"]))).toMatch(/<client>: .*\bgemini\b/);
+    expect(refused(run(["setup", "unknown"]))).toMatch(/choose a client: .*\bgemini\b/);
+    ok(run(["setup", "gemini"]));
+    expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["gemini"]);
+  });
+
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
     for (const value of ["--server", "", "  "]) refused(run(["setup", "claude", "--database", value]));
@@ -448,9 +473,12 @@ describe("bug-ledger-mcp setup", () => {
   it.each([["20.19.0", "9"], ["22.13.1", "9"], ["23.5.0", "9"]])("names the required Node version on %s instead of crashing", (version, napi) => {
     const hook = join(home, "old.mjs"); writeFileSync(hook, `const versions = { ...process.versions, node: "${version}", napi: "${napi}" }; Object.defineProperty(process, "versions", { value: versions }); Object.defineProperty(process, "version", { value: "v${version}" });`);
     const env = { NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${JSON.stringify(hook)}` };
-    for (const args of [["setup", "claude"], []]) expect(refused(run(args, { env }))).toContain(`Node.js 22.14 or newer is required. This is v${version}`);
+    for (const args of [["setup", "claude"], []]) expect(refused(run(args, { env }))).toContain(`Node.js 22.14 or newer is required (23.6 or newer on Node 23). This is v${version}`);
+    const installer = spawnSync(node, [join(pkg, "scripts/install-mcp.mjs"), "doctor"], { env: { HOME: home, ...env }, encoding: "utf8" });
+    expect(installer.status).toBe(2);
+    expect(installer.stderr).toContain("23.6 or newer on Node 23");
     const direct = spawnSync(node, [join(pkg, "dist", "index.js")], { env: { PATH: process.env.PATH, HOME: home, VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME, ...env }, encoding: "utf8", timeout: 20000 });
-    expect(direct.status).toBe(1); expect(direct.signal).toBeNull(); expect(direct.stderr).toContain("Ledger needs Node.js 22.14 or newer");
+    expect(direct.status).toBe(1); expect(direct.signal).toBeNull(); expect(direct.stderr).toContain("Ledger needs Node.js 22.14 or newer (23.6 or newer on Node 23)");
   });
 
   it("refuses an unknown client or option without creating anything", () => {

@@ -85,6 +85,10 @@ function preserveExtras(source, target) {
       if (oldStat.isDirectory() && lstatSync(newPath).isDirectory()) preserveExtras(oldPath, newPath);
       continue;
     }
+    // package.json ships dist/*.js. Only this build's modules belong in a release.
+    if (source === dist && process.argv.includes("--for-pack") && /\.js$/i.test(name)) {
+      throw new Error(`Unexpected release file: dist/${name}. Preserve it outside dist before packing.`);
+    }
     if (oldStat.isDirectory()) {
       mkdirSync(newPath, { mode: oldStat.mode & 0o777 });
       preserveExtras(oldPath, newPath);

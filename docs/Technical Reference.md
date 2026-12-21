@@ -6,11 +6,17 @@ uses its tools to file, review, search and track work.
 
 ## Which build are you using?
 
-Check the commit in `server_info`. The [npm 0.5.0 release](https://github.com/Alex-R-A/bug-ledger-mcp/blob/7de45cb63adf54b75ba74dcbe23c49cc1e2ca111/docs/Technical%20Reference.md)
+Use `server_info` in the connected client to identify the running server.
+`bug-ledger-mcp doctor` shows the server selected in global settings.
+`bug-ledger-mcp --version` prints the local package version. With the 0.6.0
+CLI, `bug-ledger-mcp --commit` prints the commit stamped into that copy's
+last build without opening a database. These three copies can differ.
+
+The [npm 0.5.0 release](https://github.com/Alex-R-A/bug-ledger-mcp/blob/7de45cb63adf54b75ba74dcbe23c49cc1e2ca111/docs/Technical%20Reference.md)
 at `7de45cb` has 97 default tools. The 102 default tools at `a8fc925` also
 include `get_queue_item`, `find_queue_items`, `append_task_note`,
 `append_queue_item_note` and
-`append_mcp_feedback_note`. The [tool index](#tool-index) covers the current
+`append_mcp_feedback_note`. The [tool index](#tool-index) covers the 0.6.0
 source, with 104 default tools including `assign_files` and `read_follow_up_note`.
 This source also adds note filters for queues and feedback and includes task notes in
 `search_prior_work`. All three builds offer one additional tool,
@@ -890,10 +896,11 @@ Develop and test in a separate checkout. Prepare a verified release, then choose
 when to update saved server paths and reconnect clients. Do not rebuild files
 that new connections may still be using.
 
-The maintenance commands ship in 0.5.0. To upgrade an older npm installation,
-install the new package in a fresh directory and use its command. Keep the
-directory permanently once clients point there. This shell example leaves a
-previous global installation intact.
+Install the target package in a fresh directory and use its command. Keep the
+directory permanently once clients point there. The example below upgrades an
+older installation to the published npm 0.5.0 release. For another published
+version, change both the directory and the package version. Skip this install
+step if you are switching to a built source checkout.
 
 ```sh
 release="$HOME/.local/ledger/0.5.0"
@@ -902,14 +909,20 @@ ledger="$release/node_modules/.bin/bug-ledger-mcp"
 "$ledger" doctor
 ```
 
-Continue in the same shell. For a built source checkout, substitute
-`node scripts/cli.mjs` for `"$ledger"` and give `upgrade` an explicit
-`--server /absolute/new/dist/index.js`.
+Continue in the same shell. For a built source checkout, run
+`node scripts/cli.mjs doctor` from that checkout, substitute `node scripts/cli.mjs`
+for `"$ledger"` below and give `upgrade` an explicit `--server /absolute/new/dist/index.js`.
+
+The available flags depend on the CLI you invoke. The published 0.5.0 CLI
+supports `doctor`, `doctor --running-commit COMMIT`, `backup`, `upgrade` and
+`rollback`. The 0.6.0 source also supports `--commit`, `doctor --probe` and
+`backup --deep`. Check `"$ledger" --help` for development builds that still
+report 0.5.0.
 
 1. Check the database path, schema, ledger count and registered clients in
    the doctor output. Record the old `server` path for rollback. Doctor reads
-   global settings and cannot see project overrides. For a startup check,
-   run `"$ledger" doctor --probe`. It starts the configured server with each
+   global settings and cannot see project overrides. With the 0.6.0 CLI,
+   optionally run `"$ledger" doctor --probe`. It starts the configured server with each
    distinct saved Node command on a temporary empty database. It checks
    the build, schema and database path, then removes the temporary files.
    `startup_probe` reports `passed` or `skipped` on success. You can combine
@@ -931,15 +944,16 @@ Continue in the same shell. For a built source checkout, substitute
 
 For a standalone backup at any time, run `"$ledger" backup`. It includes
 committed writes in the write-ahead log and checks schema, integrity, foreign
-keys and ledger count. The backup closes its source connection once copying
-finishes, so verification of the copy does not hold a read transaction on the
-source. The registered database may be read-only if SQLite can read its
-current state, including any required sidecars. The backup command syncs
-the file and its directory entries before reporting success. If directory
-sync fails after the rename, keep the reported copy and retry the backup
-before relying on it. Keep verified files under `~/.ledger/backups/`.
-To also check the stored length and hash of every attachment, including
-task notes, run `"$ledger" backup --deep`. This reads the attachment bodies
+keys and ledger count. Keep verified files under `~/.ledger/backups/`.
+
+The 0.6.0 CLI closes the source connection before verifying the copy. It can
+back up a read-only database if SQLite can read its current state, including
+any required sidecars. It syncs the file and its directory entries before
+reporting success. If directory sync fails after the rename, keep the reported
+copy and retry the backup before relying on it.
+
+With the 0.6.0 CLI, `"$ledger" backup --deep` also checks the stored length and
+hash of every attachment, including task notes. It reads the attachment bodies
 from the snapshot and takes extra time for large collections. A mismatch
 reports the attachment ID and leaves the incomplete `ledger.partial` file
 in place. Only a verified snapshot becomes `ledger.db`.
@@ -1067,10 +1081,14 @@ Silicon Mac with Docker running: both macOS architectures locally, Linux arm64
 and x64 in `node:22-bullseye` containers (glibc 2.31, with the database file
 helper linked statically), and the SQLite module for older Linux in UBI 8
 (`scripts/build-sqlite.sh`). It must be repeated after every `better-sqlite3`
-update; packing checks that the versions match. It then writes `prebuilds/SHA256SUMS`. `npm pack` and
-`npm publish` refuse to run unless every platform's helpers are present and
-match that file, and unless the build is stamped with a clean commit
-(`LEDGER_ALLOW_DIRTY_PACK=1` overrides that for a local test package). `prebuilds/` is not committed.
+update. The build writes `prebuilds/SHA256SUMS`. Keep `prebuilds/` out of Git.
+
+The prepack check for `npm pack` and `npm publish` verifies the helpers,
+checksums and SQLite versions. It refuses unexpected files in `prebuilds/`
+and top-level `dist/*.js` files absent from the fresh build. Preserve any
+reported files outside those directories before retrying. Ordinary builds
+still retain local extras. Set `LEDGER_ALLOW_DIRTY_PACK=1` for a local test
+package to waive only the clean commit requirement.
 
 `npm run db:empty` is a destructive maintenance reset. It requires an absolute
 database path and explicit confirmation, and also rebuilds this checkout first.
