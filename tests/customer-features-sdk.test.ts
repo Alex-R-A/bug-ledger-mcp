@@ -1267,6 +1267,10 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     for (const name of ["get_bugs", "get_bugs_across_ledgers"]) {
       expect(input(name).properties!.include_notes.description).toContain('get_compact_bugs with fields=["evidence_counts"]');
     }
+    for (const name of ["verify_bug", "resolve_bug"]) {
+      expect(input(name).properties!.expected_evidence_counts.description).toContain("this bug only");
+    }
+    expect(input("search_prior_work").properties!.seed.description).toContain('search_bugs with fields=["duplicate_of"]');
     expect(tool("list_items").description).toContain("include_data=false");
     expect(tool("project_summary").description).toContain("list_project_ledgers");
     expect(input("list_items").properties!.list_id.description).toContain("create_list or list_lists");

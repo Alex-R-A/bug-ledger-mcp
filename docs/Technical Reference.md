@@ -456,8 +456,8 @@ share a root.
 Before reviewing a bug, request `fields=["evidence_counts"]` in either compact
 reader. Save the returned `revision` and `evidence_counts` (notes and attachments)
 together. Pass them to `verify_bug` or `resolve_bug` as `expected_revision` and
-`expected_evidence_counts`. New bug notes and attachments do not advance the
-revision. Only the optional counts guard detects those additions. On
+`expected_evidence_counts`. Notes and attachments do not advance the
+revision. The counts guard covers only the addressed report. On
 `EVIDENCE_CHANGED`, refresh the compact record and review the new evidence
 with `list_bug_notes` and `list_attachments` before deciding again.
 
@@ -643,9 +643,15 @@ one bug or task leaf by `ledger_id`, `kind` (`bug` or `item`) and
 `record_id`. With no explicit selection it searches only the seed ledger.
 It excludes the seed from results and checks direct links and explicit ID
 mentions. Links to other audits never widen the selection.
-For a bug, direct links include reports marked as duplicates of that bug.
-`seed_links` shows up to eight links. Check `omitted_seed_links` and page
-through the hits for other matches in the selected ledgers.
+For a bug, direct links include reports marked directly against it.
+`seed_links` previews up to eight links. Check `omitted_seed_links` and page
+through `results` for other matches in the selected ledgers.
+
+To include indirect duplicates, page `search_bugs` with
+`fields=["duplicate_of","evidence_counts"]`. Compare both `ledger_id` and
+`bug_id` in `duplicate_of` with the current canonical address. Review notes and
+attachments on each matching report separately. Resolving the canonical
+report does not check for concurrent evidence on its duplicates.
 
 For a proposed retry, pass `questions` such as
 `["receipt",{"alternatives":["retry","replay"]}]`. Each concept gets a

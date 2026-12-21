@@ -534,7 +534,7 @@ PROJECTS AND PRODUCT FEEDBACK
 
 RESULTS, CONFLICTS AND TRUST
 - Successes provide structuredContent plus equivalent JSON text in content. Handled Ledger/SQLite failures return isError=true with JSON recovery details in content and no structuredContent. Parse code, field and retry. SDK/protocol/unexpected errors can be plain text.
-- Revision-controlled bug changes require expected_revision and return the resulting revision; no-ops preserve it. Bug notes do not consume bug revisions. Before review, request evidence_counts in compact reads. Pass those counts as expected_evidence_counts to verify_bug or resolve_bug to catch new notes and attachments. REVISION_EXHAUSTED rejects changed writes transactionally.
+- Revision-controlled bug changes require expected_revision and return the resulting revision. No-ops preserve it. Notes and attachments do not advance the revision. Pass compact evidence_counts as expected_evidence_counts to verify_bug or resolve_bug to guard this bug alone. For duplicate chains, page search_bugs with fields=["duplicate_of","evidence_counts"] and compare both IDs of the canonical bug. REVISION_EXHAUSTED rejects changed writes transactionally.
 - Old duplicate_of history entries retain raw numeric values and carry legacy_reference=true. Do not qualify those historical numbers using the record's current ledger. New duplicate_of_uid history values are JSON strings containing the stable target UID and bug_ref as addressed at the event; later moves do not rewrite those stored values.
 - REVISION_CONFLICT requires refreshing/reassessing; advisory current_state is not a full record. Do not blindly replay a stale write.
 - On LEDGER_NOT_FOUND or BUG_NOT_FOUND, refresh with find_ledgers or list_bugs. On BUG_MOVED, read the bug at current_ledger_id and current_bug_id before a new write. Writes are never redirected.
@@ -1059,7 +1059,7 @@ server.registerTool("read_bug_note", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => readBugNote(db, args)));
 const evidenceCounts = z.strictObject({ notes: z.number().int().nonnegative(), attachments: z.number().int().nonnegative() });
-const expectedEvidenceCounts = evidenceCounts.optional().describe('Copy evidence_counts from get_compact_bugs or compact search before reviewing notes and attachments. If either count changes, EVIDENCE_CHANGED rejects the decision. Review the new evidence before retrying.');
+const expectedEvidenceCounts = evidenceCounts.optional().describe("Copy evidence_counts from get_compact_bugs or compact search before review. Counts cover this bug only. Review duplicates separately. On EVIDENCE_CHANGED, refresh and review before retrying.");
 const compactRecordOutput = z.strictObject({
   evidence_counts: evidenceCounts.optional(),
   kind: z.literal("record"), ledger_id:z.string(), bug_id:z.string(), revision:z.number().int().min(1),
@@ -1122,7 +1122,7 @@ const verifyInput = z.strictObject({
 });
 
 server.registerTool("verify_bug", {
-  description: "Record a confirmed, partial or refuted judgment on a pending finding, with rationale and counter-evidence. Existing verdicts require correct_bug to replace; append_bug_note adds later disagreement without changing the verdict. Pass expected_evidence_counts to detect new evidence.",
+  description: "Record a confirmed, partial or refuted judgment on a pending finding with rationale and counter-evidence. Replace a verdict with correct_bug. Add disagreement with append_bug_note. Pass expected_evidence_counts to catch new notes and attachments on this bug.",
   inputSchema: verifyInput,
   outputSchema: mutationStatus.extend({ verdict: z.enum(["confirmed", "partial", "refuted"]) }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1175,7 +1175,7 @@ const resolveInput = z.strictObject({
 });
 
 server.registerTool("resolve_bug", {
-  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. A pending bug needs verify_bug first. If the bug is marked duplicate, resolve its canonical bug instead. wont_fix requires resolution_reason and rejects commit_hash; fixed accepts commit_hash without a reason. already_fixed accepts both. Git resolves HEAD and short commit IDs. Set verify_commit=false for external references. Pass expected_evidence_counts to detect new evidence.",
+  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. A pending bug needs verify_bug first. If the bug is marked duplicate, resolve its canonical bug instead. wont_fix requires resolution_reason and rejects commit_hash. fixed accepts commit_hash without a reason. already_fixed accepts both. Git resolves HEAD and short commit IDs. Set verify_commit=false for external references. Pass expected_evidence_counts to catch new notes and attachments on this bug.",
   inputSchema: resolveInput,
   outputSchema: mutationStatus.extend({
     resolution: z.enum(["fixed", "already_fixed", "wont_fix"]),
@@ -2309,7 +2309,7 @@ server.registerTool("search_prior_work", {
   description: "Search bugs and tasks, including closed work, resolutions and notes. Excludes other attachment bodies and removed tasks. Find removed task notes with list_attachments. Set search_task_notes=false to skip task notes. Use questions and data_mode=values for nested task strings. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
   inputSchema: z.strictObject({
     ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Required unless a seed supplies its ledger. Links never widen it."),
-    seed: priorEndpoint.optional().describe("Bug or task leaf excluded from totals. Find direct links, incoming duplicates for a bug and explicit ID mentions. Check omitted_seed_links."),
+    seed: priorEndpoint.optional().describe("Bug or task leaf excluded from totals. Page results for direct links, direct duplicates and ID mentions in the selected ledgers. seed_links previews up to eight links. For duplicate chains use search_bugs with fields=[\"duplicate_of\"]."),
     draft: nonBlank.optional().describe("Unfiled text. Without questions it is one literal phrase up to 275 characters. With questions only those terms and explicit IDs from the draft are used. Omit with seed."),
     questions: z.array(z.union([priorTerm, z.strictObject({ label: nonBlank.max(120).optional(),
       alternatives: z.array(priorTerm).min(1).max(MAX_SEARCH_QUERIES) })])).min(1).max(MAX_SEARCH_QUERIES).optional()
