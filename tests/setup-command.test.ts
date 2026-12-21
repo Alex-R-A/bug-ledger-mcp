@@ -857,8 +857,11 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
       let published = false, failed = false;
       fs.linkSync = (source, dest) => {
         if (source.includes(".ledger-install-") && dest.endsWith("opencode.jsonc")) {
-          if (!process.env.AFTER_PUBLICATION) throw Error("simulated full disk");
+          if (!process.env.AFTER_PUBLICATION) { failed = true; throw Error("simulated full disk"); }
           published = true;
+        }
+        if (failed && process.env.FAIL_RESTORE && source.includes(".ledger-install-") && dest.endsWith(".claude.json")) {
+          throw Error("simulated recovery failure");
         }
         return link(source, dest);
       };
@@ -868,18 +871,27 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
       };
       syncBuiltinESMExports();
     `);
-    expect(refused(run(["upgrade"], { from: next, env: {
-      NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim(),
-    } }))).toContain("opencode: configuration write failed");
+    const NODE_OPTIONS = ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim();
+    const copies = () => readdirSync(home).filter(name => name.startsWith("..claude.json.ledger-backup-"))
+      .map(name => join(home, name, "config"));
+    const restored = run(["upgrade"], { from: next, env: { NODE_OPTIONS } });
+    expect(refused(restored)).toContain("opencode: configuration write failed");
+    expect(copies()).toHaveLength(2);
+    for (const path of copies()) expect(restored.stdout + restored.stderr).toContain(path);
     expect(claude()).toEqual(old);
     expect(opencode().command[1]).toBe(old.args[0]);
-    expect(refused(run(["upgrade"], { from: next, env: {
-      NODE_OPTIONS: ((process.env.NODE_OPTIONS ?? "") + " --import=" + hook).trim(), AFTER_PUBLICATION: "1",
-    } }))).toContain("Restored prior settings for opencode, claude");
+    expect(refused(run(["upgrade"], { from: next, env: { NODE_OPTIONS, AFTER_PUBLICATION: "1" } })))
+      .toContain("Restored prior settings for opencode, claude");
     expect(claude()).toEqual(old);
     expect(opencode().command[1]).toBe(old.args[0]);
-    const config = join(home, ".claude.json");
-    writeFileSync(config, readFileSync(config, "utf8").replace(old.args[0], join(next, "dist/index.js")));
+    const previous = copies();
+    const partial = run(["upgrade"], { from: next, env: { NODE_OPTIONS, FAIL_RESTORE: "1" } });
+    expect(refused(partial)).toContain("Clients may point to different releases. Inspect retained settings for claude. Run doctor");
+    const retained = copies().filter(path => !previous.includes(path));
+    expect(retained).toHaveLength(2);
+    for (const path of retained) expect(partial.stdout + partial.stderr).toContain(path);
+    expect(claude().args[0]).toBe(join(next, "dist/index.js"));
+    expect(opencode().command[1]).toBe(old.args[0]);
     const disagreement = refused(run(["doctor"]));
     expect(disagreement).toContain("rollback --server");
     expect(disagreement).toContain(old.args[0]);

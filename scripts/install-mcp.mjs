@@ -635,11 +635,17 @@ function updateClients(all, targets, server) {
     const failures = [];
     for (const { item, before, source } of applied.reverse()) {
       try {
-        if (item.saved.source !== source) stop("settings changed");
-        writeConfig(item, before.source, [item]);
-      } catch { failures.push(item.harness); }
+        if (item.saved.source !== source) stop(item.harness + ": settings changed after publication.");
+        const backup = writeConfig(item, before.source, [item]);
+        console.log("Settings replaced while restoring " + item.harness + " are at " + JSON.stringify(backup) + ".");
+      } catch (recoveryError) {
+        failures.push({ client: item.harness, message: recoveryError.message });
+      }
     }
-    if (failures.length) stop(error.message + " Inspect retained settings for " + failures.join(", ") + ".");
+    if (failures.length) {
+      stop(error.message + " Recovery was incomplete. Clients may point to different releases. Inspect retained settings for " +
+        failures.map(f => f.client).join(", ") + ". Run doctor before restarting.\n" + failures.map(f => f.message).join("\n"));
+    }
     if (applied.length) stop(error.message.replace("; it was not rolled back", "") + " Restored prior settings for " +
       applied.map(plan => plan.item.harness).join(", ") + ".");
     throw error;
