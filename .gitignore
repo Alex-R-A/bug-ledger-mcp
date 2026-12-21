@@ -1,11 +1,14 @@
 node_modules/
 dist/
 .ledger-build/
+/.ledger/
 coverage/
 *.db
+*.db-journal
 *.db-shm
 *.db-wal
 tmp-hunt/
 .serena/
 prebuilds/
+/bug-ledger-mcp-*.tgz
 .DS_Store
