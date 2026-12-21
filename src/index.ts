@@ -546,7 +546,7 @@ PROJECTS AND PRODUCT FEEDBACK
 
 RESULTS, CONFLICTS AND TRUST
 - Successes provide structuredContent plus equivalent JSON text in content. Handled Ledger/SQLite failures return isError=true with JSON recovery details in content and no structuredContent. Parse code, field and retry. SDK/protocol/unexpected errors can be plain text.
-- Revision-controlled bug changes require expected_revision and return the resulting revision. No-ops preserve it. Notes and attachments do not advance the revision. Pass compact evidence_counts as expected_evidence_counts to verify_bug or resolve_bug to guard this bug alone. For duplicate chains, page search_bugs with fields=["duplicate_of","evidence_counts"] and compare both IDs of the canonical bug. REVISION_EXHAUSTED rejects changed writes transactionally.
+- Revision-controlled bug changes require expected_revision and return the resulting revision. No-ops preserve it. Notes and attachments do not advance the revision. Pass compact evidence_counts as expected_evidence_counts to verify_bug or resolve_bug to guard this bug alone. For duplicate chains, save duplicate_evidence.token as expected_duplicate_evidence_token before review. Page search_bugs with fields=["duplicate_of","evidence_counts"] and compare both IDs of the canonical bug. REVISION_EXHAUSTED rejects changed writes transactionally.
 - Old duplicate_of history entries retain raw numeric values and carry legacy_reference=true. Do not qualify those historical numbers using the record's current ledger. New duplicate_of_uid history values are JSON strings containing the stable target UID and bug_ref as addressed at the event; later moves do not rewrite those stored values.
 - REVISION_CONFLICT requires refreshing/reassessing; advisory current_state is not a full record. Do not blindly replay a stale write.
 - On LEDGER_NOT_FOUND or BUG_NOT_FOUND, refresh with find_ledgers or list_bugs. On BUG_MOVED, read the bug at current_ledger_id and current_bug_id before a new write. Writes are never redirected.
@@ -1041,7 +1041,7 @@ server.registerTool("read_bug_fields", {
 }, args => run(() => readBugFields(db, args)));
 
 const bugReference = z.strictObject({ ledger_id: nonBlank, bug_id: bugId });
-const compactFieldsInput = z.array(z.enum(COMPACT_BUG_FIELDS)).max(COMPACT_BUG_FIELDS.length).optional().describe("Select optional metadata. Each record already includes ledger_id, bug_id and revision. Omit fields for defaults or pass [] for identity and revision alone. Select tags, reporter_actor, created_at, actionable and self_verified explicitly when needed. Select evidence_counts to guard a verdict or resolution against new notes and attachments.");
+const compactFieldsInput = z.array(z.enum(COMPACT_BUG_FIELDS)).max(COMPACT_BUG_FIELDS.length).optional().describe("Select optional metadata. Each record already includes ledger_id, bug_id and revision. Omit fields for defaults or pass [] for identity and revision alone. Select tags, reporter_actor, created_at, actionable and self_verified explicitly when needed. Select evidence_counts for this report or duplicate_evidence for the whole group across ledgers.");
 const compactBytesInput = z.number().int().min(1).max(1048576).optional().describe("UTF-8 bytes of result_data including cursor and outcomes, excluding MCP wrapping and whole-call errors. Default 16384, max 1048576. Increase on BUDGET_TOO_SMALL.");
 const noteIdHelp = "Copy the complete note_id from append_bug_note or list_bug_notes. With a ledger_id and bug_id, call list_bug_notes first.";
 const bugNoteId = z.string(noteIdHelp).regex(BUG_NOTE_ID_PATTERN, noteIdHelp).describe(noteIdHelp);
@@ -1072,7 +1072,10 @@ server.registerTool("read_bug_note", {
 }, args => run(() => readBugNote(db, args)));
 const evidenceCounts = z.strictObject({ notes: z.number().int().nonnegative(), attachments: z.number().int().nonnegative() });
 const expectedEvidenceCounts = evidenceCounts.optional().describe("Copy evidence_counts from get_compact_bugs or compact search before review. Counts cover this bug only. Review duplicates separately. On EVIDENCE_CHANGED, refresh and review before retrying.");
+const duplicateEvidenceToken = z.string().regex(/^[0-9a-f]{64}$/);
+const expectedDuplicateEvidence = duplicateEvidenceToken.optional().describe("Copy duplicate_evidence.token from a compact read before review. Guards the whole group across ledgers, including indirect duplicates. On EVIDENCE_CHANGED, reread and review the group.");
 const compactRecordOutput = z.strictObject({
+  duplicate_evidence: evidenceCounts.extend({ canonical_bug_ref: qualifiedBugOutput, reports: z.number().int().positive(), token: duplicateEvidenceToken }).optional(),
   evidence_counts: evidenceCounts.optional(),
   kind: z.literal("record"), ledger_id:z.string(), bug_id:z.string(), revision:z.number().int().min(1),
   title:z.string().optional(), severity:outputSeverity.optional(), confidence:z.string().optional(), categories:z.array(z.string()).optional(), verdict:outputVerdict.optional(), resolution:outputResolution.optional(),
@@ -1120,6 +1123,7 @@ server.registerTool("get_bugs_across_ledgers", {
 // nonBlank rejection (see the helper for why).
 const verifyInput = z.strictObject({
   expected_evidence_counts: expectedEvidenceCounts,
+  expected_duplicate_evidence_token: expectedDuplicateEvidence,
   ledger_id: nonBlank,
   bug_id: bugId,
   expected_revision: expectedRevision,
@@ -1160,6 +1164,7 @@ server.registerTool("mark_duplicate", {
 const verifyCommit = z.boolean().optional().describe("Defaults to checking in Git repositories and preserving text elsewhere. True requires Git. Use false for external or multi-repository references.");
 const resolveInput = z.strictObject({
   expected_evidence_counts: expectedEvidenceCounts,
+  expected_duplicate_evidence_token: expectedDuplicateEvidence,
   ledger_id: nonBlank,
   bug_id: bugId,
   expected_revision: expectedRevision,
@@ -2037,7 +2042,7 @@ server.registerTool("search_bugs", {
     assigned_to: nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."), work_state: nonBlank.optional().describe("Exact advisory work-state label after trimming the supplied filter."), has_blocker: z.boolean().optional().describe("True selects non-null blocking_reason; false selects null. This is advisory metadata."),
     severity: severity.optional(), confidence: confidence.optional(), category: category.optional().describe("Only bugs filed under this category."), verdict: verdict.optional(), actionable_only: z.boolean().optional().describe("True requires unresolved, non-refuted bugs without a duplicate classification. Combines with the other filters."),
     view: lenientEnum(["summary", "compact"]).optional().describe("Default summary includes actionable, self_verified and any canonical duplicate reference. Both views return revision for expected_revision. Use compact for selected metadata within a byte budget."),
-    fields: compactFieldsInput.describe("Implies view=compact. Omit for standard metadata plus actionable and self_verified; an explicit list replaces that selection. Each record already includes ledger_id, bug_id and revision. Pass [] for identity and revision alone. Select evidence_counts for note and attachment counts. Use read_bug_fields for report text and list_bug_notes for notes."),
+    fields: compactFieldsInput.describe("Implies view=compact. Omit for standard metadata plus actionable and self_verified; an explicit list replaces that selection. Each record already includes ledger_id, bug_id and revision. Pass [] for identity and revision alone. Select evidence_counts for this report or duplicate_evidence for its group across ledgers. Use read_bug_fields for report text and list_bug_notes for notes."),
     max_bytes: compactBytesInput.describe("Implies view=compact. Default 16384, maximum 1048576 UTF-8 bytes over the complete serialized successful result_data, including cursor. Excludes MCP text duplication, transport and whole-call errors. BUDGET_TOO_SMALL requires a larger budget."),
     limit: z.number().int().min(1).max(500).optional().describe("Default 100, maximum 500 records. Bounds returned rows, not response characters or scan work."), cursor: cursorInput.optional(),
   }).superRefine((args, ctx) => {

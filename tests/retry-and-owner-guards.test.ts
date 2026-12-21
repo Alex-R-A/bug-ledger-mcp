@@ -118,6 +118,49 @@ describe("retry receipts and task owner guards", () => {
     }
   });
 
+  it("rechecks all duplicate edges and indirect evidence atomically across ledgers", async () => {
+    const ref = async (name: string) => {
+      const ledger_id = await ledger(name);
+      return { ledger_id, bug_id: await report(ledger_id, name) };
+    };
+    const root = await ref("root"), child = await ref("child"), leaf = await ref("leaf");
+    const read = async () => (await call<{ outcomes: { duplicate_evidence: { token: string } }[] }>(first, "get_compact_bugs",
+      { references: [root], fields: ["duplicate_evidence"] })).outcomes[0].duplicate_evidence;
+    const initial = await read();
+    const verify = { ...root, actor_id: "first", expected_revision: 1, verdict: "confirmed", rationale: "tested",
+      counter_evidence: "checked alternate path", expected_duplicate_evidence_token: initial.token };
+    await call(second, "mark_duplicate", { ...child, canonical_bug_ref: root, actor_id: "second", expected_revision: 1, expected_target_revision: 1 });
+    expect(await error(first, "verify_bug", verify)).toMatchObject({ code: "EVIDENCE_CHANGED" });
+    await call(second, "mark_duplicate", { ...leaf, canonical_bug_ref: child, actor_id: "second", expected_revision: 1, expected_target_revision: 2 });
+    await call(first, "verify_bug", { ...verify, expected_duplicate_evidence_token: (await read()).token });
+    const close = (token: string) => ({ ...root, expected_revision: 2, actor_id: "first", resolution: "fixed",
+      expected_duplicate_evidence_token: token, expected_evidence_counts: { notes: 0, attachments: 0 } });
+    const before = await read();
+    expect(before).toMatchObject({ canonical_bug_ref: root, reports: 3, notes: 0, attachments: 0 });
+    await call(second, "append_bug_note", { ...leaf, text: "New trace", actor_id: "second" });
+    expect(await error(first, "resolve_bug", close(before.token))).toMatchObject({ code: "EVIDENCE_CHANGED" });
+    const note = await read();
+    await call(second, "add_attachment", { ...child, name: "trace", actor_id: "second", content: "late" });
+    expect(await error(first, "resolve_bug", close(note.token))).toMatchObject({ code: "EVIDENCE_CHANGED" });
+    const both = await read();
+    expect(both).toMatchObject({ reports: 3, notes: 1, attachments: 1 });
+    await call(second, "correct_bug", { ...leaf, expected_revision: 2, actor_id: "second",
+      changes: { duplicate_of: root }, expected_target_revision: 2, override_reason: "Retarget to root" });
+    // An equivalent canonical target is a retry. To change the direct edge,
+    // unmark the leaf, then link it to the root with the new revision.
+    expect(await read()).toEqual(both);
+    await call(second, "correct_bug", { ...leaf, expected_revision: 2, actor_id: "second",
+      changes: { duplicate_of: null }, override_reason: "Remove old assertion" });
+    await call(second, "mark_duplicate", { ...leaf, expected_revision: 3, actor_id: "second",
+      canonical_bug_ref: root, expected_target_revision: 2 });
+    expect(await read()).toMatchObject({ reports: 3, notes: 1, attachments: 1 });
+    expect(await error(first, "resolve_bug", close(both.token))).toMatchObject({ code: "EVIDENCE_CHANGED" });
+    const latest = await read();
+    expect(await call(first, "search_bugs", { ledger_ids: [leaf.ledger_id], fields: ["duplicate_evidence"] }))
+      .toMatchObject({ bugs: [{ duplicate_evidence: latest }] });
+    expect(await call(first, "resolve_bug", close(latest.token))).toMatchObject({ resolution: "fixed", revision: 3 });
+  });
+
   it("guards verdicts and resolutions against another client's late evidence", async () => {
     const ledger_id = await ledger("evidence"), bug_id = await report(ledger_id, "late evidence");
     const address = { ledger_id, bug_id }, selected = { ledger_ids: [ledger_id] };

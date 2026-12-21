@@ -1,18 +1,19 @@
 import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
-import { bugEvidenceCounts, makeCanonicalResolver } from "./ops.js";
+import { bugEvidenceCounts, duplicateEvidenceReader, makeCanonicalResolver } from "./ops.js";
 import { canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, resolveBugSeq } from "./identity.js";
 import { formatBugId, LedgerError, MAX_FIELD_CHARS, parseBugId, parseJsonArray, RESOLUTIONS, SEVERITIES, VERDICTS } from "./util.js";
 
 const DEFAULT_COMPACT_MAX_BYTES = 16_384;
 export const COMPACT_MAX_BYTES = 1_048_576;
 const DEFAULT_COMPACT_BUG_FIELDS = ["title", "severity", "verdict", "resolution", "duplicate_of", "assigned_to", "work_state", "blocking_reason", "commit_hash", "locations"] as const;
-export const COMPACT_BUG_FIELDS = [...DEFAULT_COMPACT_BUG_FIELDS, "tags", "reporter_actor", "created_at", "actionable", "self_verified", "confidence", "categories", "evidence_counts"] as const;
+export const COMPACT_BUG_FIELDS = [...DEFAULT_COMPACT_BUG_FIELDS, "tags", "reporter_actor", "created_at", "actionable", "self_verified", "confidence", "categories", "evidence_counts", "duplicate_evidence"] as const;
 export type CompactBugField = typeof COMPACT_BUG_FIELDS[number];
 export type QualifiedBugId = { ledger_id: string; bug_id: string };
 export type CompactBugRecord = QualifiedBugId & { revision: number } & Partial<{
   title: string; severity: string; confidence: string; categories: string[]; verdict: string; resolution: string; duplicate_of: QualifiedBugId | null;
+  duplicate_evidence: ReturnType<ReturnType<typeof duplicateEvidenceReader>>;
   actionable: boolean; self_verified: boolean; evidence_counts: ReturnType<typeof bugEvidenceCounts>;
   assigned_to: string | null; work_state: string | null; blocking_reason: string | null; commit_hash: string | null;
   locations: string[]; tags: string[]; reporter_actor: string; created_at: string;
@@ -148,7 +149,9 @@ export function compactEvidenceReader(db: Db, keys: readonly (QualifiedBugId | {
 
 // The caller owns the page snapshot. Projection selects no prose or body columns.
 export function compactBugReader(db: Db, fields: readonly CompactBugField[], resolveCanonical?: ReturnType<typeof makeCanonicalResolver>, counts?: AttachmentCounts) {
-  const columns = ["seq", "public_id", "revision", ...fields.filter(field => field !== "locations" && field !== "evidence_counts").map(field => COMPACT_BUG_PROJECTIONS[field] ?? field)];
+  const group = fields.includes("duplicate_evidence") ? duplicateEvidenceReader(db) : undefined;
+  const columns = ["seq", "public_id", "revision", ...(group ? ["uid"] : []),
+    ...fields.filter(field => field !== "locations" && field !== "evidence_counts" && field !== "duplicate_evidence").map(field => COMPACT_BUG_PROJECTIONS[field] ?? field)];
   const metadata = db.prepare<[string, number], Record<string, unknown>>(`SELECT ${columns.join(", ")} FROM bugs WHERE ledger_id=? AND seq=?`);
   const paths = fields.includes("locations") ? db.prepare<[string, number], { path: unknown }>(
     "SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx",
@@ -160,7 +163,9 @@ export function compactBugReader(db: Db, fields: readonly CompactBugField[], res
     if (!Number.isSafeInteger(row.revision) || (row.revision as number) < 1) storedFault("revision");
     const result: CompactBugRecord = { ledger_id: ledgerId, bug_id: bugId, revision: row.revision as number };
     for (const field of fields) {
-      if (field === "evidence_counts") {
+      if (field === "duplicate_evidence") {
+        result.duplicate_evidence = group!(row.uid as string);
+      } else if (field === "evidence_counts") {
         result.evidence_counts = counts ? counts(ledgerId, seq) : bugEvidenceCounts(db, ledgerId, seq);
       } else if (field === "locations") {
         const locations = paths!.all(ledgerId, seq);

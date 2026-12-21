@@ -6,7 +6,7 @@ import {
   type FileReadCache, type LocationAnchorInput, type CapturedLocation,
 } from "./locations.js";
 import {
-  addBug, prepareBugWriteRequest, appendBugNote, bugEvidenceCounts, closeBug, closeLedger, createLedger, editBug,
+  addBug, prepareBugWriteRequest, appendBugNote, bugEvidenceCounts, duplicateEvidenceReader, closeBug, closeLedger, createLedger, editBug,
   getBug, getBugsBatch, getLedger, makeCanonicalResolver, requireBugRevision, incrementBugRevision, reopenLedger, requireOpenLedger, requireEditLogCapacity, requireWorkActor, setBugWorkFields,
   type AddBugArgs, type EditBugArgs, type ReproductionInput, type ReportedBugResult,
 } from "./ops.js";
@@ -189,7 +189,16 @@ export function reportBug(db: Db, args: {
 
 type EvidenceCounts = ReturnType<typeof bugEvidenceCounts>;
 
-function requireEvidence(db: Db, ledgerId: string, seq: number, expected?: EvidenceCounts) {
+function requireEvidence(db: Db, ledgerId: string, seq: number, expected?: EvidenceCounts, groupToken?: string) {
+  if (groupToken !== undefined) {
+    const uid = db.prepare("SELECT uid FROM bugs WHERE ledger_id=? AND seq=?").pluck().get(ledgerId, seq) as string;
+    if (duplicateEvidenceReader(db)(uid).token !== groupToken) {
+      throw new LedgerError("Duplicate group or evidence changed. Read duplicate_evidence again and review the group before deciding.", {
+        code: "EVIDENCE_CHANGED", field: "expected_duplicate_evidence_token", retry: "after_refresh",
+        extra: { suggested_tools: ["get_compact_bugs", "search_bugs"] },
+      });
+    }
+  }
   if (expected === undefined) return;
   const current = bugEvidenceCounts(db, ledgerId, seq);
   if (expected.notes !== current.notes || expected.attachments !== current.attachments) {
@@ -202,6 +211,7 @@ function requireEvidence(db: Db, ledgerId: string, seq: number, expected?: Evide
 
 export function verifyBug(db: Db, args: {
   expected_evidence_counts?: EvidenceCounts;
+  expected_duplicate_evidence_token?: string;
   ledger_id: string;
   bug_id: string;
   expected_revision: number;
@@ -213,7 +223,7 @@ export function verifyBug(db: Db, args: {
   categories?: string[];
 }) {
   return revisioned(db, args.ledger_id, args.bug_id, args.expected_revision, (seq) => {
-    requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts);
+    requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts, args.expected_duplicate_evidence_token);
     const edited = editBug(db, {
       ledger_id: args.ledger_id,
       bug_id: args.bug_id,
@@ -268,6 +278,7 @@ export function resolveBug(db: Db, args: {
   actor_id: string;
   verify_commit?: boolean;
   expected_evidence_counts?: EvidenceCounts;
+  expected_duplicate_evidence_token?: string;
   work_patch?: {
     assigned_to?: string | null;
     work_state?: string | null;
@@ -283,7 +294,7 @@ export function resolveBug(db: Db, args: {
     // Checked before the verdict gate so a sealed ledger keeps reporting
     // LEDGER_CLOSED; closeBug re-checks under the same transaction.
     requireOpenLedger(db, args.ledger_id, {});
-    requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts);
+    requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts, args.expected_duplicate_evidence_token);
     const bug = db.prepare("SELECT uid, verdict, duplicate_of_uid FROM bugs WHERE ledger_id = ? AND seq = ?")
       .get(args.ledger_id, seq) as { uid: string; verdict: string; duplicate_of_uid: string | null };
     if (bug.duplicate_of_uid !== null) {

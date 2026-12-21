@@ -681,8 +681,17 @@ through `results` for other matches in the selected ledgers.
 To include indirect duplicates, page `search_bugs` with
 `fields=["duplicate_of","evidence_counts"]`. Compare both `ledger_id` and
 `bug_id` in `duplicate_of` with the current canonical address. Review notes and
-attachments on each matching report separately. Resolving the canonical
-report does not check for concurrent evidence on its duplicates.
+attachments on each matching report separately.
+
+To guard the entire group, select `duplicate_evidence` in a compact read
+before review. It includes the canonical address and totals for reports,
+notes and attachments across all ledgers, even when reading a single bug.
+Save `duplicate_evidence.token` and pass it as `expected_duplicate_evidence_token`
+to `verify_bug` or `resolve_bug` with the addressed report's revision. This
+optional check traverses the group again in the write transaction. A change
+to membership, direct links, revisions, addresses or evidence counts returns
+`EVIDENCE_CHANGED`. Review again before retrying. A successful verdict
+changes the revision, so refresh before resolution.
 
 For a proposed retry, pass `questions` such as
 `["receipt",{"alternatives":["retry","replay"]}]`. Each concept gets a

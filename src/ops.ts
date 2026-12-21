@@ -2192,6 +2192,37 @@ export function bugEvidenceCounts(db: Db, ledgerId: string, seq: number) {
     .get(ledgerId, seq, ledgerId, seq) as { notes: number; attachments: number };
 }
 
+// Scope the cache to the caller's read snapshot or guarded write. Include
+// individual edges and revisions so equal totals cannot mask a retarget or move.
+export function duplicateEvidenceReader(db: Db) {
+  const resolve = makeCanonicalResolver(db);
+  const members = db.prepare(`WITH RECURSIVE members(uid) AS (
+      VALUES (?) UNION ALL SELECT b.uid FROM bugs b JOIN members m ON b.duplicate_of_uid=m.uid
+    ) SELECT b.uid,b.duplicate_of_uid,b.ledger_id,b.seq,b.public_id,b.revision,
+      (SELECT count(*) FROM bug_notes WHERE ledger_id=b.ledger_id AND bug_seq=b.seq) AS notes,
+      (SELECT count(*) FROM attachments WHERE ledger_id=b.ledger_id AND subject_kind='bug'
+        AND ledger_attachment_bug_seq(subject_id)=b.seq) AS attachments
+      FROM members m JOIN bugs b ON b.uid=m.uid ORDER BY b.uid`);
+  type Summary = { canonical_bug_ref: BugRef; reports: number; notes: number; attachments: number; token: string };
+  const groups = new Map<string, Summary>();
+  return (uid: string): Summary => {
+    const root = resolve(uid);
+    const cached = groups.get(root.uid);
+    if (cached) return cached;
+    const hash = createHash("sha256");
+    let reports = 0, notes = 0, attachments = 0;
+    for (const row of members.iterate(root.uid) as Iterable<{ notes: number; attachments: number }>) {
+      hash.update(JSON.stringify(row)).update("\n");
+      reports++;
+      notes += row.notes;
+      attachments += row.attachments;
+    }
+    const summary = { canonical_bug_ref: root.ref, reports, notes, attachments, token: hash.digest("hex") };
+    groups.set(root.uid, summary);
+    return summary;
+  };
+}
+
 // ---------- append_bug_note ----------
 
 export function appendBugNote(db: Db, args: { ledger_id: string; bug_id: string; text: string; actor_id: string; request_id?: string } & ForceOpts) {
