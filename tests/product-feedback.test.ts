@@ -192,10 +192,23 @@ describe("bounded metadata discovery", () => {
     } while (cursor);
     expect(seen).toEqual(reports.reverse().map(entry => entry.feedback_id));
     const decoded = JSON.parse(Buffer.from(firstCursor, "base64url").toString("utf8"));
-    for (const after of ["-0", "-01", "9223372036854775808", "-9223372036854775809", 9007199254740992]) {
+    for (const after of ["-0", "-01", "9223372036854775808", "-9223372036854775809", 9007199254740992, "1", "-9223372036854775808"]) {
       const bad = Buffer.from(JSON.stringify({ ...decoded, after })).toString("base64url");
       expect(() => listMcpFeedback(db, { cursor: bad })).toThrowError(expect.objectContaining({ code: "INVALID_CURSOR" }));
     }
+  });
+
+  it("resumes only after a nonterminal ticket in the filtered snapshot", () => {
+    const first = report();
+    const other = report({ request_id: "elsewhere", kind: "feature" });
+    report({ request_id: "latest" });
+    const page = listMcpFeedback(db, { kind: "bug", limit: 1 });
+    const decoded = JSON.parse(Buffer.from(page.next_cursor!, "base64url").toString("utf8"));
+    const after = db.prepare("SELECT CAST(rowid AS TEXT) FROM mcp_feedback WHERE id=?").pluck().get(other.feedback_id);
+    const cursor = Buffer.from(JSON.stringify({ ...decoded, after })).toString("base64url");
+    expect(() => listMcpFeedback(db, { kind: "bug", cursor }))
+      .toThrowError(expect.objectContaining({ code: "INVALID_CURSOR", field: "cursor" }));
+    expect(listMcpFeedback(db, { kind: "bug", cursor: page.next_cursor! }).feedback.map(row => row.feedback_id)).toEqual([first.feedback_id]);
   });
 
   it("does not hydrate prose or JSON bodies for default metadata or query filtering", () => {
@@ -304,6 +317,12 @@ describe("manual triage and retained history", () => {
     for (const [index, status] of (["accepted", "deferred", "needs_info", "resolved"] as const).entries()) triage(saved.feedback_id, status, index + 1);
     const first = getMcpFeedback(db, { feedback_id: saved.feedback_id, history_limit: 2 });
     expect(first.history.events.map(row => row.revision_after)).toEqual([2, 3]); expect(first.history.through_revision).toBe(5);
+    const decoded = JSON.parse(Buffer.from(first.history.next_cursor!, "base64url").toString("utf8"));
+    for (const after of [1, first.history.through_revision]) {
+      const history_cursor = Buffer.from(JSON.stringify({ ...decoded, after })).toString("base64url");
+      expect(() => getMcpFeedback(db, { feedback_id: saved.feedback_id, history_cursor }))
+        .toThrowError(expect.objectContaining({ code: "INVALID_CURSOR", field: "history_cursor" }));
+    }
     triage(saved.feedback_id, "declined", 5);
     const second = getMcpFeedback(db, { feedback_id: saved.feedback_id, history_limit: 2, history_cursor: first.history.next_cursor! });
     expect(second.history.events.map(row => row.revision_after)).toEqual([4, 5]); expect(second.history.next_cursor).toBeNull();

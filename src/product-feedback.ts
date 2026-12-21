@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "./db.js";
+import { makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { timestampMillis } from "./timestamps.js";
 import { assertWellFormedText, LedgerError, nowIso, parseEnum, parseStoredJson } from "./util.js";
@@ -303,6 +304,9 @@ export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeed
         conditions.push("matching_note_id IS NOT NULL");
       } else conditions.push("0");
     }
+    // Retain one page plus lookahead while fingerprinting the entire selection.
+    const rows: Row[] = [];
+    let pastCursor = !continuation;
     for (const row of db.prepare(`SELECT CAST(rowid AS TEXT) AS position,${columns} FROM mcp_feedback
       WHERE ${conditions.join(" AND ")} ORDER BY rowid DESC`).iterate(...parameters) as Iterable<Row>) {
       const position = BigInt(row.position as string);
@@ -310,6 +314,8 @@ export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeed
       // Preserve fingerprints issued by previous builds for safe numeric IDs.
       if (position >= BigInt(Number.MIN_SAFE_INTEGER) && position <= BigInt(Number.MAX_SAFE_INTEGER)) row.position = Number(position);
       hash.update(JSON.stringify(row)).update("\n");
+      if (pastCursor && rows.length <= limit) rows.push(row);
+      if (position === continuation?.after) pastCursor = true;
     }
     const fingerprint = hash.digest("hex");
     if (continuation && continuation.fingerprint === undefined) fail("Invalid feedback continuation cursor.", "INVALID_CURSOR", "cursor");
@@ -318,16 +324,15 @@ export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeed
         code: "CURSOR_STALE", field: "cursor", retry: "after_refresh",
       });
     }
-    if (continuation) { conditions.push("rowid<?"); parameters.push(continuation.after); }
-    const rows = db.prepare(`SELECT CAST(rowid AS TEXT) AS position,${columns} FROM mcp_feedback
-      WHERE ${conditions.join(" AND ")} ORDER BY rowid DESC LIMIT ?`).all(...parameters, limit + 1) as Row[];
+    if (continuation && !rows.length) fail("The cursor must identify a matching ticket with more results after it.", "INVALID_CURSOR", "cursor");
     const feedback: McpFeedbackListEntry[] = [];
-    const page = (after: bigint, more: boolean): McpFeedbackPage => ({ feedback, next_cursor: more ? nextCursor(scope, after, ceiling, fingerprint) : null,
-      budget_scope: "result_data", max_bytes: maxBytes });
+    const pageBytes = makeCompactPageSizer("feedback");
+    const page = (after: bigint, more: boolean) => ({ feedback, next_cursor: more ? nextCursor(scope, after, ceiling, fingerprint) : null,
+      budget_scope: "result_data" as const, max_bytes: maxBytes });
     const stub = (row: Row): McpFeedbackListEntry => ({ feedback_id: text(row.id, "feedback_id"), truncated: true });
     let last = continuation?.after ?? ceiling;
     for (let index = 0; index < Math.min(rows.length, limit); index++) {
-      const row = rows[index], position = BigInt(row.position as string), more = index + 1 < rows.length;
+      const row = rows[index], position = BigInt(row.position as string | number), more = index + 1 < rows.length;
       let entry: McpFeedbackMetadata;
       try { entry = metadata(row); }
       catch (error) {
@@ -337,11 +342,11 @@ export function listMcpFeedback(db: Db, args: ListMcpFeedbackArgs = {}): McpFeed
         throw error;
       }
       feedback.push(entry);
-      if (bytes(page(position, more)) > maxBytes) {
+      if (pageBytes(page(position, more)) > maxBytes) {
         feedback.pop();
         if (feedback.length) return page(last, true);
         feedback.push(stub(row));
-        if (bytes(page(position, more)) > maxBytes) {
+        if (pageBytes(page(position, more)) > maxBytes) {
           if (rows.length > limit) tooSmall();
           // The complete remainder can fit even when a single entry plus its
           // continuation cannot. Reserve every identity before adding metadata.
@@ -424,7 +429,9 @@ export function getMcpFeedback(db: Db, args: GetMcpFeedbackArgs): McpFeedbackDet
       ...(row.context_json === null ? {} : { context: storedReportJson(row, "context_json", feedbackId) }) }, false));
     if (writeRequestFingerprint(intent) !== row.payload_hash) storedFault("payload_hash", feedbackId);
     const ceiling = continuation?.ceiling ?? summary.revision, after = continuation?.after ?? 1;
-    if (ceiling > summary.revision || after < 1) fail("Invalid feedback history continuation.", "INVALID_CURSOR", "history_cursor");
+    if (continuation && (ceiling > summary.revision || after <= 1 || after >= ceiling)) {
+      fail("The history cursor must follow a triage event with more history after it.", "INVALID_CURSOR", "history_cursor");
+    }
     const rows = db.prepare(`SELECT id,at,actor_id,model,old_status,new_status,reason,revision_after FROM mcp_feedback_history
       WHERE feedback_id=? AND revision_after>? AND revision_after<=? ORDER BY revision_after ASC LIMIT ?`)
       .all(feedbackId, after, ceiling, limit + 1) as Row[];
