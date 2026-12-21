@@ -495,6 +495,17 @@ does not increase that input-count limit.
 even in one ledger. Both full readers omit notes when `include_notes` is
 false. For counts alone, pass `fields=["evidence_counts"]` to `get_compact_bugs`.
 
+Both full readers accept `max_bytes` instead of `max_chars`. Try 16384 for
+a small client. The strict limit (1 to 1048576) counts the entire successful
+UTF-8 JSON result including `omitted` and lookup errors. It excludes MCP
+text duplication, transport and whole-call errors. Request the omitted tail
+again. If `first_record_omitted` is true, follow `read_hint` for the first
+omission before requesting the rest. Try a larger budget, fewer reports,
+`get_compact_bugs`, `read_bug_fields` or `list_bug_notes`. If even the
+omissions, errors and guidance cannot fit, the call fails with
+`BUDGET_TOO_SMALL`. Without `max_bytes` the soft character budget still
+allows the first valid report to exceed it.
+
 For stored-only bug reads, use `get_bugs` with both `include_excerpts:false` and
 `check_files:false`. `get_bugs_across_ledgers` supports the same flags. Omitting
 excerpts alone still permits current-file reads and hashes. Work-list reads
@@ -563,7 +574,7 @@ the item in place.
 whitespace and stop at the first line break. The budget covers the entire
 successful result data, including the cursor, in UTF-8.
 Look for `title_truncated` or `content_truncated`. Fetch the full task with
-`get_list_item`. In this mode `list_items` omits data and resolutions unless
+`get_list_item` or read long text in chunks with `read_list_item_field`. In this mode `list_items` omits data and resolutions unless
 you set `include_data` or `include_resolution` to true. Keep preview mode
 when paging. Increase the budget on `BUDGET_TOO_SMALL`.
 

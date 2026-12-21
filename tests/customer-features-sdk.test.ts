@@ -1051,6 +1051,76 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     await failure("list_bug_notes", { ...ref, cursor: page.next_cursor, max_bytes: budget }, "INVALID_STORED_FIELD", { field: "text" });
   });
 
+  it("counts escaped data, omitted addresses and lookup errors against strict full-bug budgets", async () => {
+    const small = address(await report("Small", { evidence: 'line "\u00e9"\n'.repeat(50) }));
+    const big = address(await report("Large", { evidence: "\u00e9".repeat(9000) }));
+    const last = address(await report("Tail"));
+    for (let i = 0; i < 15; i++) await call("append_bug_note", { ...big, actor_id: actor, text: i + " " + "note".repeat(450) });
+    const bytes = (result: unknown) => Buffer.byteLength(JSON.stringify(result));
+    type Page = { bugs: (Address & { notes: unknown[] })[]; omitted: (string | Address)[]; read_hint?: string };
+    for (const name of ["get_bugs", "get_bugs_across_ledgers"]) {
+      const local = name === "get_bugs";
+      const refs = (values: Address[]) => local ? values.map(ref => ref.bug_id) : values;
+      const input = (...values: Address[]) => ({ check_files: false, ...(local ? { ledger_id: ledger, bug_ids: refs(values) } : { references: values }) });
+      const legacy = await call<Page>(name, { ...input(big), max_chars: 1000 });
+      expect(legacy.bugs[0].notes).toHaveLength(15);
+      expect(bytes(legacy)).toBeGreaterThan(40000);
+      expect(legacy).not.toHaveProperty("max_bytes");
+      const large = await call<Page>(name, { ...input(big), max_bytes: 16384 });
+      expect(large).toMatchObject({ bugs: [], omitted: refs([big]), first_record_omitted: true, budget_scope: "result_data", max_bytes: 16384 });
+      for (const reader of ["get_compact_bugs", "read_bug_fields", "list_bug_notes"]) expect(large.read_hint).toContain(reader);
+      expect(bytes(large)).toBeLessThanOrEqual(16384);
+      const middle = await call<Page>(name, { ...input(small, big, big, last), include_notes: false, max_bytes: 16384 });
+      expect(middle.bugs.map(address)).toEqual([small]);
+      expect(middle.omitted).toEqual(refs([big, last]));
+      expect(bytes(middle)).toBeLessThanOrEqual(16384);
+      const expected = { ...await call<Page>(name, input(small, last)), budget_scope: "result_data", max_bytes: 1000 };
+      const exact = bytes(expected);
+      expect(exact).toBeLessThan(10000);
+      expect(await call(name, { ...input(small, last), max_bytes: exact })).toEqual({ ...expected, max_bytes: exact });
+      const short = await call<Page>(name, { ...input(small, last), max_bytes: exact - 1 });
+      expect(short.omitted).toEqual(refs([last]));
+      expect(bytes(short)).toBeLessThan(exact);
+      await failure(name, { ...input(big), max_bytes: 1 }, "BUDGET_TOO_SMALL");
+      await failure(name, { ...input(small), max_bytes: 16384, max_chars: 1000 }, "INVALID_MAX_BYTES");
+    }
+    const mixed = { references: [big, { ledger_id: "missing", bug_id: last.bug_id }, last], max_bytes: 1024 };
+    const result = await call("get_bugs_across_ledgers", mixed);
+    expect(result).toMatchObject({ errors: [{ code: "LEDGER_NOT_FOUND" }], bugs: [], omitted: [big, last], first_record_omitted: true });
+    expect(bytes(result)).toBeLessThanOrEqual(1024);
+    await failure("get_bugs_across_ledgers", { ...mixed, max_bytes: 100 }, "BUDGET_TOO_SMALL");
+    await failure("get_bugs", { ledger_id: ledger, bug_ids: [big.bug_id, "B-999"], max_bytes: 1024 }, "BUG_NOT_FOUND");
+  });
+
+  it("preserves large task defaults and reaches every task in bounded pages", async () => {
+    const { list_id } = await call<{ list_id: string }>("create_list", { ledger_id: ledger, name: "budget", actor_id: actor });
+    const expected = new Set<string>(), max_bytes = 16384;
+    for (let i = 0; i < 35; i++) {
+      const { item_id } = await call<{ item_id: string }>("add_list_item", { list_id, kind: "task", actor_id: actor,
+        content: i + " " + "text".repeat(500), data: { value: "more".repeat(500) } });
+      expected.add(item_id);
+    }
+    for (const [method, args, key, id] of [
+      ["list_items", { list_id }, "items", "item_id"],
+      ["search_tasks", { list_id }, "tasks", "item_id"],
+      ["remaining_work", { ledger_id: ledger }, "records", "record_id"],
+    ] as const) {
+      const full = await call(method, args);
+      expect(Buffer.byteLength(JSON.stringify(full))).toBeGreaterThan(max_bytes);
+      const seen: string[] = [];
+      let cursor: string | null | undefined;
+      do {
+        const page = await call<{ next_cursor: string | null } & Record<typeof key, Record<string, string>[]>>(method, { ...args, max_bytes, cursor });
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(max_bytes);
+        expect(page[key].length).toBeGreaterThan(0);
+        seen.push(...page[key].map(row => row[id]));
+        expect(seen.length).toBeLessThanOrEqual(35);
+        cursor = page.next_cursor;
+      } while (cursor);
+      expect(new Set(seen)).toEqual(expected);
+    }
+  });
+
   it("reads recent notes with stable IDs, strict budgets and hash-pinned chunks", async () => {
     type Note = { note_id: string; note_index: number; actor: string; stored_bytes: number; chunk?: Omit<Field, "value_type">; text_omitted?: true };
     type NotePage = { total: number; notes: Note[]; next_cursor: string | null };

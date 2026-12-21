@@ -736,10 +736,10 @@ export function getBugs(db: Db, args: {
   include_notes?: boolean;
   check_files?: boolean;
   max_chars?: number;
+  max_bytes?: number;
 }) {
-  if (args.bug_ids.length === 1) {
-    // A single bug is always returned in full, so the size budget never applies;
-    // omitted is empty to keep the response shape uniform with the batch path.
+  if (args.bug_ids.length === 1 && args.max_bytes === undefined) {
+    // The legacy character budget always permits one full report.
     return { bugs: [getBug(db, {
       ledger_id: args.ledger_id,
       bug_id: args.bug_ids[0],

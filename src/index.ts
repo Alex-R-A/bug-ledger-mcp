@@ -371,7 +371,11 @@ const listOutput = z.strictObject({
   actionable_only: z.boolean().describe("The EFFECTIVE actionable filter applied to this response. It defaults to true, so total counts only open, unrefuted, non-duplicate bugs unless this echoes false."),
   bugs: z.array(bugSummary),
 });
+const workBudgetOutput = { max_bytes: z.number().int().positive().optional(), budget_scope: z.literal("result_data").optional() };
+const fullBugBytes = z.number().int().min(1).max(1048576).optional().describe("Strict UTF-8 bytes of successful result_data, including errors and omitted IDs. No first-record exception. Omit max_chars. Try 16384. Follow read_hint if first_record_omitted.");
+const fullBugBudgetOutput = { ...workBudgetOutput, first_record_omitted: z.literal(true).optional(), read_hint: z.string().optional() };
 const bugsOutput = z.strictObject({
+  ...fullBugBudgetOutput,
   bugs: z.array(bugRecord),
   // Bug ids that did not fit under the response-size budget, in request order.
   omitted: z.array(z.string()),
@@ -458,11 +462,12 @@ READ SIZE AND SOURCE CHECKS
 - get_compact_bugs, search_prior_work, search_bugs(view="compact"), find_similar_to_bug, find_similar_to_draft and search_attachments default max_bytes=16384, maximum 1048576. The hard UTF-8 budget covers JSON.stringify of the entire successful result_data, including envelope, cursor and outcomes. MCP text duplication, wire framing and whole-call errors are excluded. BUDGET_TOO_SMALL requires a larger budget.
 - get_compact_bugs accepts 1..100 qualified references from one or more ledgers and preserves repeats with input_index. Split larger inputs into batches of at most 100; each batch has its own cursor. fields replaces optional metadata; [] keeps identity/revision. Normal records always include ledger_id, bug_id and revision. Oversized records become explicit truncated stubs, retaining identity/revision when they fit and otherwise input_index only. Follow next_cursor with the same ordered references and projection; max_bytes may change but does not raise the input-count limit. No tail address/error arrays are returned.
 - Compact reporter_actor and created_at are opt-in fields; existing default projections stay unchanged. These are recorded actor/time metadata, not proof of identity or independent review.
-- search_tasks defaults include_resolution=true and include_data=false. For smaller discovery reads, set include_resolution=false. Optional max_bytes=1..1048576 bounds the complete UTF-8 result_data including cursor, without a mode gate or first-record overflow. A truncated=true stub keeps identity, plus matching_note_id and evidence counts if space permits. Missing counts on stubs are unknown. Use get_list_item for counts, read_list_item_field for stored text. Stubs advance next_cursor; BUDGET_TOO_SMALL requires a larger budget. Output options may change between pages; filters and matching membership must remain the same.
+- search_tasks defaults include_resolution=true and include_data=false. For smaller discovery reads, set include_resolution=false. Optional max_bytes=1..1048576 bounds the complete UTF-8 result_data including cursor, without a mode gate or first-record overflow. A truncated=true stub keeps identity, plus matching_note_id and evidence counts if space permits. Missing counts on stubs are unknown. Use get_list_item for counts, read_list_item_field for stored text. Stubs advance next_cursor; BUDGET_TOO_SMALL requires a larger budget. Keep filters fixed. Default strict pages require unchanged matches.
 - Compact exact reads never access source files or body/prose columns. Contextual lookup failures are bounded per-position codes; selected-data corruption and storage failures fail the whole call. Unselected JSON is not parsed. Cursor pages each have one database snapshot and may observe later writes.
 - Compact search matches prose and notes for query and canonicalizes paths for file or directory filters. Its cursor binds normalized filters, projection and matching membership. Returned metadata may change between pages. Oversized records retain qualified identity and revision, or return BUDGET_TOO_SMALL when those cannot fit. Use view="compact" with fields or max_bytes. The default summary includes actionable status, self-verification and any canonical duplicate reference.
 - get_bugs and get_bugs_across_ledgers accept at most 100 requested IDs/addresses and return each resolved bug once, in first-request order. Do not align returned records one-to-one with repeated input positions.
 - Their max_chars is a soft budget over serialized bug records in UTF-16 units, minimum 1000/default 40000. Wrappers, omitted addresses, errors and transport are excluded. The first valid record may exceed the budget; re-request omitted tails.
+- Instead set max_bytes=16384 for a strict UTF-8 result_data limit including omitted and errors. No first-record exception. If first_record_omitted, follow read_hint before requesting the rest.
 - Qualified reads never silently redirect moved addresses. Per-address lookup errors are still reported beyond the record budget. Invalid arguments, malformed stored values or storage failures fail the whole call.
 - include_history defaults false; stored notes/excerpts default true. check_files defaults true; false skips all current-file I/O and returns drift=unavailable and null current hashes/comparisons, meaning not checked. Omitting excerpts alone does not disable file checks.
 - drift=drifted means the captured lines differ now. If moved_to is present, the same text is simply at those lines; without it, read the file, because the code was edited, copied or removed. Moved code does not mean the bug is fixed.
@@ -556,6 +561,7 @@ RESULTS, CONFLICTS AND TRUST
 - report_bug, append_bug_note, append_ledger_note and add_attachment accept optional request_id, at most 128 characters. Retry the same ledger/operation key, actor and caller arguments to recover the exact historical result even after later changes or closure; conflicting reuse returns REQUEST_ID_CONFLICT. Without a key, sending the call again repeats the write and stores a duplicate, so check what is stored before you resend.
 - close_ledger, reopen_ledger, add_bug_reference and add_related_link also accept optional request_id. For ledger lifecycle calls supply actor_id with it. Relationship keys are scoped to the source ledger for directed references and the left ledger for related links. Reuse the exact original arguments; a replay returns the historical result, not the current state. Without a key, a late retry can reverse a later change by someone else, for example close a ledger that was reopened.
 - add_attachment_from_file requires request_id. Retry with the same tool, key, actor, path, checksum and other arguments to recover the original receipt even after deleting the staging file.
+- Busy feeds: use snapshot=true throughout list_bug_notes, list_project_notes or list_ledger_notes to finish the original notes. new_notes counts later matches. On list_files, list_queue_items, remaining_work and search_tasks use live=true throughout to continue during writes. Entries can be missed or repeated. Omit live for audits.
 - Reuse next_cursor with the same scope/filters. CURSOR_STALE means restart without it. Most guarded cursors check matching membership; file/attachment cursors check matching metadata, and list_items uses list revision. Record details can change between pages.
 - Raw-scope cursor tokens permit at most 1048576 encoded characters; compact cursors retain their 512-character limit. Oversized continuation state fails with CURSOR_TOO_LARGE before a token is issued. These are token bounds, not transport or scan-work bounds.
 - find_ledgers and list_bugs use keyset pagination without membership fingerprints; a new record inserted during paging can require a fresh scan. Continuations do not freeze writers.
@@ -779,8 +785,7 @@ server.registerTool("list_project_ledgers", {
 }, args => run(() => listProjectLedgers(db, args)));
 
 const livePage = z.boolean().optional().describe("Set true on every page to continue after the last key during writes. Totals can change. Earlier arrivals or moved entries may be missed or repeated. Omit for strict paging.");
-const workBudget = z.number().int().min(1).max(1048576).optional().describe("Preview the first nonblank line up to 240 UTF-16 units. Limit UTF-8 JSON bytes of result_data including cursor. Increase on BUDGET_TOO_SMALL. Omit for full text.");
-const workBudgetOutput = { max_bytes: z.number().int().positive().optional(), budget_scope: z.literal("result_data").optional() };
+const workBudget = z.number().int().min(1).max(1048576).optional().describe("Preview the first nonblank line up to 240 UTF-16 units. Limit UTF-8 JSON bytes of result_data including cursor. Try 16384. Read long tasks with read_list_item_field. Increase on BUDGET_TOO_SMALL. Omit for full text.");
 
 server.registerTool("remaining_work", {
   description:"List actionable bugs and unfinished tasks by ledger_id or project_key, including closed ledgers. Exact stored project keys win before normalized fallback. Legacy tasks without a status count until done. Tasks sort by ID within a ledger. Use list_items for plan order. pending_queue_items counts unfinished queue entries separately. Find them with list_queues and list_queue_items. Check scan coverage with list_files. Restart without a cursor on CURSOR_STALE.",
@@ -980,7 +985,7 @@ server.registerTool("list_bugs", {
 }, (args) => run(() => listBugs(db, args)));
 
 server.registerTool("get_bugs", {
-  description: "Read full records in one ledger. Pass bug_ids as an array, even for one bug. A missing or moved ID fails the batch. Use get_bugs_across_ledgers for mixed ledgers or per-ID errors. Set check_files=false to skip file checks and include_excerpts=false to skip excerpts. Request omitted IDs again.",
+  description: "Read full records in one ledger. Pass bug_ids as an array, even for one bug. A missing or moved ID fails the batch. Use get_bugs_across_ledgers for mixed ledgers or per-ID errors. Set check_files=false to skip file checks and include_excerpts=false to skip excerpts. Use max_bytes for a strict limit. Re-request omitted IDs unless first_record_omitted, then follow read_hint.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_ids: z.array(bugId).min(1).max(100).describe("Array of 1-100 server-returned IDs from this ledger. For one bug, pass a one-element array. Repeated references to the same bug return one record."),
@@ -988,6 +993,7 @@ server.registerTool("get_bugs", {
     include_excerpts: z.boolean().optional().describe("Default true; false omits stored location excerpts. Does not disable current-file checks."),
     include_notes: z.boolean().optional().describe('Default true. False omits notes. For counts alone use get_compact_bugs with fields=["evidence_counts"].'),
     check_files: z.boolean().optional().describe("Default true. False skips all current-file I/O: drift=unavailable, current_file_sha256=null and file_changed=null mean not checked. Stored fields and reported hashes remain."),
+    max_bytes: fullBugBytes,
     max_chars: z.number().int().min(1000).optional().describe("Minimum 1000; default 40000. Soft budget in serialized UTF-16 units summed across records, excluding wrappers, omitted IDs and transport. The first record may exceed it; re-request omitted tail IDs."),
   }),
   outputSchema: bugsOutput,
@@ -1100,16 +1106,18 @@ server.registerTool("get_compact_bugs", {
   annotations:{readOnlyHint:true,openWorldHint:false},
 },args=>run(()=>getCompactBugs(db,args)));
 server.registerTool("get_bugs_across_ledgers", {
-  description: "Read full reports from qualified addresses under one shared budget. Set check_files=false to read stored evidence without current-file I/O. For metadata such as resolution or assigned_to, use get_compact_bugs. Returns distinct records, per-reference lookup errors and qualified omissions. A BUG_MOVED error gives the new address in current_ledger_id and current_bug_id.",
+  description: "Read full reports from qualified addresses under one shared budget. Set check_files=false to read stored evidence without current-file I/O. For metadata such as resolution or assigned_to, use get_compact_bugs. Use max_bytes for a strict limit. Returns distinct records, per-reference lookup errors and qualified omissions. A BUG_MOVED error gives the new address in current_ledger_id and current_bug_id.",
   inputSchema: z.strictObject({
     references: z.array(bugReference).min(1).max(100).describe("1-100 exact qualified addresses. Each resolved bug is returned once within its ledger, so repeated input positions do not map one-to-one to returned records."),
     include_history: z.boolean().optional().describe("Default false; include the field-edit audit history."),
     include_excerpts: z.boolean().optional().describe("Default true; controls stored excerpts independently of file checks."),
     include_notes: z.boolean().optional().describe('Default true. False omits notes. For counts alone use get_compact_bugs with fields=["evidence_counts"].'),
     check_files: z.boolean().optional().describe("Default true. False skips all current-file I/O and returns drift=unavailable, current_file_sha256=null and file_changed=null, meaning not checked."),
+    max_bytes: fullBugBytes,
     max_chars: z.number().int().min(1000).max(Number.MAX_SAFE_INTEGER).optional().describe("Minimum 1000; default 40000. Shared soft budget in serialized UTF-16 units across bug records only. Excludes errors, omitted references, wrappers and transport. The first valid record may exceed it."),
   }),
   outputSchema: z.strictObject({
+    ...fullBugBudgetOutput,
     bugs: z.array(bugRecord),
     errors: z.array(z.strictObject({
       ledger_id: z.string(), bug_id: z.string(),
@@ -1117,7 +1125,7 @@ server.registerTool("get_bugs_across_ledgers", {
       error: z.string(), retry: z.enum(["never", "same_request", "after_refresh", "after_delay", "manual_decision"]),
       field: z.string().optional(), current_ledger_id: z.string().optional(), current_bug_id: z.string().optional(),
     })).describe("Lookup errors for individual requested addresses, even beyond the record budget. Invalid arguments, malformed stored data or storage failures fail the entire call."),
-    omitted: z.array(bugReference).describe("Qualified addresses excluded by the record budget; re-request these addresses."),
+    omitted: z.array(bugReference).describe("Re-request these qualified addresses. If first_record_omitted, follow read_hint first."),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => getBugsByReference(db, args)));
@@ -1806,7 +1814,7 @@ server.registerTool("reopen_list_items", {
 }, (args) => run(() => reopenListItems(db, args)));
 
 server.registerTool("list_items", {
-  description: "Page one list's direct entries with recursive task counts. Default full text, data and resolutions. Pass include_data=false or include_resolution=false to skip either payload. With max_bytes, preview content and omit data and resolutions unless requested. Use get_list_item for full text. Default status=all includes tasks and nested-list entries. pending/done hides nested-list entries and returns matching direct tasks. Pending includes legacy non-done tasks, whose stored status may be null. Use get_list_tree for descendants. Restart on CURSOR_STALE or CURSOR_MISMATCH.",
+  description: "Page one list's direct entries with recursive task counts. Default full text, data and resolutions. Pass include_data=false or include_resolution=false to skip either payload. With max_bytes, preview content and omit data and resolutions unless requested. Use read_list_item_field for long text. Default status=all includes tasks and nested-list entries. pending/done hides nested-list entries and returns matching direct tasks. Pending includes legacy non-done tasks, whose stored status may be null. Use get_list_tree for descendants. Restart on CURSOR_STALE or CURSOR_MISMATCH.",
   inputSchema:z.strictObject({list_id:storedWorkId.describe("Container list_id returned by create_list or list_lists, or child_list_id from a nested-list item. A ledger_id does not identify a list. Preserve legacy IDs exactly."),status:lenientEnum(["pending","done","all"]).optional().describe("Default all. pending/done filters direct task leaves and hides structural nested-list entries."),limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),max_bytes:workBudget,include_data:z.boolean().optional().describe("Include list and entry data. Defaults to false with max_bytes, true otherwise."),
     include_resolution:z.boolean().optional().describe("Include completion bodies. Defaults to false with max_bytes, true otherwise.") }),
   outputSchema:z.strictObject({...workBudgetOutput,list:listRecordOutput,total:z.number().int().min(0).describe("Count of direct entries matching status; independent of the recursive task counts."),returned:z.number().int().min(0),next_cursor:z.string().nullable(),counts:workCounts.describe("Recursive task-leaf counts, independent of the direct-entry status filter."),items:z.array(listItemOutput.partial({ resolution: true }).extend({ content_truncated:z.literal(true).optional() }))}),

@@ -1594,7 +1594,54 @@ export function getBug(db: Db, args: { ledger_id: string; bug_id: string } & Bug
   return renderBugRecord(draft, makeDriftCache(), args.check_files !== false);
 }
 
-export function getBugsBatch(db: Db, args: { ledger_id: string; bug_ids: string[]; max_chars?: number } & BugViewOpts) {
+function bugPageLimit(args: { max_bytes?: number; max_chars?: number }) {
+  if (args.max_bytes === undefined) return boundedReadLimit(args.max_chars, GET_BUGS_MAX_CHARS, "max_chars", Number.MAX_SAFE_INTEGER);
+  if (args.max_chars !== undefined) throw new LedgerError("Choose either max_bytes or max_chars.", { code: "INVALID_MAX_BYTES", field: "max_bytes" });
+  if (!Number.isSafeInteger(args.max_bytes) || args.max_bytes < 1 || args.max_bytes > 1_048_576) {
+    throw new LedgerError("Use max_bytes between 1 and 1048576.", { code: "INVALID_MAX_BYTES", field: "max_bytes" });
+  }
+  // The minimum UTF-16 length is also a lower bound on serialized UTF-8 bytes.
+  return args.max_bytes;
+}
+
+function renderBugPage<T, E extends object>(snapshot: { drafts: BugRecordDraft[]; omitted: T[] },
+  args: BugViewOpts & { max_bytes?: number }, limit: number, address: (draft: BugRecordDraft) => T, extra: E) {
+  const caches = new Map<string, DriftCache>(), bugs: Record<string, unknown>[] = [];
+  let activeCache: DriftCache | undefined;
+  const omitted = [...snapshot.drafts.map(address), ...snapshot.omitted];
+  const strict = args.max_bytes !== undefined;
+  const metadata = strict ? { budget_scope: "result_data" as const, max_bytes: limit } : {};
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  // Start with all addresses omitted. Each admitted record replaces its
+  // address. Count the array commas too, without reserializing the prefix.
+  let used = strict ? bytes({ bugs, ...extra, omitted, ...metadata }) : 0;
+  for (const draft of snapshot.drafts) {
+    let cache = caches.get(draft.ledger.repo_path);
+    if (!cache) { cache = makeDriftCache(); caches.set(draft.ledger.repo_path, cache); }
+    if (activeCache && activeCache !== cache) clearDriftFileBodies(activeCache);
+    activeCache = cache;
+    const record = renderBugRecord(draft, cache, args.check_files !== false);
+    const size = strict
+      ? bytes(record) + Number(bugs.length > 0) - bytes(omitted[bugs.length]) - Number(bugs.length + 1 < omitted.length)
+      : JSON.stringify(record).length;
+    if ((strict || bugs.length > 0) && used + size > limit) break;
+    bugs.push(record);
+    used += size;
+  }
+  const result = { bugs, ...extra, omitted: omitted.slice(bugs.length), ...metadata,
+    ...(strict && !bugs.length && omitted.length > 0 && {
+      first_record_omitted: true as const,
+      read_hint: "Read omitted[0] separately with more bytes or use get_compact_bugs, read_bug_fields and list_bug_notes. Request the remaining IDs separately.",
+    }) };
+  if (strict && bytes(result) > limit) {
+    throw new LedgerError("Increase max_bytes or request fewer bugs to fit omissions, errors and read guidance.", {
+      code: "BUDGET_TOO_SMALL", field: "max_bytes",
+    });
+  }
+  return result;
+}
+
+export function getBugsBatch(db: Db, args: { ledger_id: string; bug_ids: string[]; max_chars?: number; max_bytes?: number } & BugViewOpts) {
   const cap = BATCH_CAP;
   if (args.bug_ids.length > cap) {
     throw new LedgerError(
@@ -1602,7 +1649,7 @@ export function getBugsBatch(db: Db, args: { ledger_id: string; bug_ids: string[
       { extra: { cap, requested: args.bug_ids.length } },
     );
   }
-  const maxChars = boundedReadLimit(args.max_chars, GET_BUGS_MAX_CHARS, "max_chars", Number.MAX_SAFE_INTEGER);
+  const limit = bugPageLimit(args);
   const snapshot = readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
     const seqs = args.bug_ids.map((id) => resolveBugSeq(db, ledger.id, id));
@@ -1624,7 +1671,7 @@ export function getBugsBatch(db: Db, args: { ledger_id: string; bug_ids: string[
       const row = bug.get(ledger.id, seq) as BugRow;
       const draft = readDraft(row);
       const size = minimumBugRecordSize(draft);
-      if (drafts.length > 0 && minimumUsed + size > maxChars) {
+      if ((args.max_bytes !== undefined || drafts.length > 0) && minimumUsed + size > limit) {
         bounded = true;
         omitted.push(publicIds.get(seq)!);
       } else {
@@ -1635,34 +1682,12 @@ export function getBugsBatch(db: Db, args: { ledger_id: string; bug_ids: string[
     return { drafts, omitted };
   });
 
-  const cache = makeDriftCache();
-  const bugs: Record<string, unknown>[] = [];
-  let used = 0;
-  for (let i = 0; i < snapshot.drafts.length; i++) {
-    const draft = snapshot.drafts[i];
-    const record = renderBugRecord(draft, cache, args.check_files !== false);
-    const size = JSON.stringify(record).length;
-    // Always return at least the first record, even if it alone exceeds the budget;
-    // otherwise a single oversized bug could never be fetched. Once the budget is
-    // hit, omit the contiguous tail so the caller can re-request it as one page.
-    if (bugs.length > 0 && used + size > maxChars) {
-      return {
-        bugs,
-        omitted: [
-          ...snapshot.drafts.slice(i).map(draft => draft.bugId),
-          ...snapshot.omitted,
-        ],
-      };
-    }
-    bugs.push(record);
-    used += size;
-  }
-  return { bugs, omitted: snapshot.omitted };
+  return renderBugPage(snapshot, args, limit, draft => draft.bugId, {});
 }
 
 export function getBugsByReference(db: Db, args: {
   references: { ledger_id: string; bug_id: string }[];
-  max_chars?: number;
+  max_chars?: number; max_bytes?: number;
 } & BugViewOpts) {
   if (!Array.isArray(args?.references) || args.references.length < 1 || args.references.length > BATCH_CAP) {
     throw new LedgerError(`references must contain between 1 and ${BATCH_CAP} ledger/bug addresses.`, {
@@ -1688,7 +1713,7 @@ export function getBugsByReference(db: Db, args: {
       throw new LedgerError(`${field} must be a boolean.`, { code: "INVALID_FIELD", field });
     }
   }
-  const maxChars = boundedReadLimit(args.max_chars, GET_BUGS_MAX_CHARS, "max_chars", Number.MAX_SAFE_INTEGER);
+  const limit = bugPageLimit(args);
   type Reference = { ledger_id: string; bug_id: string };
   type LookupError = Reference & { code: string; error: string; retry: LedgerError["retry"]; field?: string; current_ledger_id?: string; current_bug_id?: string };
   const snapshot = readSnapshot(db, () => {
@@ -1739,7 +1764,7 @@ export function getBugsByReference(db: Db, args: {
         readers.set(ledger.id, readDraft);
       }
       const draft = readDraft(row), size = minimumBugRecordSize(draft);
-      if (drafts.length > 0 && minimumUsed + size > maxChars) {
+      if ((args.max_bytes !== undefined || drafts.length > 0) && minimumUsed + size > limit) {
         bounded = true;
         omitted.push(address);
       } else {
@@ -1749,25 +1774,7 @@ export function getBugsByReference(db: Db, args: {
     }
     return { drafts, errors, omitted };
   });
-  const caches = new Map<string, DriftCache>(), bugs: Record<string, unknown>[] = [];
-  let activeCache: DriftCache | undefined;
-  let used = 0;
-  for (let index = 0; index < snapshot.drafts.length; index++) {
-    const draft = snapshot.drafts[index];
-    let cache = caches.get(draft.ledger.repo_path);
-    if (!cache) { cache = makeDriftCache(); caches.set(draft.ledger.repo_path, cache); }
-    if (activeCache && activeCache !== cache) clearDriftFileBodies(activeCache);
-    activeCache = cache;
-    const record = renderBugRecord(draft, cache, args.check_files !== false), size = JSON.stringify(record).length;
-    if (bugs.length > 0 && used + size > maxChars) {
-      return { bugs, errors: snapshot.errors, omitted: [
-        ...snapshot.drafts.slice(index).map(value => ({ ledger_id: value.ledger.id, bug_id: value.bugId })), ...snapshot.omitted,
-      ] };
-    }
-    bugs.push(record);
-    used += size;
-  }
-  return { bugs, errors: snapshot.errors, omitted: snapshot.omitted };
+  return renderBugPage(snapshot, args, limit, draft => ({ ledger_id: draft.ledger.id, bug_id: draft.bugId }), { errors: snapshot.errors });
 }
 
 // ---------- edit_bug ----------
