@@ -2421,18 +2421,28 @@ export function titleTokens(title: string): Set<string> {
   // Whole-title fallback matches equal short titles without conflating all empty sets.
   return new Set(tokens.length > 0 ? tokens : normalized ? [normalized] : []);
 }
-export function jaccard(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  for (const t of a) if (b.has(t)) intersection += 1;
-  return intersection / (a.size + b.size - intersection);
+/** Exact score at or above minimum. Lower scores can return zero early. */
+export function jaccard(a: Set<string>, b: Set<string>, minimum = 0): number {
+  const small = a.size <= b.size ? a : b;
+  const large = small === a ? b : a;
+  const sum = small.size + large.size;
+  let possible = small.size;
+  if (!possible || possible / large.size < minimum) return 0;
+  for (const token of small) {
+    if (large.has(token)) continue;
+    // Each miss reduces the largest possible intersection. Use the same
+    // division as the final score so equality at the cutoff survives.
+    possible--;
+    if (possible / (sum - possible) < minimum) return 0;
+  }
+  return possible / (sum - possible);
 }
 function maxPairwiseTitleSimilarity(titles: string[]): number {
   const sets = titles.map(titleTokens);
   let max = 0;
   for (let i = 0; i < sets.length; i++) {
     for (let j = i + 1; j < sets.length; j++) {
-      const score = jaccard(sets[i], sets[j]);
+      const score = jaccard(sets[i], sets[j], max);
       if (score > max) max = score;
       if (max === 1) return 1;
     }
@@ -4351,19 +4361,21 @@ export function findSimilarBugs(db: Db, args: SimilarBugsArgs) {
     b.score - a.score || rows[a.i].seq - rows[b.i].seq || rows[a.j].seq - rows[b.j].seq;
   const pairs: { i: number; j: number; score: number }[] = [];
   let totalPairs = 0;
+  let cutoff = -1;
   for (let i = 0; i < rows.length; i++) {
     for (let j = i + 1; j < rows.length; j++) {
-      const s = jaccard(tokens[i], tokens[j]);
+      const s = jaccard(tokens[i], tokens[j], threshold);
       if (s < threshold) continue;
       totalPairs += 1;
-      // Keep the raw score for ranking and trimming; rounding here would collapse
-      // distinct scores into the same bucket and let the seq tiebreak drop a strictly
-      // stronger pair. Round only at output. (Restores the "trim stays exact" property.)
+      // Pairs arrive in seq tiebreak order. A later tie cannot displace the
+      // last retained pair. Compare raw scores and round only for output.
+      if (s <= cutoff) continue;
       pairs.push({ i, j, score: s });
-      // At a very low threshold the qualifying pairs are O(n^2); keep only the
-      // strongest `top` so the working set stays O(top). Trimmed pairs rank below
-      // the kept ones and can never re-enter the final top, so this stays exact.
-      if (pairs.length >= top * 4) { pairs.sort(byScore); pairs.length = top; }
+      if (pairs.length >= top * 4) {
+        pairs.sort(byScore);
+        pairs.length = top;
+        cutoff = pairs[top - 1].score;
+      }
     }
   }
   pairs.sort(byScore);
@@ -5694,10 +5706,11 @@ export function findCrossLedgerDuplicates(db: Db, args: {
         while (nextLedgerStart < rows.length && rows[nextLedgerStart].ledger_id === rows[i].ledger_id) nextLedgerStart++;
       }
       for (let j = nextLedgerStart; j < rows.length; j++) {
-        const similarity = jaccard(tokens[i], tokens[j]);
+        const similarity = jaccard(tokens[i], tokens[j], threshold);
         if (similarity < threshold) continue;
         total++;
         const pair = { left: rows[i], right: rows[j], similarity };
+        if (ranked.length === limit && compare(pair, ranked[limit - 1]) >= 0) continue;
         let low = 0;
         let high = ranked.length;
         while (low < high) {

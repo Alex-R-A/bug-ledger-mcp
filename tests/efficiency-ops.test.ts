@@ -157,6 +157,29 @@ it("skips tokenization for a single populated ledger", () => {
   });
   expect(findCrossLedgerDuplicates(db, { mode: "title", min_similarity: 0 })).toEqual({ total: 0, returned: 0, truncated: false, pairs: [] }); expect(calls).toBe(0);
 });
+it("stops checking disjoint titles once the threshold is unreachable", () => {
+  const other = createLedger(db, { project_key: "fixture", repo_path: project, name: "other" }).ledger_id;
+  const title = (prefix: string) => Array.from({ length: 40 }, (_, index) => "topic" + prefix + index).join(" ");
+  bug(ledger, title("a")); bug(ledger, title("b")); bug(other, title("c"));
+  const has = Set.prototype.has;
+  let comparisons = 0;
+  vi.spyOn(Set.prototype, "has").mockImplementation(function (this: Set<unknown>, value: unknown) {
+    if (typeof value === "string" && value.startsWith("topic")) comparisons++;
+    return Reflect.apply(has, this, [value]);
+  });
+  expect(findSimilarBugs(db, { ledger_id: ledger, min_title_similarity: 1 }).total_pairs).toBe(0);
+  expect(comparisons).toBe(1);
+  comparisons = 0;
+  expect(findCrossLedgerDuplicates(db, { mode: "title", min_similarity: 1 }).total).toBe(0);
+  expect(comparisons).toBe(2);
+});
+it("keeps a score at the cutoff even when multiplying the threshold would round up", () => {
+  const words = Array.from({ length: 100 }, (_, i) => "word" + i);
+  bug(ledger, words.join(" ")); bug(ledger, words.slice(0, 14).join(" "));
+  const find = (min_title_similarity: number) => findSimilarBugs(db, { ledger_id: ledger, min_title_similarity });
+  expect(find(0.14)).toMatchObject({ total_pairs: 1, pairs: [{ title_similarity: 0.14 }] });
+  expect(find(0.14 + Number.EPSILON).total_pairs).toBe(0);
+});
 it("stops maximum cluster scoring at one without losing members", () => {
   for (let i = 0; i < 12; i++) bug(); const has = Set.prototype.has; let comparisons = 0;
   vi.spyOn(Set.prototype, "has").mockImplementation(function (this: Set<unknown>, value: unknown) {

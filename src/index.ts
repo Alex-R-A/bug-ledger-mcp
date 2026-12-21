@@ -2358,7 +2358,7 @@ const taskSearchOutput = z.strictObject({
 const taskSearchStub = taskSearchOutput.pick({ list_revision:true, item_id:true, list_id:true, ledger_id:true, matching_note_id:true,
   note_count:true, attachment_count:true }).extend({ truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Search pending and completed task instructions and notes. For removed tasks use list_attachments with the last ledger_id and item_id. Use search_notes=false for instructions alone. Search does not verify note integrity. Verify a match with read_attachment(attachment_id=matching_note_id). Filter direct tasks by list_id or completions by completed_since. For unknown data paths use search_prior_work. Use include_list_revision=true for batch edits. total counts all matches. Restart stale cursors.",
+  description: "Search task instructions and notes in creation order, then ID. Use list_items for list order. For removed tasks use list_attachments with the last ledger_id and item_id. Use search_notes=false for instructions alone. Verify note integrity with read_attachment(attachment_id=matching_note_id). Filter direct tasks by list_id or completions by completed_since. For unknown data paths use search_prior_work. Use include_list_revision=true for batch edits. total counts all matches. Restart stale cursors.",
   inputSchema: z.strictObject({
     data_filter: z.strictObject({
       path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).max(MAX_JSON_DEPTH).describe("Start inside data. Use literal keys or zero-based array indices as strings."),
