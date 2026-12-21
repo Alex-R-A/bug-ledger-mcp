@@ -26,6 +26,26 @@ Existing tools also gained options, including file fingerprints, task data
 filters and commit history search. For the exact options on your server,
 inspect its tool inputs and call `how_to_use_this_mcp` with `section:"index"`.
 
+## Command guide
+
+Run these commands in a terminal. Use the [tool index](#tool-index) for
+actions inside a connected app. The table describes the 0.6.0 CLI.
+
+| Goal | Command or instructions | What to check |
+| --- | --- | --- |
+| Identify a local copy | `bug-ledger-mcp --version` and `bug-ledger-mcp --commit` | Compare with the configured and running builds. |
+| Connect another client | [Setup](#connect-an-llm-app) | Keep the shared database path. Restart the client and check `server_info`. |
+| Launch over stdio | `bug-ledger-mcp` without arguments | The server waits for an MCP client. Use `--help` for terminal help. |
+| Check registrations | `bug-ledger-mcp doctor --probe` | Tests startup on disposable data. A client's project settings can still override its global settings. |
+| Back up records and check attachments | `bug-ledger-mcp backup --deep` | Save the verified path printed on success. |
+| Switch releases or switch back | [Upgrade and rollback](#updates-and-backups) | Keep both installations. Both commands use the current database. |
+| Compile local helpers | `bug-ledger-mcp build-native` | Requires a C compiler and Node headers. Writes to this installation's `dist/`. |
+| Use a checkout | [Source install](#install-from-source) and [registration](#register-a-source-build) | Build in a separate checkout. Registration alone never builds a server. |
+| Call one tool or upload a file | [One-shot command](#upload-evidence-from-a-file) | Use `node scripts/mcp-call.mjs --help` to see arguments without opening the database. |
+| Upgrade an older database | [Copy upgrade](#updates-and-backups) | Stop writers first. Keep the original until the new copy is verified. |
+| Test, package or reset disposable data | [Development](#development) | Check the target before any destructive reset. |
+| Disconnect a client or remove the package | [Uninstall](../README.md#uninstall) | Verify a backup before removing any installation that contains data. |
+
 ## What Ledger checks
 
 Every `report_bug` must point to an existing file in the repository. By default
@@ -728,6 +748,10 @@ missing and a `.db` file or its SQLite sidecars are present, even a one-shot
 call refuses to create a new database. Set `LEDGER_DB` to the verified file.
 Keep databases outside every release's `dist/`. A build stops before swapping
 output if it finds a SQLite database there, including in a subdirectory.
+Package managers can remove `node_modules` during installation, update or
+uninstall. Ledger refuses to create a database there. For an existing one,
+stop writers and verify a backup outside the installation before changing
+packages. Keep the original until every client confirms the recovered path.
 Ledger reserves `~/.ledger/` and `~/.ledger/backups/` as directories. You can
 open a backup file inside the latter. New databases cannot occupy the
 `logs/` or `inode-guards/` trees under `.ledger/`. These restrictions include
@@ -767,8 +791,10 @@ one. Setup stops if either helper is missing. It reuses the database and
 requires the same server path as other registered clients. On first setup it uses
 `--database`, then `LEDGER_DB`, then the versioned default under `~/.ledger`.
 Setup resolves relative paths from the working directory, following existing
-symlinks before `..`. It saves an absolute path. An explicit selection must
-match the database already shared by registered clients.
+symlinks before `..`. Supply a filename without a trailing slash. In a shell,
+use `"$HOME/work.db"` if you need quotes around a path in your home directory.
+Setup saves an absolute path. An explicit selection must match the database
+already shared by registered clients.
 Before creating a database, setup checks the settings location and stages
 the proposed JSON or JSONC edit in memory. Give OpenCode an object such as
 `{}` if its settings file is empty or contains only comments. Setup rejects
@@ -781,6 +807,20 @@ database. Setup refuses to run from an `npx` cache because npm may delete
 that copy. Before writing a new registration, setup starts the selected
 server on the chosen database and checks its build, schema and database path.
 Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
+
+### Global settings
+
+| Client | Where setup reads or writes |
+| --- | --- |
+| Claude Code | `~/.claude.json` |
+| Codex | `config.toml` under `CODEX_HOME` or `~/.codex`. Setup uses the Codex CLI. |
+| Gemini CLI | `~/.gemini/settings.json`. Comments are allowed. Omit trailing commas. |
+| Antigravity | `~/.gemini/config/mcp_config.json` or `LEDGER_AGY_CONFIG` |
+| OpenCode | `opencode/opencode.json` or `opencode/opencode.jsonc` under `XDG_CONFIG_HOME` or `~/.config`. If both exist, set `LEDGER_OPENCODE_CONFIG` to the file the client uses. |
+
+Use the same overrides for setup and maintenance. A registration can exist
+while a client has disabled MCP for an untrusted folder. Check the client's
+own status in the project where you intend to use Ledger.
 
 ### Install from source
 
@@ -990,9 +1030,11 @@ directory to be writable. It cannot protect against older Ledger versions,
 other SQLite programs, or removal of its files while Ledger is running. Stop
 all older processes before starting a release with this guard.
 
-A server requires a database of its own schema version. When a release
-changes the schema, it ships an upgrade that copies the old database to a new
-file; pause all writers first, and switch every app to the new build and
+A server requires a database of its own schema version. The source checkout
+can copy identified schemas 13 through 19 into a new schema-20 file. Run
+`npm run build` and read `node scripts/upgrade-db.mjs --help`. Pause all
+writers before running the copy command. Use a new destination and wait for
+successful verification before switching every app to the new build and
 database together. Never restore an old backup merely to install new features.
 Once new writes have reached an upgraded copy, the old database no longer
 contains all current work.
@@ -1117,8 +1159,10 @@ reported files outside those directories before retrying. Ordinary builds
 still retain local extras. Set `LEDGER_ALLOW_DIRTY_PACK=1` for a local test
 package to waive only the clean commit requirement.
 
-`npm run db:empty` is a destructive maintenance reset. It requires an absolute
-database path and explicit confirmation, and also rebuilds this checkout first.
+`npm run db:empty` is a destructive maintenance reset. Read
+`npm run db:empty -- --help` without rebuilding or opening a database.
+The reset checks for explicit confirmation and an existing absolute path,
+then rebuilds this checkout before opening the database.
 It refuses before deleting any rows if `ledger_scan_fingerprints`,
 `ledger_record_notes` or `ledger_project_note_receipts` contains data.
 This keeps scan history, queue and feedback notes, and project note

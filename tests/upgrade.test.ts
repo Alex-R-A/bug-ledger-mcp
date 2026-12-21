@@ -452,9 +452,14 @@ describe("schema-13 copy upgrade", () => {
     const source = makeLegacy();
     source.close(); legacy = undefined;
     const script = join(process.cwd(), "scripts", "upgrade-db.mjs");
+    const help = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8" });
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain("--confirm-writers-paused");
+    expect(help.stderr).toBe("");
     const refused = spawnSync(process.execPath, [script, sourcePath, destinationPath], { encoding: "utf8" });
     expect(refused.status).not.toBe(0);
     expect(refused.stderr).toContain("--confirm-writers-paused");
+    expect(refused.stderr).not.toMatch(/\n\s+at /);
     expect(existsSync(destinationPath)).toBe(false);
     const result = spawnSync(process.execPath, [script, "--confirm-writers-paused", sourcePath, destinationPath], { encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);

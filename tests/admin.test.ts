@@ -174,6 +174,11 @@ describe("db:empty task", () => {
     const before = tableCounts(db);
     expect(before).toEqual(POPULATED_TABLE_COUNTS);
 
+    const help = runEmpty("--build", "--help");
+    expect(help.status).toBe(0);
+    expect(help.stdout).toContain("--confirm-empty");
+    expect(help.stdout).not.toContain("stamped dist");
+    expect(help.stderr).toBe("");
     for (const args of [
       [],
       [dbPath],
@@ -213,6 +218,8 @@ describe("db:empty task", () => {
 
     const result = runEmpty("--confirm-empty", path);
     expect(result.status, result.stderr).not.toBe(0);
+    expect(result.stderr).toMatch(/^db:empty: /);
+    expect(result.stderr).not.toMatch(/\n\s+at /);
     expect(readFileSync(path)).toEqual(beforeBytes);
     expect(statSync(path).mode & 0o777).toBe(beforeMode);
   });

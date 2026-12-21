@@ -37,6 +37,7 @@ describe("bug-ledger-mcp setup", () => {
     expect(ok(run(["--commit"]))).toBe("abc1234-dirty\n");
     expect(ok(run(["--help"]))).toContain("--commit");
     refused(run(["--commit", "extra"]));
+    for (const flag of ["--version", "-v", "build-native"]) expect(refused(run([flag, "extra"]))).toContain("takes no arguments");
     for (const value of ["{}", "{", JSON.stringify({ version, commit: " " })]) {
       writeFileSync(stamp, value);
       expect(refused(run(["--commit"]))).toContain("build identity");
@@ -55,13 +56,60 @@ describe("bug-ledger-mcp setup", () => {
 
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
-    for (const value of ["--server", "", "  "]) refused(run(["setup", "claude", "--database", value]));
+    for (const value of ["--server", "", "  ", "missing/", "missing/.", "~/ledger.db"]) refused(run(["setup", "claude", "--database", value]));
+    expect(refused(run(["setup", "claude"], { env: { LEDGER_DB: "~/ledger.db" } }))).toContain("$HOME");
     for (const path of [".claude.json", ".codex/config.toml", ".claude.json/data.db", ".codex",
       ".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"]) {
       expect(refused(run(["setup", "claude", "--database", join(home, path)]))).toContain("settings file");
     }
     expect(refused(run(["setup", "codex"], { env: { PATH: home } }))).toContain("codex CLI");
     expect(readdirSync(home)).toEqual(["first"]);
+  });
+
+  it("reports invalid maintenance syntax before suggesting first setup", () => {
+    for (const args of [["doctor", "--running-commit", " "], ["backup", "--typo"], ["upgrade", "--server", "relative"], ["rollback"]]) {
+      const error = refused(run(args));
+      expect(error).toContain(args[0]);
+      expect(error).not.toContain("No registered");
+    }
+    expect(refused(run(["doctor"]))).toContain("setup <client>");
+    rmSync(join(pkg, "dist/index.js"));
+    expect(refused(run(["setup", "claude"]))).toContain("npm run build");
+    expect(readdirSync(home)).toEqual(["first"]);
+  });
+
+  it("refuses malformed release metadata for doctor and updates without changing settings", () => {
+    ok(run(["setup", "claude"]));
+    const file = join(pkg, "dist/build-info.json"), settings = join(home, ".claude.json");
+    const before = readFileSync(settings, "utf8");
+    for (const value of ["{", "null", '{"commit":[],"version":"1"}', '{"commit":"x","version":{}}']) {
+      writeFileSync(file, value);
+      for (const command of ["--commit", "doctor", "upgrade"]) expect(refused(run([command]))).toContain("build identity");
+    }
+    expect(readFileSync(settings, "utf8")).toBe(before);
+    expect(existsSync(join(home, ".ledger/backups"))).toBe(false);
+    expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
+  });
+
+  it("blocks creation inside npm packages and warns without blocking legacy backups", () => {
+    const database = join(pkg, "operator.db"), alias = join(home, "package");
+    symlinkSync(pkg, alias);
+    expect(refused(run(["setup", "claude", "--database", join(alias, "operator.db")]))).toContain("node_modules");
+    expect(existsSync(database)).toBe(false);
+    expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    writeFileSync(database, "");
+    const direct = run([], { env: { LEDGER_DB: database } });
+    expect(direct.status).toBe(1);
+    expect(direct.stderr).toContain("node_modules");
+    expect(statSync(database).size).toBe(0);
+    const prior = join(home, "prior.db");
+    openDb(prior).close();
+    copyFileSync(prior, database);
+    ok(run(["setup", "claude", "--database", database]));
+    const doctor = run(["doctor"]);
+    expect(JSON.parse(ok(doctor)).database).toBe(database);
+    expect(doctor.stderr).toContain("inside node_modules");
+    expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
   });
 
   it("resolves relative database arguments through existing symlinks before parent traversal", () => {
@@ -117,6 +165,10 @@ describe("bug-ledger-mcp setup", () => {
     const other = copyPackage("second"), target = join(other, "dist/index.js");
     const database = join(other, "dist/active.db"), alias = join(home, "candidate.js");
     symlinkSync(target, alias);
+    // Reproduce a legacy placement without creating a new database under node_modules.
+    const originalDb = join(home, "prior.db");
+    openDb(originalDb).close();
+    copyFileSync(originalDb, database);
     ok(run(["setup", "claude", "--database", database]));
     const config = join(home, ".claude.json"), original = readFileSync(config, "utf8");
     for (const command of ["upgrade", "rollback"]) {

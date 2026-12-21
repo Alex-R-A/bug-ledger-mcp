@@ -1,17 +1,32 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { canonicalDbPath, openDb } from "../dist/db.js";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const [confirmation, requestedPath, ...extra] = process.argv.slice(2);
-if (confirmation !== "--confirm-empty" || !requestedPath || extra.length > 0) {
-  throw new Error("Usage: db:empty -- --confirm-empty /absolute/path/to/ledger.db");
+const usage = `Usage: npm run db:empty -- --confirm-empty /absolute/path/to/ledger.db
+Deletes Ledger records from this database. Stop writers and verify a backup first.`;
+const rebuild = process.argv[2] === "--build";
+const [confirmation, requestedPath, ...extra] = process.argv.slice(rebuild ? 3 : 2);
+if (confirmation === "--help" || confirmation === "-h") {
+  console.log(usage);
+  process.exit(0);
 }
-if (!isAbsolute(requestedPath)) throw new Error("db:empty requires an absolute database path.");
-if (!existsSync(requestedPath)) throw new Error(`Database does not exist at "${requestedPath}".`);
-
-const dbPath = canonicalDbPath(requestedPath);
-const db = openDb(dbPath, { initialize: false });
+if (confirmation !== "--confirm-empty" || !requestedPath || extra.length > 0) {
+  console.error(usage);
+  process.exit(2);
+}
+if (!isAbsolute(requestedPath) || !existsSync(requestedPath)) {
+  console.error("db:empty requires an absolute path to an existing database.");
+  process.exit(2);
+}
+if (rebuild) {
+  const result = spawnSync(process.execPath, [fileURLToPath(new URL("./build.mjs", import.meta.url))], { stdio: ["ignore", 2, 2] });
+  if (result.status !== 0) {
+    console.error("db:empty: build failed. No reset attempted.");
+    process.exit(1);
+  }
+}
 
 const tables = [
   "mcp_feedback_history", "mcp_feedback", "project_notes", "project_links", "project_ledgers", "projects",
@@ -21,7 +36,11 @@ const tables = [
   "bug_references", "record_links", "ledger_notes", "bug_move_aliases", "attachments", "bug_events", "work_events",
   "list_items", "lists", "edit_log", "bug_notes", "bug_locations", "bugs", "scan_targets", "ledgers",
 ];
+let db;
 try {
+  const { canonicalDbPath, openDb } = await import("../dist/db.js");
+  const dbPath = canonicalDbPath(requestedPath);
+  db = openDb(dbPath, { initialize: false });
   const counts = db.transaction(() => {
     const exists = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?");
     for (const table of ["ledger_record_notes", "ledger_project_note_receipts", "ledger_scan_fingerprints"]) {
@@ -59,6 +78,10 @@ try {
     }),
   }));
   if (checkpointError !== undefined) process.exitCode = 1;
+} catch (error) {
+  if (error instanceof AggregateError) throw error;
+  console.error("db:empty: " + error.message);
+  process.exitCode = 1;
 } finally {
-  db.close();
+  db?.close();
 }

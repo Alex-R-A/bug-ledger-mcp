@@ -684,6 +684,9 @@ function checkDatabaseLocation(server, database) {
   if (basename(output) === "dist" && database.startsWith(output + sep)) {
     stop("The database is inside the selected server's dist directory. Use a release in a separate directory. Settings unchanged.");
   }
+  if (database.split(sep).some(part => part.toLowerCase() === "node_modules")) {
+    console.error("Warning: the database is inside node_modules. Stop writers and verify a backup outside the installation before updating or uninstalling packages.");
+  }
 }
 
 function build(server) {
@@ -691,8 +694,13 @@ function build(server) {
       JSON.parse(readFileSync(join(dirname(server), "../package.json"), "utf8")).name !== "bug-ledger-mcp") {
     stop("Expected a Ledger release at /release/dist/index.js.");
   }
-  const info = JSON.parse(readFileSync(join(dirname(server), "build-info.json"), "utf8"));
-  if (!info.commit || !info.version) stop("Missing build identity: " + server);
+  const stamp = join(dirname(server), "build-info.json");
+  let info;
+  try { info = JSON.parse(readFileSync(stamp, "utf8")); }
+  catch { stop("Cannot read Ledger build identity at " + stamp + ". Select a complete release."); }
+  if (![info?.commit, info?.version].every(value => typeof value === "string" && /^\S+$/.test(value))) {
+    stop("Invalid build identity at " + stamp + ". Select a complete release.");
+  }
   return info;
 }
 
@@ -722,18 +730,24 @@ async function probeRelease(registered, target, info, schema, file) {
 }
 
 async function maintenance(action, args, all, registered, shared) {
-  if (!shared) stop("No registered Ledger database. Run setup first.");
-  const disabled = registered.filter(item => item.disabled).map(item => item.harness);
+  let probe = false, running;
   if (action === "doctor") {
-    let probe = false, running;
     for (let i = 0; i < args.length; i++) {
       if (args[i] === "--probe" && !probe) probe = true;
-      else if (args[i] === "--running-commit" && !running && args[i + 1] && !args[i + 1].startsWith("-")) running = args[++i];
+      else if (args[i] === "--running-commit" && !running && /^[^-\s]\S*$/.test(args[i + 1] ?? "")) running = args[++i];
       else stop("Expected doctor [--probe] [--running-commit COMMIT].");
     }
+  } else if (action === "backup") {
+    if (args.length && (args.length !== 1 || args[0] !== "--deep")) stop("Expected backup [--deep]. It uses the registered database.");
+  } else if ((args.length || action === "rollback") && (args.length !== 2 || args[0] !== "--server" || !isAbsolute(args[1]))) {
+    stop(action + " expects --server /absolute/path/to/dist/index.js");
+  }
+  if (!shared) stop("No registered Ledger database. Run bug-ledger-mcp setup <client> first.");
+  const disabled = registered.filter(item => item.disabled).map(item => item.harness);
+  if (action === "doctor") {
     checkDatabaseLocation(shared.server, shared.database);
-    const { schema, ledgers } = await verifyLedger(shared.database, false);
     const info = build(shared.server);
+    const { schema, ledgers } = await verifyLedger(shared.database, false);
     const nodes = Object.fromEntries(registered.map(item => [item.harness, registeredCommand(item).node]));
     for (const node of new Set(Object.values(nodes))) {
       if (basename(node) !== "node") stop("Cannot validate a custom launcher: " + node);
@@ -752,12 +766,8 @@ async function maintenance(action, args, all, registered, shared) {
     return;
   }
   if (action === "backup") {
-    if (args.length && (args.length !== 1 || args[0] !== "--deep")) stop("Expected backup [--deep]. It uses the registered database.");
     await verifyLedger(shared.database, true, args.length === 1);
     return;
-  }
-  if ((args.length || action === "rollback") && (args.length !== 2 || args[0] !== "--server")) {
-    stop(action + " expects --server /absolute/path/to/dist/index.js");
   }
   const target = existingFile(args[1] ?? join(here, "../dist/index.js"), "Release");
   if (target.split(/[\\/]/).includes("_npx")) stop("Choose a lasting release outside the npx cache.");
@@ -882,7 +892,7 @@ async function main() {
   }
   const server = existingFile(request.server ?? shared?.server, "--server or LEDGER_MCP_SERVER");
   const database = existingFile(request.database ?? shared?.database, "--database or LEDGER_DB", "database");
-  checkDatabaseLocation(server, database);
+  if (!shared) checkDatabaseLocation(server, database);
   if (shared && (database !== shared.database || server !== shared.server)) stop(`The requested database and server must match existing global Ledger registrations; nothing was changed.\n${shared.harness} uses server ${shared.server}\nand database ${shared.database}`);
   for (const path of [server, database]) {
     const stat = statSync(path);

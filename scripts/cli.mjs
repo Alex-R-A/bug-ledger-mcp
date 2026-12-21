@@ -17,15 +17,16 @@ const usage = `Usage:
   bug-ledger-mcp build-native         Compile the native helpers from the included C source on
                                       this machine; they are then used instead of the prebuilt
                                       ones. Needs a C compiler.
-  bug-ledger-mcp setup <client> [--database /absolute/path.db]
-      Create the database if it does not exist and register this server with
-      <client>: ${clients.join(", ")}.
-      Omit --database to reuse the database already registered by another client.
+  bug-ledger-mcp setup <client> [--database PATH]
+      Register this server with <client>: ${clients.join(", ")}.
+      The first setup uses --database, LEDGER_DB or the default under ~/.ledger.
+      A missing file creates a new database. Keep it outside node_modules.
+      Later clients reuse that file. Explicit paths must match.
   bug-ledger-mcp doctor [--probe] [--running-commit COMMIT]
       Check saved global registrations. Supply the commit from server_info to compare.
       --probe starts the saved server on a temporary database with each configured Node.
   bug-ledger-mcp backup [--deep]
-      Verify a standalone snapshot. --deep also checks every attachment's content and length.
+      Create and verify a snapshot in ~/.ledger/backups. --deep checks attachment contents.
   bug-ledger-mcp upgrade [--server /absolute/path/dist/index.js]
   bug-ledger-mcp rollback --server /previous/release/dist/index.js
       Switch all registered clients between compatible releases. Keep the current data.
@@ -52,7 +53,7 @@ function installedBuild() {
   let build;
   try { build = JSON.parse(readFileSync(path, "utf8")); }
   catch (error) { fail(`Cannot read Ledger build identity at ${path}. ${error.message}`); }
-  if (typeof build?.commit !== "string" || !/^\S+$/.test(build.commit) || !build.version) {
+  if (![build?.commit, build?.version].every(value => typeof value === "string" && /^\S+$/.test(value))) {
     fail("Missing Ledger build identity. No database was opened.");
   }
   return build;
@@ -75,6 +76,7 @@ async function setup(args) {
   if (server.split(/[\\/]/).includes("_npx")) {
     fail("setup needs a lasting installation. Run: npm install -g bug-ledger-mcp, then: bug-ledger-mcp setup " + client);
   }
+  if (!existsSync(server)) fail("Missing dist/index.js. Run npm ci and npm run build in a source checkout, or select a complete installed release.");
   // The package ships prebuilt helpers for macOS and glibc Linux on arm64 and x64; elsewhere
   // they must be built on this machine first.
   const { nativeHelperPath } = await import("../dist/native-paths.js");
@@ -86,6 +88,7 @@ async function setup(args) {
   database ??= process.env.LEDGER_DB;
   if (database !== undefined) {
     if (!database || database !== database.trim() || database.startsWith("-")) fail("Use a database path without surrounding whitespace or a leading dash.");
+    if (database === "~" || database.startsWith("~/")) fail('Use "$HOME/file.db" or an absolute path. A quoted ~ does not expand to your home directory.');
     // Preserve symlink/.. until the filesystem resolves the existing prefix.
     if (!isAbsolute(database)) database = process.cwd() + sep + database;
   }
@@ -153,7 +156,8 @@ else if (command === "setup") await setup(rest).catch(error => fail(error.messag
 else if (["doctor", "backup", "upgrade", "rollback"].includes(command)) {
   process.exitCode = run("install-mcp.mjs", [command, ...rest]);
 }
-else if (command === "build-native" && rest.length === 0) process.exit(run("build-native.mjs", []));
+else if (["build-native", "--version", "-v", "--commit"].includes(command) && rest.length) fail(`${command} takes no arguments.\n${usage}`);
+else if (command === "build-native") process.exit(run("build-native.mjs", []));
 else if (command === "--version" || command === "-v") process.stdout.write(`${JSON.parse(readFileSync(join(here, "..", "package.json"), "utf8")).version}\n`);
-else if (command === "--commit" && rest.length === 0) process.stdout.write(`${installedBuild().commit}\n`);
+else if (command === "--commit") process.stdout.write(`${installedBuild().commit}\n`);
 else fail(`unknown command ${JSON.stringify(command)}.\n${usage}`);

@@ -208,10 +208,27 @@ describe("mcp-call.mjs process exit codes", () => {
     expect(out).toBe("MCP error -32602: Tool no_such_tool not found");
   });
 
+  it("prints one-shot help without initializing Ledger", async () => {
+    for (const args of [["-h"], ["--help"], ["add_attachment", "--help"]]) {
+      const res = await runCliArgv(args);
+      expect(res.code).toBe(0);
+      expect(res.stdout).toContain("--content-file");
+      expect(res.stderr).toBe("");
+    }
+    expect(existsSync(dbPath)).toBe(false);
+    expect(existsSync(join(work, ".ledger"))).toBe(false);
+  });
+
   it("rejects malformed arguments before spawning a server or creating a database", async () => {
-    const res = await runCliArgv(["server_info", "{"]);
-    expect(res.code).not.toBe(0);
-    expect(res.stderr).toMatch(/JSON|position|property/i);
+    for (const value of ["{", "null", "true", "[]", '""', "0", "", "DO_NOT_PRINT_THIS"]) {
+      const res = await runCliArgv(["server_info", value]);
+      expect(res.code).toBe(2);
+      expect(res.stderr).toContain("JSON object");
+      expect(res.stderr).not.toContain("DO_NOT_PRINT_THIS");
+    }
+    const repeated = await runCliArgv(["add_attachment", "{}", "--content-file", "first", "--content-file=second"]);
+    expect(repeated.code).toBe(2);
+    expect(repeated.stderr).toContain("only once");
     expect(existsSync(dbPath)).toBe(false);
   });
 });

@@ -92,8 +92,8 @@ Run `setup` once per client from the same installation. Choose `claude`,
 `codex`, `antigravity`, `gemini` (Gemini CLI) or `opencode`. Setup can create
 the first database under `~/.ledger`. To use an existing database, pass
 `--database /absolute/path.db` on first setup. Check the path carefully.
-A missing file can become a new, empty database. Later clients reuse the
-registered file.
+A missing file can become a new, empty database. Keep it outside the package
+and `node_modules` so updates cannot remove it. Later clients reuse that file.
 
 Restart the client and ask the agent to call `server_info`. Compare its
 database path and commit with `doctor`. If you expected existing work and
@@ -117,6 +117,9 @@ installed version, see the reference included with the package.
 
 ## Uninstall
 
+Check the database path with `bug-ledger-mcp doctor` before disconnecting
+clients. If the file is inside the installation, stop writers and save a
+verified `bug-ledger-mcp backup` outside it before removing anything.
 Close the clients. Run only the removal commands for clients you set up.
 
 ```sh
@@ -129,7 +132,8 @@ gemini mcp remove --scope user ledger
 For OpenCode, remove the `ledger` entry under `mcp` in
 `~/.config/opencode/opencode.json` (or `opencode.jsonc`). Once all clients
 have been disconnected, remove a global install with
-`npm uninstall -g bug-ledger-mcp`. Your database stays at its original path.
+`npm uninstall -g bug-ledger-mcp`. This leaves the default database under
+`~/.ledger` in place.
 
 ## Questions and problems
 

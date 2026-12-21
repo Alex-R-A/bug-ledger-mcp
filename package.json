@@ -48,7 +48,7 @@
     "start": "node dist/index.js",
     "mcp:install": "node scripts/install-mcp.mjs",
     "itest": "npm run build && node scripts/itest.mjs",
-    "db:empty": "npm run build --silent && node scripts/empty-db.mjs",
+    "db:empty": "node scripts/empty-db.mjs --build",
     "prepack": "npm run build -- --for-pack >&2 && node scripts/build-prebuilds.mjs --check",
     "prebuilds": "node scripts/build-prebuilds.mjs"
   },

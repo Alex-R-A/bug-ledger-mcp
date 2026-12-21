@@ -49,19 +49,35 @@ function readUpload(source, expectedBytes, expectedHash) {
 }
 
 const [tool, argsJson, ...flags] = process.argv.slice(2);
+const usage = `Usage: node scripts/mcp-call.mjs <tool> [<json-object>]
+       node scripts/mcp-call.mjs add_attachment <json-object> --content-file PATH
+Omit the JSON object for tools without arguments. Set LEDGER_DB to an absolute
+path and LEDGER_REQUIRE_EXISTING_DB=1 to prevent creating a missing database.
+Uploads require existing absolute LEDGER_MCP_SERVER and LEDGER_DB paths.
+Include request_id and omit content. Optionally pass --expect-bytes COUNT
+and --expect-sha256 HASH.`;
+if ([tool, argsJson].some(value => value === "--help" || value === "-h")) {
+  console.log(usage);
+  process.exit(0);
+}
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 let toolArgs, upload, dbPath;
 let serverPath = join(root, "dist/index.js");
 try {
-  if (!tool) throw new Error("usage: mcp-call.mjs <tool> '<json-args>'");
-  toolArgs = argsJson ? JSON.parse(argsJson) : {};
+  if (!tool?.trim() || tool.startsWith("-") || tool !== tool.trim()) throw new Error(usage);
+  try { toolArgs = argsJson === undefined ? {} : JSON.parse(argsJson); }
+  catch { throw new Error("Expected a JSON object for the tool arguments. Omit it for tools without arguments."); }
+  if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs)) throw new Error("Tool arguments must be a JSON object.");
   if (tool === "server_info" && flags.length === 2 && flags[0] === "--probe-server") {
     serverPath = explicitFile(flags[1], "--probe-server");
   } else if (flags.length > 0) {
-    const options = parseArgs({ args: flags, options: { "content-file": { type: "string" }, "expect-bytes": { type: "string" }, "expect-sha256": { type: "string" } } }).values;
+    const { values: options, tokens } = parseArgs({ args: flags, tokens: true,
+      options: { "content-file": { type: "string" }, "expect-bytes": { type: "string" }, "expect-sha256": { type: "string" } } });
+    if (tokens.filter(token => token.kind === "option").length !== Object.keys(options).length) {
+      throw new Error("Specify each file upload option only once.");
+    }
     if (tool !== "add_attachment" || !options["content-file"]) throw new Error("File upload requires add_attachment and --content-file <path>.");
-    if (!toolArgs || typeof toolArgs !== "object" || Array.isArray(toolArgs) || Object.hasOwn(toolArgs, "content")
-      || typeof toolArgs.request_id !== "string" || !toolArgs.request_id.trim()) {
+    if (Object.hasOwn(toolArgs, "content") || typeof toolArgs.request_id !== "string" || !toolArgs.request_id.trim()) {
       throw new Error("Supply add_attachment metadata and a stable request_id in the JSON arguments. Omit content when using --content-file.");
     }
     serverPath = explicitFile(process.env.LEDGER_MCP_SERVER, "LEDGER_MCP_SERVER");

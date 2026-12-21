@@ -55,11 +55,15 @@ export function canonicalDbPath(path: string): string {
   if (path.trim().length === 0) throw new Error("Ledger database path must not be blank.");
   if (path !== path.trim()) throw new Error("Ledger database path must not start or end with whitespace.");
   if (!isAbsolute(path)) throw new Error(`Ledger database path must be absolute; received "${path}".`);
+  if (/\/(?:\.{1,2})?$/.test(path)) throw new Error("The database path must end with a filename, not a directory.");
 
   const canonical = resolveExistingPrefix(path);
   // A zero-byte file can also be initialized. Preserve access to databases
   // created by older versions, including files inside the backup directory.
   if (!pathEntry(canonical)?.size) {
+    if (/(?:^|\/)node_modules(?:\/|$)/i.test(canonical)) {
+      throw new Error("Choose a database outside node_modules. Installing, updating or removing packages can delete that directory.");
+    }
     for (const home of new Set([homedir(), userInfo().homedir])) {
       const root = resolveExistingPrefix(join(home, ".ledger"));
       // Missing components have no on-disk spelling on case-insensitive volumes.
