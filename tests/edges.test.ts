@@ -325,7 +325,9 @@ describe("location range edges", () => {
       .toThrowError(expect.objectContaining({
         code: "LOCATION_RANGE_INVALID",
         field: "location",
-        message: expect.stringContaining("Line range 5-3 is out of bounds"),
+        message: expect.stringContaining("end_line 3 precedes start_line 5"),
+        retry: "after_refresh",
+        extra: { current_line_count: 100 },
       }));
     expect(() => addAt(l, 0, 3))
       .toThrowError(expect.objectContaining({

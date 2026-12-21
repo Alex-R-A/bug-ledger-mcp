@@ -54,6 +54,9 @@ actions inside a connected app. The table describes the 0.6.0 CLI.
 
 Every `report_bug` must point to an existing file in the repository. By default
 Ledger verifies a line range or finds a unique snippet and captures the code.
+Lines start at 1. Omit `end_line` for a single line. On
+`LOCATION_RANGE_INVALID`, check that `end_line` is at least `start_line`
+and that both fit the reported `current_line_count` when provided.
 For [metadata-only locations](#inspect-stored-bug-locations), it checks the
 path and numeric range but skips the source contents and file length.
 The report must describe the failure, the expected behavior,
@@ -183,12 +186,21 @@ queue data, including batch entries and final results, send exact decimals
 as strings if JSON number conversion would round them. Ledger rejects lossy
 numeric literals it receives. It cannot detect rounding in the sending client.
 
-First-class project links do not redefine a ledger's original `project_key`.
-`project_summary` and project-key searches keep that grouping. For direct
-links, use `find_projects` with `ledger_id` for projects containing a ledger,
+Linking a ledger to a project leaves its original `project_key` intact.
+With a `project_key`, `project_summary`, `remaining_work`, `hotspots` and
+`search_bugs` include only ledgers with that key. Linked ledgers with other
+keys are excluded even when the call succeeds. If no ledger has the key,
+these tools return `PROJECT_NOT_FOUND`.
+
+For linked ledgers, use `find_projects` to get the `project_id`, then page
+through `list_project_ledgers` with that ID. Set `include_descendants:true`
+to include child projects. For combined bug counts, pass 1-500 of the
+returned IDs to `summarize_ledgers` as `ledger_ids`. Omitting `ledger_ids`
+selects every ledger in the database.
+
+For direct links, use `find_projects` with `ledger_id` for projects containing a ledger,
 `child_id` for a project's parents, or `parent_id` for its children. All
-filters must match. Use `list_project_ledgers` to go from a project to its
-ledgers, optionally including descendants. On `PROJECT_KEY_TAKEN`, pass
+filters must match. On `PROJECT_KEY_TAKEN`, pass
 `existing_project_id` as `project_id` to `get_project`. Project metadata and
 membership changes use revision checks.
 
@@ -386,6 +398,10 @@ revision. Only the optional counts guard detects those additions. On
 `EVIDENCE_CHANGED`, refresh the compact record and review the new evidence
 with `list_bug_notes` and `list_attachments` before deciding again.
 
+Review both reports before setting a duplicate with `mark_duplicate` or
+`correct_bug`. The source and target revision checks cannot detect new
+notes or attachments. Neither tool accepts evidence counts.
+
 `get_compact_bugs` accepts 1-100 known bug references across one or more ledgers.
 Split larger inputs into batches of at most 100; keep each batch's ordered
 references and fields unchanged when following its cursor. A larger byte budget
@@ -506,6 +522,11 @@ path twice in one millisecond, the current ID is required for a guarded reset.
 A missing, pending, changed or ambiguous completion cancels the batch. Use fresh
 request IDs for the reset and new scan. Pending files do not block
 `close_ledger`. Unfinished queue entries, including parked ones, do.
+
+A correction can restore an actionable bug in a closed ledger. Check
+`ledger_summary` or `remaining_work` even if the ledger is closed. A fresh
+`close_ledger` call flags those bugs and leaves the ledger closed. Use
+`reopen_ledger` before resuming ordinary writes.
 
 ### Find prior decisions before assigning work
 
@@ -634,6 +655,12 @@ show `attachment_count` when positive and `note_count` for the subset with
 role. Use `list_attachments` for other evidence. For a long existing note,
 continue with `read_attachment` using `note_id` as `attachment_id` and
 `next_offset` as `offset`.
+
+`search_tasks` and `search_prior_work` skip removed tasks and their notes.
+To recover a note, page through `list_work_history` with `item_id` and any
+`ledger_id` that held the task. Call `list_attachments` with the same
+`item_id` and the `ledger_id` from the `removed` event. For entries with
+`metadata.role` equal to `note`, pass `attachment_id` to `read_attachment`.
 
 For task notes, `get_list_item`, `search_tasks` and `search_prior_work`
 compare timestamps by instant across time zones. Ties use note ID as a
@@ -1153,11 +1180,10 @@ whether the record or change already exists before repeating a write.
 
 For `report_bug`, `append_bug_note`, `append_ledger_note` and `add_attachment`,
 provide an optional caller-generated `request_id` of at most 128 UTF-16 code units.
-After an uncertain response, reuse the same ID, actor and arguments. A matching
-retry returns the original historical result even if the record later changes;
-different arguments or actor produce `REQUEST_ID_CONFLICT`. Choose a new ID for
-new work. Calls that omit the ID keep their existing additive behavior and must
-be inspected before repeating.
+After an uncertain response, repeat the original arguments, including the ID
+and actor, to recover the original result. Within the same ledger and operation,
+changing the arguments or actor returns `REQUEST_ID_CONFLICT`. Choose a new ID
+for new work. Without an ID, check what was stored before repeating the call.
 
 The same retry protection is available for `close_ledger`, `reopen_ledger`,
 `add_bug_reference` and `add_related_link`. Supply an `actor_id` with the
@@ -1165,6 +1191,13 @@ request ID for ledger closure and reopening. A replay returns the historical
 result, even if another worker later changed the ledger or removed the link.
 Use `ledger_summary` to check whether the ledger is currently open or closed.
 Without a request ID, a delayed retry can reverse that later decision.
+
+**After a move, retry at the original address.** Keep the original ledger
+and record IDs, even if a legacy bug number changed. Reference keys belong
+to `source.ledger_id` and related link keys to `left.ledger_id`. Changing
+the ledger that scopes a key can duplicate evidence or recreate a removed
+link. On `BUG_MOVED`, read the bug using `current_ledger_id` and
+`current_bug_id` before making a new write.
 
 For `add_list_item`, pair `request_id` with `expected_ledger_id` for both tasks
 and nested lists. Reuse the original arguments and actor after a lost reply.

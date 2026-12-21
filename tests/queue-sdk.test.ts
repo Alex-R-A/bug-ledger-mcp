@@ -510,6 +510,20 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(error(await reader.callTool({ name: "append_task_note", arguments: { ...args, request_id: "wrong-owner" } })).code).toBe("ATTACHMENT_OWNER_MISMATCH");
     expect(await call(reader, "search_tasks", { ledger_ids: [ledger], query: note.text })).toMatchObject({ total: 0 });
     expect(await call(reader, "search_tasks", { ledger_ids: [target], query: note.text })).toMatchObject({ total: 1, tasks: [{ item_id, note_count: 11 }] });
+    const prior = { ledger_ids: [ledger, target], questions: [note.text] };
+    expect(await call(reader, "search_prior_work", prior)).toMatchObject({ total: 1 });
+    await call(writer, "remove_list_item", { item_id, actor_id });
+    expect(await call(reader, "search_tasks", { ledger_ids: prior.ledger_ids, query: note.text })).toMatchObject({ total: 0 });
+    expect(await call(reader, "search_prior_work", prior)).toMatchObject({ total: 0 });
+    const history = await call<{ events: { event_type: string; ledger_id: string }[] }>(reader, "list_work_history", owner);
+    const removed = history.events.at(-1)!;
+    expect(removed).toMatchObject({ event_type: "removed", ledger_id: target });
+    expect(await call(reader, "list_attachments", owner)).toMatchObject({ total: 0 });
+    const retained = await call<{ attachments: { attachment_id: string; metadata: { role: string } }[] }>(
+      reader, "list_attachments", { ledger_id: removed.ledger_id, item_id });
+    const attachment = retained.attachments.find(a => a.attachment_id === saved.note_id);
+    expect(attachment?.metadata.role).toBe("note");
+    expect(await call(reader, "read_attachment", { attachment_id: attachment!.attachment_id })).toMatchObject({ value: note.text });
   });
 
   it("matches literal note text once per entry and binds both searches to their note filters", async () => {

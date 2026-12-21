@@ -266,6 +266,20 @@ describe("staged feature contracts through the compiled MCP SDK", () => {
     await failure("park_queue_item", { queue_id, item_id: entry.item.item_id, expected_queue_revision: reserved.queue.revision, actor_id: actor, reason: "Invalid while reserved." }, "QUEUE_ITEM_STATE_CONFLICT");
   });
 
+  it("replays the original reference receipt after a move without restoring a removed link", async () => {
+    const source = await report("Source"), target = await report("Target");
+    const args = { source: address(source), target: address(target), actor_id: actor, request_id: "link" };
+    const saved = await call("add_bug_reference", args);
+    const destination = await call("create_ledger", { project_key: "staged-sdk", repo_path: repo, name: "destination" });
+    const moved = await call<Address>("move_bug", { ...args.source, target_ledger_id: destination.ledger_id,
+      expected_revision: source.revision, actor_id: actor });
+    await call("remove_bug_reference", { source: address(moved), reference_id: saved.reference_id, actor_id: actor });
+    expect(await call("add_bug_reference", args)).toEqual(saved);
+    expect(await call("list_bug_references", address(moved))).toMatchObject({ total: 0 });
+    expect(await call("add_bug_reference", { ...args, source: address(moved) })).toMatchObject({ created: true });
+    expect(await call("list_bug_references", address(moved))).toMatchObject({ total: 1 });
+  });
+
   it("replays additive writes exactly and searches attachment provenance without bodies", async () => {
     const bug = await report("Receipt fixture", { request_id: "report" });
     await call("correct_bug", { ...address(bug), expected_revision: 1, actor_id: actor, override_reason: "Clarify fixture title.", changes: { title: "Changed fixture" } });
@@ -393,7 +407,20 @@ describe("staged feature contracts through the compiled MCP SDK", () => {
     expect(await call("find_projects", parents)).toMatchObject({ total: 1, projects: [{ project_id: middle.project_id }] });
     expect(await call("list_project_ledgers", { project_id: parent.project_id, include_descendants: true })).toMatchObject({ total: 1 });
     expect(await call("project_summary", { project_key: "staged-sdk" })).toMatchObject({ ledger_counts: { total: 1 } });
-    await failure("project_summary", { project_key: "parent" }, "PROJECT_NOT_FOUND");
+    for (const name of ["project_summary", "remaining_work", "hotspots", "search_bugs"]) {
+      const result = await client!.callTool({ name, arguments: { project_key: "parent", ...(name === "hotspots" && { group_by: "file" }) } });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      if (!Array.isArray(result.content) || result.content[0]?.type !== "text") throw new Error("Expected text error");
+      expect(JSON.parse(result.content[0].text)).toMatchObject({
+        code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh",
+        error: expect.stringContaining('No ledgers have project_key "parent"'),
+        suggested_tools: ["find_ledgers", "find_projects", "list_project_ledgers"],
+      });
+    }
+    await call("create_ledger", { project_key: "parent", repo_path: repo, name: "direct" });
+    expect(await call("project_summary", { project_key: "parent" })).toMatchObject({ ledger_counts: { total: 1 } });
+    expect(await call("list_project_ledgers", { project_id: parent.project_id, include_descendants: true })).toMatchObject({ total: 2 });
     await failure("find_projects", { max_chars: 1 }, "BUDGET_TOO_SMALL");
   });
 

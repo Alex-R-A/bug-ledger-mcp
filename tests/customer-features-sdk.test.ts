@@ -121,13 +121,21 @@ describe("customer workflow features through the compiled MCP SDK", () => {
   it("identifies when a closed-ledger correction requires reopening for normal work", async () => {
     const bug = await report("Closed correction", initialVerdict);
     const resolved = await call<{ revision: number }>("resolve_bug", { ...address(bug), expected_revision: bug.revision, actor_id: actor, resolution: "fixed" });
-    await call("close_ledger", { ledger_id: ledger });
+    const close = { ledger_id: ledger, actor_id: actor, request_id: "first-close" };
+    const sealed = await call("close_ledger", close);
     const title = await call<{ revision: number; reopen_ledger_required?: boolean }>("correct_bug", { ...address(bug), expected_revision: resolved.revision,
       actor_id: actor, override_reason: "clarify", changes: { title: "Clarified closed finding" } });
     expect(title).not.toHaveProperty("reopen_ledger_required");
+    expect(await call("ledger_summary", { ledger_id: ledger })).toMatchObject({ status: "closed", suggested_action: null });
+    expect(await call("close_ledger", { ledger_id: ledger })).toMatchObject({ note: "already closed" });
     const correction = await call<{ revision: number }>("correct_bug", { ...address(bug), expected_revision: title.revision,
       actor_id: actor, override_reason: "still reproducible", changes: { resolution: "open" } });
     expect(correction).toMatchObject({ reopen_ledger_required: true, suggested_tools: ["reopen_ledger"] });
+    expect(await call("ledger_summary", { ledger_id: ledger })).toMatchObject({
+      status: "closed", buckets: { actionable_open: 1 }, suggested_action: expect.stringContaining("reopen_ledger"),
+    });
+    expect(await call("close_ledger", { ledger_id: ledger })).toMatchObject({ status: "closed", note: expect.stringContaining("reopen_ledger") });
+    expect(await call("close_ledger", close)).toEqual(sealed);
     await failure("resolve_bug", { ...address(bug), expected_revision: correction.revision, actor_id: actor, resolution: "fixed" }, "LEDGER_CLOSED");
     await call("reopen_ledger", { ledger_id: ledger });
     expect(await call("resolve_bug", { ...address(bug), expected_revision: correction.revision, actor_id: actor, resolution: "fixed" }))

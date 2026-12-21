@@ -228,6 +228,8 @@ describe("MCP input strictness", () => {
     expect(response.result.structuredContent.guide).toContain("structuredContent");
     expect(response.result.structuredContent.guide).toContain("report_bug, append_bug_note, append_ledger_note and add_attachment accept optional request_id");
     expect(response.result.structuredContent.guide).toContain("exact historical result even after later changes or closure");
+    expect(response.result.structuredContent.guide).toContain("Retry with the original ledger, IDs, request_id, actor and arguments");
+    expect(response.result.structuredContent.guide).toContain("removed event's ledger_id and the item_id in list_attachments");
     expect(response.result.structuredContent.guide).toContain("REQUEST_ID_CONFLICT");
     expect(response.result.structuredContent.guide).toContain("Without a key, sending the call again repeats the write and stores a duplicate");
     expect(response.result.structuredContent.guide).toContain("check what is stored before you resend");

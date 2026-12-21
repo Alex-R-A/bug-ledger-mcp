@@ -154,7 +154,7 @@ const cursorInput = z.string().max(MAX_CURSOR_CHARS, `Must not exceed ${MAX_CURS
 const storedWorkId = inputText.describe("Exact stored list/item ID. Preserve empty or whitespace-only legacy IDs literally; never trim.");
 const nullableNonBlank = nonBlank.nullable();
 const actor = nonBlank.describe("Stable caller-chosen agent identity label. Reuse across calls; independent reviewers should use distinct labels. Compared literally, not authenticated.");
-const writeRequestId = nonBlank.max(128).describe("Optional retry key, at most 128 UTF-16 code units, scoped to ledger and operation; for example research:unit-17:packet-03. If the response is lost, send the same key, actor and arguments again to get the original result, even after edits or closure. Without a key, sending the call again repeats the write, which can store a duplicate or reverse a later change by someone else; check what is stored before you resend. Use a new key for new work; reusing a key with different arguments returns REQUEST_ID_CONFLICT.");
+const writeRequestId = nonBlank.max(128).describe("Optional retry key per ledger and operation, up to 128 UTF-16 code units. After a lost reply, repeat the original ledger, key, actor and arguments even after a move, edit or closure. Switching ledgers starts a new write. Within the same scope, changed arguments return REQUEST_ID_CONFLICT. Use a fresh key for new work. Without a key, check current state before resending to avoid duplicates or reversing later changes.");
 const boundedJson = z.unknown().refine((value) => {
   try {
     const encoded = stringifyJsonValue(value, "value", true);
@@ -413,7 +413,7 @@ REPORT, REVIEW AND RESOLVE
 - reopen_bug returns a resolved bug to open, keeping its verdict and history and clearing its resolution. Supply a reason. The ledger must be open; if it is closed, call reopen_ledger first.
 - correct_bug patches existing fields, including title, evidence and bug tags, with expected_revision and override_reason. Supplied arrays replace sets; [] clears tags; permitted null values clear fields. Use dedicated lifecycle tools for ordinary transitions and notes for additive evidence.
 - correct_bug non-pending verdicts require verdict_rationale and counter_evidence in the same call. Resetting to pending forbids both and clears prior reasoning. The response's changed array names the fields that were changed.
-- For correct_bug, changes.duplicate_of is a qualified target or null. A non-null target requires top-level expected_target_revision. That precondition is forbidden when clearing the target or changing only other fields. The call is rejected if the target bug has changed since you read it.
+- For correct_bug, changes.duplicate_of is a qualified target or null. Supply expected_target_revision only when setting a target. Neither correct_bug nor mark_duplicate detects new notes or attachments through revision checks. Review both reports before linking them.
 - set_bug_work records advisory assignment, work_state or blocking_reason without changing verdict/resolution. Omitted fields are preserved; null clears them. Assignment is only a label: any agent can still do the work. To give work to exactly one agent, use a queue and take_queue_item.
 - close_ledger refuses while actionable bugs, pending tasks or unfinished queue entries remain, then rejects writes such as new bugs, notes, tasks and resolutions. Files not yet scanned do not block closure; parked queue entries do. reopen_ledger allows writes again; its resolved bugs and finished tasks stay as they are.
 
@@ -499,18 +499,19 @@ MOVES, RELATED RECORDS, LEDGER CONTEXT, AND TASK SEARCH
 - On ITEM_MOVED or REVISION_CONFLICT, reread ownership AND revisions before deciding again; never refresh only a revision against an old owner.
 - set_item_tags replaces a task leaf's normalized set; [] clears it. Supply matching list_id/expected_list_revision from the same read. Use correct_bug for BUG tags, and create_ledger.tags for ledger discovery labels.
 - move_bug requires open source/target ledgers and a current bug revision. Every recorded absolute path must lie beneath the target repository root. It does not move files, check their existence or recapture evidence.
-- Prefixed bug IDs remain stable; legacy local numbers can change. Old addresses return BUG_MOVED with the current locator, never silently redirecting writes. Duplicate UID links follow moved sources and targets, including incoming assertions from other ledgers.
+- Prefixed bug IDs remain stable. Legacy local numbers can change. Duplicate UID links follow moved sources and targets, including incoming assertions from other ledgers.
 - Related links are undirected and follow moves. Query either current endpoint or a removed item by ID and last owning ledger. Removed items show available=false.
 - Directed bug references are separate from related links and duplicate assertions. add_bug_reference requires an open source ledger and an existing target, which may be in a closed ledger. It preserves target rows and both bugs' states/revisions, points to the selected report rather than its duplicate root, and records source-side history. Repeating the same direction retains first attribution; the opposite direction is independent.
 - list_bug_references defaults outgoing; incoming/all views are derived discovery and may change while the target bug itself stays unchanged. remove_bug_reference requires its current source and reference_id, with the source ledger open. Both operations follow stable bug identities after moves; list cursors bind matching references and direction while endpoint metadata remains live per page.
 - append_ledger_note stores attributed, timestamped ledger purpose/history without replacing previous notes. list_ledger_notes works on closed ledgers and has a first-note budget exception. Use query to search note text, order=newest for handoffs or include_text=false for an index. To read one indexed note, pass ledger_id and note_id without a cursor.
-- Attachments have exactly one ledger/bug/item owner. Omit both bug_id and item_id for ledger-owned evidence; list_attachments then lists only that owner's metadata. Removed-item attachments remain discoverable by the old item_id.
+- Attachments have one ledger, bug or item owner. Omit both bug_id and item_id for ledger-owned evidence only.
+- Task searches skip removed items and their notes. Page through list_work_history with item_id and any ledger_id that held it. Use the removed event's ledger_id and the item_id in list_attachments. For metadata.role=note, pass attachment_id to read_attachment.
 - add_attachment accepts optional producer metadata: role, language, entry_ref, input_refs, compatibility and context. Qualified references declare attachment_content or item_field hash domains; record ownership is validated, field existence/hash declarations and compatibility are not verified. expected_context and metadata.context must match the destination at creation; they grant no execution permission.
 - Producer role, language and compatibility labels each allow at most 128 UTF-16 code units. Put longer compatibility explanations in attachment content. read_attachment selects content by attachment_id alone. Obtain it from either attachment upload method, list_attachments or search_attachments.
 - search_attachments accepts query (name substring), hash (exact raw-content digest), role (exact producer label), created_since or created_by. Use browse=true to list all metadata in ledger_ids. Language and owner={ledger_id,kind,record_id?} further narrow results. Never searches bodies. Results carry qualified ownership, hashes and optional producer metadata. Its cursor binds filters and matching metadata; read_attachment retrieves content.
 
 PROJECTS AND PRODUCT FEEDBACK
-- create_project/find_projects/get_project/update_project manage named first-class projects. create_ledger automatically links its legacy key project. link_project_ledger/unlink_project_ledger support multiple memberships without rewriting ledger.project_key; project_summary(project_key) retains legacy grouping.
+- create_project/find_projects/get_project/update_project manage named projects. create_ledger links its original project. link_project_ledger/unlink_project_ledger change membership without changing ledger.project_key. A project_key filter excludes linked ledgers with other keys. Use list_project_ledgers with project_id for membership.
 - In find_projects, pass parent_id for direct children, child_id for direct parents or ledger_id for direct memberships. All filters must match.
 - link_child_project/unlink_child_project organize a shared-child DAG and reject cycles. Use the parent expected_revision; changed edges advance parent and child. list_project_ledgers(include_descendants=true) deduplicates ledgers across shared paths. append_project_note/list_project_notes retain project context. Use request_id for retries and query to filter notes. For the latest project note use order=newest and limit=1. For metadata alone use include_text=false. Fetch one note with project_id and note_id without a cursor. Project pages budget serialized records or explicit discovery stubs and have no first-record exception, except that list_project_notes with max_chars omitted always returns its first note. find_projects stubs retain project identity/revision; list_project_ledgers stubs retain ledger identity. omitted_fields names missing metadata; get_project or ledger_summary retrieves complete known records.
 - report_mcp_feedback submits an explicit suspected Ledger MCP bug or feature request to the shared product inbox, not a project defect. actor_id, model and request_id are mandatory. Only supplied content/references and server build context are captured; no automatic private argument or database-path capture. Do not submit secrets.
@@ -526,7 +527,8 @@ RESULTS, CONFLICTS AND TRUST
 - Revision-controlled bug changes require expected_revision and return the resulting revision; no-ops preserve it. Bug notes do not consume bug revisions. Before review, request evidence_counts in compact reads. Pass those counts as expected_evidence_counts to verify_bug or resolve_bug to catch new notes and attachments. REVISION_EXHAUSTED rejects changed writes transactionally.
 - Old duplicate_of history entries retain raw numeric values and carry legacy_reference=true. Do not qualify those historical numbers using the record's current ledger. New duplicate_of_uid history values are JSON strings containing the stable target UID and bug_ref as addressed at the event; later moves do not rewrite those stored values.
 - REVISION_CONFLICT requires refreshing/reassessing; advisory current_state is not a full record. Do not blindly replay a stale write.
-- LEDGER_NOT_FOUND or BUG_NOT_FOUND means refresh with find_ledgers or list_bugs. BUG_MOVED gives the new address in current_ledger_id and current_bug_id; read the bug there before you write. Writes are never redirected for you.
+- On LEDGER_NOT_FOUND or BUG_NOT_FOUND, refresh with find_ledgers or list_bugs. On BUG_MOVED, read the bug at current_ledger_id and current_bug_id before a new write. Writes are never redirected.
+- Lost a reply before a move? Retry with the original ledger, IDs, request_id, actor and arguments. Changing the ledger that scopes the key can duplicate evidence or recreate a removed link.
 - If supplied prose arrives blank, the validation message reports received field lengths. Keep the original arguments and resend complete text when appropriate; do not substitute placeholders or bypass MCP with direct database edits.
 - SQLite BUSY uses after_delay; BUSY_SNAPSHOT uses after_refresh; LOCKED requires releasing the blocking resource. Follow the recovery payload and retry complete calls rather than statements in stale transactions.
 - report_bug, append_bug_note, append_ledger_note and add_attachment accept optional request_id, at most 128 characters. Retry the same ledger/operation key, actor and caller arguments to recover the exact historical result even after later changes or closure; conflicting reuse returns REQUEST_ID_CONFLICT. Without a key, sending the call again repeats the write and stores a duplicate, so check what is stored before you resend.
@@ -641,7 +643,7 @@ server.registerTool("ledger_summary", {
       z.record(z.string(), z.number().int().min(0)),
     ),
     self_verified_count: z.number().int().min(0).describe("Bugs whose recorded verifier actor equals their reporter actor. This reports attribution, not whether another reviewer investigated."),
-    suggested_action: z.string().nullable().describe("A closure prompt for an open ledger with tracked bugs or tasks, no actionable bugs, no pending tasks and no unfinished queue entries. Otherwise null, including on empty ledgers."),
+    suggested_action: z.string().nullable().describe("Suggests reopen_ledger for a closed ledger with actionable bugs, or close_ledger for an open ledger with tracked bugs or tasks and no remaining bug, task or queue work. Otherwise null."),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => ledgerDetail(db, args)));
@@ -756,7 +758,7 @@ const workBudget = z.number().int().min(1).max(1048576).optional().describe("Pre
 const workBudgetOutput = { max_bytes: z.number().int().positive().optional(), budget_scope: z.literal("result_data").optional() };
 
 server.registerTool("remaining_work", {
-  description:"List actionable bugs and unfinished tasks by one ledger_id or project_key. Exact stored project keys win before normalized fallback. Legacy tasks without a status are included until marked done. pending_queue_items separately counts unfinished queue entries. Find them with list_queues and list_queue_items. Restart without a cursor on CURSOR_STALE.",
+  description:"List actionable bugs and unfinished tasks by ledger_id or project_key, including closed ledgers. Exact stored project keys win before normalized fallback. Legacy tasks without a status count until done. pending_queue_items counts unfinished queue entries separately. Find them with list_queues and list_queue_items. Check scan coverage with list_files. Restart without a cursor on CURSOR_STALE.",
   inputSchema:z.strictObject({
     ledger_id:nonBlank.optional(),project_key:storedLookupText.optional(),kind:lenientEnum(["bug","task"]).optional(),
     created_by:nonBlank.optional(),assigned_to:nullableNonBlank.optional().describe("Pass null for unassigned work. Omit for all assignees."),max_bytes:workBudget,limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
@@ -774,7 +776,7 @@ server.registerTool("remaining_work", {
 },(args)=>run(()=>remainingWork(db,args)));
 
 server.registerTool("close_ledger", {
-  description: "Seal an audit against ordinary writes. Actionable bugs, unfinished tasks (including legacy tasks without a status) and unfinished queue entries block closure. File coverage is optional. Use reopen_ledger to resume. Supply request_id and actor_id and reuse both on retries to avoid closing a reopened ledger. Replays return the original status. Check ledger_summary for current status.",
+  description: "Seal an audit against ordinary writes. Actionable bugs, unfinished tasks (including legacy tasks without a status) and unfinished queue entries block closure. File coverage is optional. Corrections can restore work in a closed ledger. Use reopen_ledger to resume. Reuse request_id and actor_id on retries to avoid closing a reopened ledger. Replays return the original status. Check ledger_summary for current work.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     request_id: writeRequestId.optional(),
@@ -1116,13 +1118,13 @@ server.registerTool("verify_bug", {
 }, (args) => run(() => verifyBug(db, args)));
 
 server.registerTool("mark_duplicate", {
-  description: "Record that bug_id repeats a qualified canonical_bug_ref, including across ledgers, excluding it from actionable counts without closing it. Requires current source and selected target revisions. The source ledger must be open; the target may be closed. Cycles are rejected; changing a recorded target requires correct_bug.",
+  description: "Mark bug_id as a repeat of canonical_bug_ref, including across ledgers. This excludes the source from actionable counts without closing it. Review both reports and supply both revisions. New notes and attachments leave revisions unchanged. The source ledger must be open. The target may be closed. Cycles are rejected. Change a recorded target with correct_bug.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
     canonical_bug_ref: qualifiedBugInput.describe("Explicit target ledger and complete bug ID. The stored assertion retains this selected target; if that bug is itself a duplicate, reads show the bug at the end of the chain."),
     expected_revision: expectedRevision,
-    expected_target_revision: expectedRevision.describe("Revision read from canonical_bug_ref. The call is rejected if the canonical bug has changed since."),
+    expected_target_revision: expectedRevision.describe("Revision of the selected canonical_bug_ref. A different revision rejects the call. Notes and attachments leave it unchanged."),
     actor_id: actor,
   }),
   outputSchema: mutationStatus.extend({ canonical_bug_ref: qualifiedBugOutput }),
@@ -1680,7 +1682,7 @@ server.registerTool("add_list_item", {
 }, (args) => run(() => addListItem(db, args)));
 
 server.registerTool("append_task_note", {
-  description: "Add context to a pending or completed task in an open ledger. Preserves the task, resolution and list revision. Read notes with get_list_item. Each note is an attachment with role=note and attachment_id equal to note_id.",
+  description: "Add context to a pending or completed task in an open ledger. Preserves the task, resolution and list revision. Retry with the original ledger_id even after a move. Read notes with get_list_item or read_attachment(attachment_id=note_id) for role=note.",
   inputSchema: z.strictObject({ ...followUpInput, ledger_id: nonBlank, item_id: storedWorkId }),
   outputSchema: z.strictObject({ ...followUpReceipt, ledger_id: z.string(), item_id: z.string() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -1731,7 +1733,7 @@ const expectedBatchItems = z.array(expectedItemOwner.extend({ item_id: storedWor
   .describe("Supply one entry for each distinct item_id, using list_id and list_revision from the same get_list_item or search_tasks(include_list_revision=true) read. Any conflict rejects the whole batch.");
 
 server.registerTool("remove_list_item", {
-  description: "Remove an item, pending or completed, and record the removal. A nested-list item can be removed only after its child list is empty; removal never cascades to child items. Pass expected_owner to reject changes in ownership, revision or supplied evidence counts.",
+  description: "Remove a pending or completed item and record the removal. A nested list must be empty. Removal never cascades. Pass expected_owner to guard ownership, revision and supplied evidence counts. Notes remain in list_attachments under the last ledger_id and item_id.",
   inputSchema: z.strictObject({ item_id: storedWorkId, actor_id: actor, expected_owner: reviewedItemOwner.optional()
     .describe("From one get_list_item response, copy item.list_id and list_revision. To guard against new evidence, also copy item.note_count and item.attachment_count here, using zero for absent counts.") }),
   outputSchema: z.strictObject({ removed: z.boolean() }),
@@ -2133,7 +2135,7 @@ server.registerTool("find_cross_ledger_duplicates", {
 }, (args) => run(() => findCrossLedgerDuplicates(db, args)));
 
 server.registerTool("move_bug", {
-  description: "Transfer a bug between open ledgers without recapturing evidence. Requires its current revision; recorded absolute paths must lie beneath the target repository root. Prefixed IDs stay stable; legacy local IDs can change. Old addresses report BUG_MOVED. Duplicate relationships follow moved sources and targets.",
+  description: "Transfer a bug between open ledgers without recapturing evidence. Requires its current revision and recorded absolute paths under the target repository root. Prefixed IDs stay stable. Legacy local IDs can change. Retry keyed writes at the original address. On BUG_MOVED, read the new address before a new write. Duplicate relationships follow moved sources and targets.",
   inputSchema: z.strictObject({ ledger_id:nonBlank,bug_id:bugId,target_ledger_id:nonBlank,expected_revision:expectedRevision,actor_id:actor }),
   outputSchema: z.strictObject({ moved:z.boolean(),from_ledger_id:z.string(),ledger_id:z.string(),old_bug_id:z.string(),bug_id:z.string(),revision:z.number().int().min(1),locations_remapped:z.number().int().min(0) }),
   annotations: { readOnlyHint:false,destructiveHint:true,idempotentHint:true,openWorldHint:false },
@@ -2277,7 +2279,7 @@ const priorEndpoint = relatedEndpoint.safeExtend({
   kind: lenientEnum(["bug","item"]).describe("Use bug for a finding or item for a task leaf. A nested-list container cannot be searched as a task."),
 });
 server.registerTool("search_prior_work", {
-  description: "Search bugs and tasks, including closed work, resolutions and notes on both. Set search_task_notes=false to skip task notes. Use questions and data_mode=values for nested task strings. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
+  description: "Search bugs and tasks, including closed work, resolutions and notes. Removed tasks are excluded. Find their notes with list_attachments. Set search_task_notes=false to skip task notes. Use questions and data_mode=values for nested task strings. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
   inputSchema: z.strictObject({
     ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Required unless a seed supplies its ledger. Links never widen it."),
     seed: priorEndpoint.optional().describe("Starting bug or task leaf. Find its direct links and explicit ID mentions. Seed excluded from totals. Add questions for behavior and paths for file matches."),
@@ -2320,7 +2322,7 @@ const taskSearchOutput = z.strictObject({
 const taskSearchStub = taskSearchOutput.pick({ list_revision:true, item_id:true, list_id:true, ledger_id:true, matching_note_id:true,
   note_count:true, attachment_count:true }).extend({ truncated:z.literal(true) });
 server.registerTool("search_tasks", {
-  description: "Search task instructions and notes, including completed tasks. Use search_notes=false for instructions alone. Search does not verify note integrity. Verify a match with read_attachment(attachment_id=matching_note_id). Filter direct tasks by list_id or completions by completed_since. For unknown data paths use search_prior_work. Use include_list_revision=true for batch edits. total counts all matches. Restart stale cursors.",
+  description: "Search pending and completed task instructions and notes. For removed tasks use list_attachments with the last ledger_id and item_id. Use search_notes=false for instructions alone. Search does not verify note integrity. Verify a match with read_attachment(attachment_id=matching_note_id). Filter direct tasks by list_id or completions by completed_since. For unknown data paths use search_prior_work. Use include_list_revision=true for batch edits. total counts all matches. Restart stale cursors.",
   inputSchema: z.strictObject({
     data_filter: z.strictObject({
       path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).max(MAX_JSON_DEPTH).describe("Start inside data. Use literal keys or zero-based array indices as strings."),

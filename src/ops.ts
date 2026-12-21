@@ -307,6 +307,14 @@ function existingProjectKey(db: Db, input: string): string {
   return exact ? input : projectKey(input);
 }
 
+function noLedgersForKey(key: string): LedgerError {
+  return new LedgerError(
+    `No ledgers have project_key "${key}". For linked ledgers, use find_projects, then pass its project_id to list_project_ledgers. Set include_descendants=true for child projects.`,
+    { code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh",
+      extra: { suggested_tools: ["find_ledgers", "find_projects", "list_project_ledgers"] } },
+  );
+}
+
 export function createLedger(db: Db, args: { project_key: string; repo_path: string; name: string; tags?: string[]; model?: string; bug_prefix?: string }) {
   requireRawText(args, ["project_key", "repo_path", "name", "model"]);
   const normalizedProjectKey = projectKey(args.project_key);
@@ -564,6 +572,8 @@ function requireKnownResolutions(db: Db, scope: { ledger_id?: string; project_ke
 
 // ---------- ledger_detail ----------
 
+const CLOSED_WITH_BUGS = "This ledger is closed but has actionable bugs. Check remaining_work and use reopen_ledger before ordinary writes.";
+
 export function ledgerDetail(db: Db, args: { ledger_id: string }) {
   return readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
@@ -604,12 +614,14 @@ export function ledgerDetail(db: Db, args: { ledger_id: string }) {
       WHERE l.ledger_id=? AND i.kind='task'`).get(ledger.id) as { total: number; done: number; unassigned_remaining:number };
     const taskCounts = { total: tasks.total, done: tasks.done, remaining: tasks.total - tasks.done, unassigned_remaining:tasks.unassigned_remaining };
 
-    // Surface a closure prompt when tracked bugs or tasks exist but no actionable work remains.
-    // This claims nothing about optional scan coverage.
     const pendingQueue = pendingQueueItems(db, { ledger_id: ledger.id });
-    const suggestedAction = ledger.status === "open" && (totalBugs > 0 || taskCounts.total > 0) && buckets.actionable_open === 0 && taskCounts.remaining === 0 && pendingQueue === 0
-      ? "No actionable bugs or pending tasks remain. If the audit is complete, seal it with close_ledger."
-      : null;
+    let suggestedAction = null;
+    if (ledger.status === "closed" && buckets.actionable_open > 0) {
+      suggestedAction = CLOSED_WITH_BUGS;
+    } else if (ledger.status === "open" && (totalBugs > 0 || taskCounts.total > 0)
+      && buckets.actionable_open === 0 && taskCounts.remaining === 0 && pendingQueue === 0) {
+      suggestedAction = "No actionable bugs or pending tasks remain. If the audit is complete, seal it with close_ledger.";
+    }
 
     return {
       ...ledgerRecord(ledger),
@@ -642,11 +654,13 @@ function pendingQueueItems(db: Db, scope: { ledger_id: string } | { project_key:
 export function closeLedger(db: Db, args: { ledger_id: string }) {
   return immediateTx(db, () => {
     const ledger = getLedger(db, args.ledger_id);
-    if (ledger.status === "closed") return { ledger_id: ledger.id, status: "closed", note: "already closed" };
-    requireKnownResolutions(db, { ledger_id: ledger.id });
+    if (ledger.status !== "closed") requireKnownResolutions(db, { ledger_id: ledger.id });
     const bugs = db.prepare(`SELECT COUNT(*) AS c FROM bugs
       WHERE ledger_id=? AND resolution='open' AND duplicate_of_uid IS NULL AND verdict<>'refuted'`)
       .get(ledger.id) as { c: number };
+    if (ledger.status === "closed") {
+      return { ledger_id: ledger.id, status: "closed", note: bugs.c > 0 ? CLOSED_WITH_BUGS : "already closed" };
+    }
     const tasks = db.prepare(`SELECT COUNT(*) AS c FROM list_items i JOIN lists l ON l.id=i.list_id
       WHERE l.ledger_id=? AND i.kind='task' AND i.status IS NOT 'done'`).get(ledger.id) as { c: number };
     const queued = pendingQueueItems(db, { ledger_id: ledger.id });
@@ -668,9 +682,7 @@ export function projectSummary(db: Db, args: { project_key: string }) {
     const ledgers = db.prepare(`SELECT COUNT(*) AS total,
       COALESCE(SUM(status='open'),0) AS open FROM ledgers WHERE project_key COLLATE BINARY=?`)
       .get(key) as { total: number; open: number };
-    if (ledgers.total === 0) throw new LedgerError(`No ledgers exist for project "${key}".`, {
-      code:"PROJECT_NOT_FOUND",field:"project_key",retry:"after_refresh",extra:{suggested_tools:["find_ledgers"]},
-    });
+    if (ledgers.total === 0) throw noLedgersForKey(key);
     requireKnownResolutions(db, { project_key: key });
     const bugs = db.prepare(`SELECT COUNT(*) AS c FROM bugs b JOIN ledgers l ON l.id=b.ledger_id
       WHERE l.project_key COLLATE BINARY=? AND b.resolution='open' AND b.duplicate_of_uid IS NULL AND b.verdict<>'refuted'`)
@@ -726,7 +738,7 @@ export function remainingWork(db: Db, args: {
     const key = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
     if (args.ledger_id) getLedger(db,args.ledger_id);
     else if (!(db.prepare("SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=?").get(key))) {
-      throw new LedgerError(`No ledgers exist for project "${key}".`, { code:"PROJECT_NOT_FOUND",field:"project_key",retry:"after_refresh" });
+      throw noLedgersForKey(key!);
     }
     const kind = args.kind === undefined ? undefined : parseEnum(args.kind,["bug","task"],"kind");
     if (kind !== "task") requireKnownResolutions(db, args.ledger_id === undefined ? { project_key: key } : { ledger_id: args.ledger_id });
@@ -2160,11 +2172,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
     const ledger = args.ledger_id === undefined ? undefined : getLedger(db, args.ledger_id);
     const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
     const ledgers = ledger ? [ledger] : db.prepare("SELECT id, repo_path FROM ledgers WHERE project_key COLLATE BINARY=? ORDER BY id").all(project) as Pick<LedgerRow, "id" | "repo_path">[];
-    if (ledgers.length === 0) {
-      throw new LedgerError(`No ledgers exist for project "${project}".`, {
-        code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh", extra: { suggested_tools: ["find_ledgers"] },
-      });
-    }
+    if (ledgers.length === 0) throw noLedgersForKey(project!);
     if (!ledger && args.dir !== undefined && !isAbsolute(args.dir)) {
       throw new LedgerError("dir must be an absolute path when project_key is used, because a project can span several repositories.", { code: "INVALID_PATH", field: "dir" });
     }
@@ -5091,9 +5099,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
   const selected = changeFeedSelection(db, args.ledger_ids);
   const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
   if (project !== undefined && !db.prepare("SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=? LIMIT 1").get(project)) {
-    throw new LedgerError(`No ledgers exist for project "${project}".`, {
-      code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh", extra: { suggested_tools: ["find_ledgers"] },
-    });
+    throw noLedgersForKey(project);
   }
   const scope = JSON.stringify({ ledger_ids: selected, query: query ?? null, status, tags, file: file ?? null, dir: dir ?? null,
     ...(fileExact !== undefined && fileExact !== file ? { file_exact: fileExact } : {}),

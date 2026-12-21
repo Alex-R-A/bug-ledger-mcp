@@ -408,10 +408,13 @@ function lineRangeText(lines: readonly string[], start: number, end: number): st
 
 function captureLines(file: LoadedProjectFile, start: number, end: number): CapturedLocation {
   const { path, lines } = file;
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)
-    || start < 1 || end < start || end > lines.length) {
+  const inBounds = Number.isSafeInteger(start) && start >= 1 && start <= lines.length
+    && Number.isSafeInteger(end) && end >= 1 && end <= lines.length;
+  if (!inBounds || end < start) {
     throw new LedgerError(
-      `Line range ${start}-${end} is out of bounds for "${path}", which currently has ${lines.length} lines. Re-read the file and resubmit with current line numbers.`,
+      inBounds
+        ? `end_line ${end} precedes start_line ${start} in "${path}". Set end_line at or after start_line.`
+        : `Line range ${start}-${end} is out of bounds for "${path}", which currently has ${lines.length} lines. Re-read the file and resubmit with current line numbers.`,
       {
         code: "LOCATION_RANGE_INVALID",
         field: "location",
