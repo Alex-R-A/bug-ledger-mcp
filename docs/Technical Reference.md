@@ -793,6 +793,14 @@ including when text is omitted from the result. The default is oldest first
 with text. Ledger breaks timestamp ties by append order. Keep the order and
 query unchanged when paging.
 
+By default, a matching append invalidates a note cursor. For a busy feed,
+use `snapshot:true` on every page of `list_bug_notes`, `list_ledger_notes` or
+`list_project_notes`. The original matches and `total` stay fixed. Each page
+reports `new_notes`, the count of matching appends since the first read,
+even if a writer's clock went backwards. Restart without a cursor to include
+them. Keep the same filters, order and mode. Use stable IDs to revisit notes.
+Restart on `CURSOR_STALE` if the original membership or ordering changed.
+
 ### Add context without changing completed work
 
 | Record | Add a note | Read notes | Find by note text |

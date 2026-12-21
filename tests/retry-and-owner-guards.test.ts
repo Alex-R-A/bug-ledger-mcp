@@ -518,3 +518,46 @@ describe("retry receipts and task owner guards", () => {
       expected_owner: { ledger_id: b, parent_list_id: current.entries[0].list.parent_list_id, list_revision: current.entries[0].list.revision } })).toMatchObject({ removed: true });
   });
 });
+
+describe("paging while other clients write", () => {
+  it("finishes the original notes despite matching, backdated and unrelated appends", async () => {
+    const ledger_id = await ledger("feeds"), bug_id = await report(ledger_id, "notes");
+    const { project_id } = await call<{ project_id: string }>(first, "create_project", { project_key: "feed", name: "feed", actor_id: "first" });
+    type Page = { notes: { note_id: string }[]; next_cursor: string | null; total: number; new_notes?: number };
+    for (const [name, owner, filters] of [
+      ["bug", { ledger_id, bug_id }, { max_bytes: 1024 }],
+      ["ledger", { ledger_id }, { query: "match", order: "oldest" }],
+      ["project", { project_id }, { query: "match", order: "newest" }],
+    ] as const) {
+      const append = (text: string) => call<{ note_id: string }>(second, "append_" + name + "_note", { ...owner, text, actor_id: "second" });
+      const method = "list_" + name + "_notes", args = { ...owner, ...filters, include_text: false };
+      const read = (extra: object) => call<Page>(first, method, { ...args, ...extra });
+      for (const text of ["match one", "match two", "match three"]) await append(text);
+      const original = (await read({})).notes, strict = await read({ limit: 1 });
+      const page = await read({ snapshot: true, limit: 1 });
+      expect(page).toMatchObject({ total: 3, new_notes: 0, next_cursor: expect.any(String) });
+      const seen = [...page.notes];
+      let cursor = page.next_cursor;
+      for (let i = 1; i <= 2; i++) {
+        const extra = await append("match new");
+        if (name !== "bug") await append("unrelated");
+        const db = openDb(database);
+        try {
+          db.prepare("UPDATE " + name + "_notes SET created_at=? WHERE " + (name === "bug" ? "note_id" : "id") + "=?")
+            .run("1999-01-01T00:00:00.000Z", extra.note_id);
+        } finally { db.close(); }
+        const next = await read({ snapshot: true, cursor, limit: 1 });
+        expect(next).toMatchObject({ total: 3, new_notes: i });
+        if (name === "bug") expect(Buffer.byteLength(JSON.stringify(next))).toBeLessThanOrEqual(1024);
+        seen.push(...next.notes);
+        cursor = next.next_cursor;
+      }
+      expect(cursor).toBeNull();
+      expect(seen).toEqual(original);
+      expect((await read({})).total).toBe(5);
+      expect(await error(first, method, { ...args, cursor: strict.next_cursor })).toMatchObject({ code: "CURSOR_STALE" });
+      expect(await error(first, method, { ...args, cursor: page.next_cursor })).toMatchObject({ code: "CURSOR_MISMATCH" });
+      expect(await error(first, method, { ...args, cursor: strict.next_cursor, snapshot: true })).toMatchObject({ code: "CURSOR_MISMATCH" });
+    }
+  });
+});

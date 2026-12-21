@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer } from "./compact-reads.js";
+import { noteWindow } from "./cursors.js";
 import type { Db } from "./db.js";
 import { BUG_NOTE_ID_PATTERN, bugNotFoundError, isBugReference, resolveBugSeq } from "./identity.js";
 import { getLedger } from "./ops.js";
@@ -294,6 +295,7 @@ export function readBugNote(db: Db, args: FieldContinuation & { note_id: string;
 }
 
 interface ListBugNotesArgs extends Identity {
+  snapshot?: boolean;
   limit?: number;
   cursor?: string;
   include_text?: boolean;
@@ -321,13 +323,14 @@ export function listBugNotes(db: Db, args: ListBugNotesArgs) {
     const bug = db.prepare("SELECT uid,public_id FROM bugs WHERE ledger_id=? AND seq=?").get(args.ledger_id, seq) as { uid: string; public_id: string | null } | undefined;
     if (!bug) throw bugNotFoundError(args.ledger_id, args.bug_id);
     const identity = { ledger_id: args.ledger_id, bug_id: bug.public_id ?? formatBugId(seq) };
-    const tool = "list_bug_notes", scope = compactScope(bug.uid);
+    const window = noteWindow(db, "bug_notes", args, "ledger_id=? AND bug_seq=?", [args.ledger_id, seq]);
+    const tool = "list_bug_notes", scope = compactScope(args.snapshot ? [bug.uid, window.boundary] : bug.uid);
     const start = decodeCompactCursor(args.cursor, tool, scope);
     const ids: string[] = [], hash = createHash("sha256");
     let total = 0;
-    for (const row of db.prepare(`SELECT note_id FROM bug_notes WHERE ledger_id=? AND bug_seq=?
+    for (const row of db.prepare(`SELECT note_id FROM bug_notes WHERE ${window.filter}
       ORDER BY ${CREATED_AT_INSTANT} DESC, ${CREATED_AT_FALLBACK} DESC, rowid DESC`)
-      .iterate(args.ledger_id, seq) as Iterable<{ note_id: string }>) {
+      .iterate(...window.params) as Iterable<{ note_id: string }>) {
       hash.update(row.note_id).update("\n");
       if (total >= start && ids.length < limit) ids.push(row.note_id);
       total++;
@@ -337,8 +340,8 @@ export function listBugNotes(db: Db, args: ListBugNotesArgs) {
     const notes: Array<{ note_id: string; note_index: number; actor: string; created_at: string; stored_bytes: number;
       chunk?: ReturnType<typeof noteChunk>; text_omitted?: true }> = [];
     const page = (entries = notes, terminal = false) => ({
-      ...identity, total, notes: entries, budget_scope: "result_data" as const, max_bytes: maxBytes,
-      next_cursor: !terminal && start + entries.length < total ? encodeCompactCursor(tool, scope, start + entries.length, fingerprint) : null,
+      ...identity, ...window.info, total, notes: entries, budget_scope: "result_data" as const, max_bytes: maxBytes,
+      next_cursor: !terminal && start + entries.length < total ? window.wrap(encodeCompactCursor(tool, scope, start + entries.length, fingerprint)) : null,
     });
     const bytes = makeCompactPageSizer("notes");
     const budgetError = () => new LedgerError("Increase max_bytes to fit the note metadata and any continuation.", { code: "BUDGET_TOO_SMALL", field: "max_bytes" });

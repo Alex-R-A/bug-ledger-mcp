@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Db } from "./db.js";
-import { encodeBoundedCursor, MAX_CURSOR_CHARS } from "./cursors.js";
+import { encodeBoundedCursor, MAX_CURSOR_CHARS, noteWindow } from "./cursors.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, UNKNOWN_TIMESTAMP_SORT_KEY, registerTimestampSortKey, timestampSortKey } from "./timestamps.js";
 import { registerTextContains } from "./text-search.js";
 import { assertWellFormedText, LedgerError, MAX_FIELD_CHARS, newLedgerId, normalizeEnum, nowIso } from "./util.js";
@@ -325,7 +325,7 @@ export function findProjects(db: Db, args: PageArgs & { project_key?: string; na
 }
 
 export function listProjectNotes<IncludeText extends boolean = true>(db: Db, args: PageArgs & {
-  project_id: string; note_id?: string; query?: string; order?: "oldest" | "newest"; include_text?: IncludeText;
+  project_id: string; snapshot?: boolean; note_id?: string; query?: string; order?: "oldest" | "newest"; include_text?: IncludeText;
 }) {
   const options = pageOptions(args);
   registerTimestampSortKey(db);
@@ -337,12 +337,15 @@ export function listProjectNotes<IncludeText extends boolean = true>(db: Db, arg
   if (query !== undefined) { text(query, "query"); registerTextContains(db); }
   return snapshot(db, () => {
     const project = projectRow(db, args.project_id);
-    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query]),
-      ...(newest ? [{ newest }] : []), ...(note_id === undefined ? [] : [{ note_id }])]);
-    const previous = cursor(args.cursor, scope);
     let where = "project_id=?", after = "", params: unknown[] = [project.id];
     if (note_id !== undefined) { where += " AND id=?"; params.push(note_id); }
     if (query !== undefined) { where += " AND ledger_text_contains(text,?)=1"; params.push(query); }
+    const window = noteWindow(db, "project_notes", args, where, params);
+    where = window.filter;
+    params = window.params;
+    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query]),
+      ...(newest ? [{ newest }] : []), ...(note_id === undefined ? [] : [{ note_id }]), ...(args.snapshot ? [{ snapshot: window.boundary }] : [])]);
+    const previous = cursor(args.cursor, scope);
     const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "id"];
     const order = columns.map(column => newest ? column + " DESC" : column).join(",");
     const info = fingerprint(db.prepare(`SELECT id,created_at FROM project_notes WHERE ${where} ORDER BY ${order}`).raw().iterate(...params) as Iterable<unknown[]>);
@@ -370,7 +373,7 @@ export function listProjectNotes<IncludeText extends boolean = true>(db: Db, arg
     // An accepted note can serialize past the default budget (40000 text chars
     // plus JSON escaping), so a default page always returns its first note.
     const result = page(projected, { ...options, ...info, scope, firstRecordExempt: args.max_chars === undefined }, row => JSON.stringify([row.created_at, row.note_id]));
-    const { records: notes, ...rest } = result; return { project_id: project.id, ...rest, notes };
+    const { records: notes, ...rest } = result; return { project_id: project.id, ...rest, ...window.info, next_cursor: window.wrap(rest.next_cursor), notes };
   });
 }
 

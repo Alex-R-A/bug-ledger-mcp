@@ -20,7 +20,7 @@ export function connectSqlite(path: string, options: Database.Options = {}): Db 
 }
 export const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
 
-export function unshadowedRowid(db: Db, table: "bugs" | "edit_log"): "rowid" | "_rowid_" | "oid" | undefined {
+export function unshadowedRowid(db: Db, table: "bugs" | "edit_log" | "bug_notes" | "ledger_notes" | "project_notes"): "rowid" | "_rowid_" | "oid" | undefined {
   const layout = db.prepare(`PRAGMA main.table_list(${table})`).get() as { type: string; wr: number } | undefined;
   if (layout?.type !== "table" || layout.wr !== 0) return undefined;
   const columns = new Set((db.prepare(`PRAGMA table_xinfo(${table})`).all() as { name: string }[])

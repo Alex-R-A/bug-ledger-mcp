@@ -685,6 +685,8 @@ server.registerTool("project_summary", {
 const projectRecord = z.strictObject({ project_id: z.string(), project_key: z.string(), name: z.string(), description: z.string(),
   created_by: z.string(), creator_model: z.string().nullable(), created_at: z.string(), updated_at: z.string(), revision: z.number().int().min(1) });
 const projectNoteRecord = z.strictObject({ note_id: z.string(), project_id: z.string(), actor_id: z.string(), model: z.string().nullable(), text: z.string(), created_at: z.string() });
+const noteSnapshot = z.boolean().optional().describe("Set true on every page to finish the original notes during appends. new_notes counts later matches. Restart without a cursor to include them.");
+const newNoteCount = z.number().int().min(0).optional();
 const exactNoteId = nonBlank.optional().describe("Pass note_id with its owner ID to read one note. Omit cursor. A different owner or a nonmatching query returns an empty page.");
 const projectPageInput = { limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(),
   max_chars: z.number().int().min(1).max(1048576).optional().describe("Default 40000; sum of serialized record UTF-16 lengths, excluding envelope and cursor. find_projects and list_project_ledgers return explicit identity stubs for oversized records; otherwise the next whole record must fit. BUDGET_TOO_SMALL means even the next required representation cannot fit.") };
@@ -733,11 +735,11 @@ server.registerTool("append_project_note", {
 }, args => run(() => appendProjectNote(db, args)));
 server.registerTool("list_project_notes", {
   description: "Read project notes oldest first by default. Use note_id for one note or order=newest and limit=1 for the latest note. Unknown times sort as oldest. Restart on CURSOR_STALE or CURSOR_MISMATCH. Only omitting max_chars allows the first note to exceed the budget.",
-  inputSchema: z.strictObject({ project_id: nonBlank, note_id: exactNoteId, ...projectPageInput,
+  inputSchema: z.strictObject({ project_id: nonBlank, note_id: exactNoteId, snapshot: noteSnapshot, ...projectPageInput,
     query: nonBlank.optional().describe("Case-insensitive literal substring of note text, even with include_text=false."),
     order: lenientEnum(["oldest", "newest"]).optional().describe("Default oldest. Keep order and query unchanged when paging."),
     include_text: z.boolean().optional().describe("Default true. False returns note IDs, attribution and timestamps without text.") }),
-  outputSchema: z.strictObject({ project_id: z.string(), ...projectPageOutput, notes: z.array(projectNoteRecord.partial({ text: true })) }),
+  outputSchema: z.strictObject({ project_id: z.string(), ...projectPageOutput, new_notes: newNoteCount, notes: z.array(projectNoteRecord.partial({ text: true })) }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => listProjectNotes(db, args)));
 server.registerTool("link_project_ledger", {
@@ -1054,9 +1056,9 @@ server.registerTool("list_bug_notes", {
     limit: z.number().int().min(1).max(100).optional().describe(`Up to ${DEFAULT_BUG_NOTE_LIMIT} newest notes by default, subject to max_bytes. Use 1 for the latest note.`),
     include_text: z.boolean().optional().describe("Default true. False returns metadata without reading note bodies."),
     max_chars_per_note: z.number().int().min(2).max(MAX_FIELD_CHARS).optional().describe("Default 4000. Max returned UTF-16 code units per note. Use the returned hash and next_offset with read_bug_note."),
-    max_bytes: compactBytesInput, cursor: z.string().min(1).max(512).optional().describe("Copy next_cursor from list_bug_notes to continue listing older notes.") }),
+    snapshot: noteSnapshot, max_bytes: compactBytesInput, cursor: z.string().min(1).max(512).optional().describe("Copy next_cursor from list_bug_notes to continue listing older notes.") }),
   outputSchema: z.strictObject({ ledger_id: z.string(), bug_id: z.string(), total: z.number().int().min(0),
-    notes: z.array(z.strictObject({ note_id: bugNoteId, note_index: z.number().int().min(0).describe("Zero-based index in oldest-first order for this snapshot."),
+    new_notes: newNoteCount, notes: z.array(z.strictObject({ note_id: bugNoteId, note_index: z.number().int().min(0).describe("Zero-based index in oldest-first order for this snapshot."),
       actor: z.string(), created_at: z.string(), stored_bytes: z.number().int().min(0).describe("Size of note text in the database's text encoding."),
       chunk: bugNoteChunk.optional(), text_omitted: z.literal(true).optional().describe("The first note's text did not fit the page budget. Read it by ID or increase max_bytes.") })),
     budget_scope: z.literal("result_data"), max_bytes: z.number().int().min(1), next_cursor: z.string().nullable() }),
@@ -2261,12 +2263,12 @@ server.registerTool("append_ledger_note", {
 
 server.registerTool("list_ledger_notes", {
   description: "Read ledger notes, including on closed ledgers. Use note_id for one note or query to search note text. Default oldest first. Use order=newest and limit=1 for the latest note or include_text=false for an index. limit and a soft character budget bound results. CURSOR_STALE or CURSOR_MISMATCH requires restarting for the same ledger.",
-  inputSchema: z.strictObject({ ledger_id:nonBlank,note_id:exactNoteId,cursor:cursorInput.optional(),limit:z.number().int().min(1).max(500).optional(),
+  inputSchema: z.strictObject({ ledger_id:nonBlank,note_id:exactNoteId,snapshot:noteSnapshot,cursor:cursorInput.optional(),limit:z.number().int().min(1).max(500).optional(),
     query:nonBlank.optional().describe("Case-insensitive literal substring of note text, even with include_text=false. Keep it unchanged when paging."),
     order:lenientEnum(["oldest","newest"]).optional().describe("Default oldest. Keep the same order when paging."),
     include_text:z.boolean().optional().describe("Default true. False returns note IDs, authors and timestamps without text."),
     max_chars:z.number().int().min(1).max(MAX_FIELD_CHARS).optional().describe("Default 40000; range 1..40000 UTF-16 units. Soft budget over serialized note records only. The first note may exceed it; wrappers and transport are excluded.") }),
-  outputSchema: z.strictObject({ ledger_id:z.string(),total:z.number().int().min(0),returned:z.number().int().min(0),notes:z.array(ledgerNoteOutput.partial({ text: true })),serialized_chars:z.number().int().min(0),next_cursor:z.string().nullable() }),
+  outputSchema: z.strictObject({ ledger_id:z.string(),total:z.number().int().min(0),returned:z.number().int().min(0),new_notes:newNoteCount,notes:z.array(ledgerNoteOutput.partial({ text: true })),serialized_chars:z.number().int().min(0),next_cursor:z.string().nullable() }),
   annotations: { readOnlyHint:true,openWorldHint:false },
 }, (args) => run(() => listLedgerNotes(db, args)));
 
