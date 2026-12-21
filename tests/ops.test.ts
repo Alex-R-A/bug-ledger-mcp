@@ -759,7 +759,8 @@ describe("verdict axis", () => {
     } catch (e) {
       const err = e as LedgerError;
       expect(err.code).toBe("VERDICT_ALREADY_SET");
-      expect(err.message).toBe('Verdict is already "confirmed", set by unknown at unknown. To replace a wrong verdict, use correct_bug; to record disagreement without changing it, use append_bug_note.');
+      expect(err.message).toContain('Verdict is already "confirmed", set by unknown at unknown.');
+      expect(err.message).toMatch(/correct_bug.*override_reason.*verdict, verdict_rationale and counter_evidence in changes.*append_bug_note/);
     }
   });
 
@@ -817,7 +818,9 @@ describe("resolution axis", () => {
     expect(() => closeBug(db, { ledger_id: l, bug_id: id, resolution: "open", actor_id: "f" }))
       .toThrowError(expect.objectContaining({
         code: "LEDGER_ERROR",
-        message: expect.stringContaining("close_bug does not accept resolution=open."),
+        message: expect.stringContaining("Use reopen_bug"),
+        example: { tool: "reopen_bug", ledger_id: l, bug_id: id, expected_revision: 1,
+          actor_id: "f", reason: expect.any(String) },
       }));
   });
 

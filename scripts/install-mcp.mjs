@@ -766,6 +766,15 @@ function build(server) {
   return info;
 }
 
+// A diagnostic for the other installation must not block a working release.
+function releaseLabel(server, info) {
+  const path = JSON.stringify(server);
+  try {
+    const { version, commit } = info ?? build(server);
+    return path + " (" + version + " @ " + commit + ")";
+  } catch { return path + " (build unknown)"; }
+}
+
 async function probeRelease(registered, target, info, schema, file) {
   const trial = mkdtempSync(join(file ? dirname(file) : tmpdir(), "ledger-probe-"));
   try {
@@ -809,11 +818,11 @@ async function maintenance(action, args, all, registered, shared) {
   if (action === "doctor") {
     checkDatabaseLocation(shared.server, shared.database);
     const local = join(here, "../dist/index.js");
+    const info = build(shared.server);
     if (local !== shared.server) {
-      console.error("Warning: this CLI uses " + JSON.stringify(local) + ", but clients use " + JSON.stringify(shared.server) +
+      console.error("Warning: this CLI uses " + releaseLabel(local) + ", but clients use " + releaseLabel(shared.server, info) +
         ". Verify the target before upgrade. This copy may be older.");
     }
-    const info = build(shared.server);
     const { schema, ledgers } = await verifyLedger(shared.database, false);
     const nodes = Object.fromEntries(registered.map(item => [item.harness, registeredCommand(item).node]));
     for (const node of new Set(Object.values(nodes))) {
@@ -872,6 +881,10 @@ async function maintenance(action, args, all, registered, shared) {
     return;
   }
   if (!args.length && optionalStat(join(here, "../src"))) stop("From a source checkout, select a separate built release with upgrade --server /release/dist/index.js.");
+  if (action === "upgrade") {
+    console.error("Clients use " + releaseLabel(shared.server) + ". Upgrade targets " + releaseLabel(target, info) +
+      ". This can select an older build.");
+  }
   const original = statSync(shared.database, { bigint: true });
   const { file, schema } = await verifyLedger(shared.database, true);
   await probeRelease(registered, target, info, schema, file);

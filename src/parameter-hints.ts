@@ -6,6 +6,7 @@ const ALIASES: Record<string, string[]> = {
   refs: ["references"], contents: ["content"], list_id: ["root_list_id"], per_note_chars: ["max_chars_per_note"],
   query: ["name_fragment", "title_fragment"], name_contains: ["name_fragment"], title_fragment: ["query"],
   file: ["path"], summary: ["title"],
+  verdict_rationale: ["rationale"], rationale: ["verdict_rationale"],
 };
 
 type Shape = Record<string, unknown>;

@@ -461,8 +461,10 @@ all tokens are short, in which case the whole normalized title is compared.
 `find_overlapping_bugs`, `find_similar_titles` and `find_cross_ledger_duplicates`
 return each candidate's `revision`. After reviewing the evidence, pass the
 source and target revisions to `mark_duplicate` as `expected_revision` and
-`expected_target_revision`. Cross-ledger results retain marked duplicates.
-Their `canonical_bug_ref` identifies the current root. Skip pairs that already
+`expected_target_revision`. Each revision belongs to its row's `ledger_id`
+and `bug_id`. If a match points to a different root in `canonical_ref` or
+`canonical_bug_ref`, read that root and use its own revision to target it.
+Cross-ledger results retain marked duplicates. Skip pairs that already
 share a root. If `truncated` is true, raising `limit` can show up to 500
 pairs. There is no next page. Narrow `ledger_ids` or use
 `find_similar_to_bug` to check a specific report. For same-ledger overlap
@@ -941,6 +943,9 @@ the caller's intended ledger, bug or item.
 
 ### Resolve or correct a bug
 
+`verify_bug` takes `rationale` and `counter_evidence` for a pending bug.
+Reads and corrections call that rationale `verdict_rationale`.
+
 `resolve_bug` can include a `work_patch` to set or clear `assigned_to`,
 `work_state` and `blocking_reason` in the same revision as the closure. Use
 `correct_bug` for audited exceptional corrections. Setting its verdict to
@@ -948,7 +953,7 @@ confirmed, partial or refuted requires both `verdict_rationale` and
 `counter_evidence` in the same changes object. Changing either reasoning field
 also requires supplying the verdict. Resetting to pending rejects
 those companions and clears the prior reasoning. The returned `changed` names
-logical change groups; it is not a complete list of every history field written.
+logical groups. A change to the reasoning alone can report `["verdict"]`.
 
 For exact arguments, limits and recovery instructions, have the connected LLM
 call `how_to_use_this_mcp` and consult the tool descriptions from that server.
@@ -1304,14 +1309,17 @@ database guard keeps each client's saved server path, including symlinks.
 **After the switch**, use `"$ledger" setup` with the client name to add
 another client. Use the same release for doctor and backup. Switching
 clients leaves the global `bug-ledger-mcp` command on your PATH unchanged.
-The 0.6.0 doctor warns if its server path differs from the registered one.
-Running `upgrade` from that older copy can switch all clients back. In a
+When server paths differ, the 0.6.0 `doctor` warning shows both paths and
+the available versions and commits. Compare them before switching.
+`upgrade` selects its target even if it is older. In a
 new shell, run the new release's `node_modules/.bin/bug-ledger-mcp` by
 its full path.
 
-For a standalone backup at any time, run `"$ledger" backup`. It includes
-committed writes in the write-ahead log and checks schema, integrity, foreign
-keys and ledger count. Keep verified files under `~/.ledger/backups/`.
+For a standalone backup at any time, run `"$ledger" backup`. Even after a
+client stops the server, the [write-ahead log](https://www.sqlite.org/wal.html)
+can contain committed work missing from the main file. The command includes
+those writes and checks schema, integrity, foreign keys and ledger count.
+Keep verified files under `~/.ledger/backups/`.
 Each backup and release switch retains earlier snapshots. Allow for that
 growth. The 0.6.0 CLI reports the new file's size in bytes on stderr when
 available. Actual disk usage can differ. The verified path stays on stdout.
@@ -1371,8 +1379,9 @@ for identified schemas 13 through 19. Build it and read
 a separate new path for the schema-20 database. Keep the backup and wait for
 successful verification before switching every app to the new build and
 database together. Never restore an old backup merely to install new features.
-Once new writes have reached an upgraded copy, the old database no longer
-contains all current work.
+Once new writes have reached an upgraded or restored copy, the original
+can be out of date. Keep only one copy active. If both accept writes,
+different reports can receive the same ledger and bug IDs.
 
 If the command stops before reporting success, keep the destination and
 its SQLite sidecars together. Do not activate the copy. It can already show

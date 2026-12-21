@@ -446,7 +446,7 @@ describe("edit bookkeeping", () => {
     expect(() => editBug(db, { ledger_id: l, bug_id: id, actor_id: "v" }))
       .toThrowError(expect.objectContaining({
         code: "EMPTY_PATCH",
-        message: expect.stringContaining("edit_bug requires at least one field to change."),
+        message: expect.stringContaining("Supply at least one field to change."),
       }));
     const same = editBug(db, { ledger_id: l, bug_id: id, actor_id: "v", severity: "medium" }) as { changed: string[] };
     expect(same.changed).toEqual([]);

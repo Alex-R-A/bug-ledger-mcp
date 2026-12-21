@@ -782,6 +782,10 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     ok(run(["setup", "claude"])); ok(run(["setup", "opencode"]));
     const other = copyPackage("next"), db = openDb(defaultDatabase());
     try {
+      for (const [root, commit] of [[pkg, "aa12345"], [other, "bb54321"]]) {
+        const stamp = join(root, "dist/build-info.json");
+        writeFileSync(stamp, JSON.stringify({ ...JSON.parse(readFileSync(stamp, "utf8")), commit }));
+      }
       db.exec("CREATE TABLE example(id INTEGER); INSERT INTO example VALUES(7)");
       expect(existsSync(defaultDatabase() + "-wal")).toBe(true);
       const backup = run(["backup"]);
@@ -792,15 +796,24 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
       const copy = new Database(path, { fileMustExist: true, readonly: true });
       try { expect(copy.prepare("SELECT id FROM example").pluck().get()).toBe(7); }
       finally { copy.close(); }
-      expect(ok(run(["upgrade"], { from: other }))).toContain("rollback --server '" + join(pkg, "dist/index.js") + "'");
+      const switching = run(["upgrade"], { from: other });
+      expect(ok(switching)).toContain("rollback --server '" + join(pkg, "dist/index.js") + "'");
+      expect(switching.stderr).toMatch(/Clients use .* @ aa12345.*Upgrade targets .* @ bb54321.*older build/);
       expect(opencode().command[1]).toBe(join(other, "dist/index.js"));
       expect(claude().args[0]).toBe(opencode().command[1]);
       const stale = run(["doctor"]);
       expect(JSON.parse(ok(stale)).server).toBe(join(other, "dist/index.js"));
+      expect(stale.stderr).toMatch(/this CLI uses .* @ aa12345.*clients use .* @ bb54321/);
       expect(stale.stderr).toContain("This copy may be older");
       const matching = run(["doctor"], { from: other });
       ok(matching);
       expect(matching.stderr).not.toContain("This copy may be older");
+      const localStamp = join(pkg, "dist/build-info.json"), stamp = readFileSync(localStamp);
+      rmSync(localStamp);
+      const incomplete = run(["doctor"]);
+      ok(incomplete);
+      expect(incomplete.stderr).toMatch(/build unknown.*clients use .* @ bb54321/);
+      writeFileSync(localStamp, stamp);
       db.exec("INSERT INTO example VALUES(9)");
       ok(run(["rollback", "--server", join(pkg, "dist/index.js")], { from: other }));
       expect(claude().args[0]).toBe(join(pkg, "dist/index.js"));

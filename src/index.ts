@@ -401,7 +401,7 @@ CHOOSE THE SMALLEST READ
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
 - add_bug_reference and list_bug_references handle directed bug references, even to archived targets. For undirected links use add_related_link, list_related_links and remove_related_link. Both ledgers must be open to add or remove a link.
-- hotspots ranks recorded locations by actionable count. Use rank_by=severity to find open critical bugs first, dir to drill down and depth to compare sibling directories. actionable_only=false counts every report, even duplicates and refutations. Follow next_cursor for more places.
+- hotspots requires group_by=file or group_by=dir and either ledger_id or project_key. It ranks by actionable count. Use rank_by=severity for critical bugs first, dir to drill down and depth to compare sibling directories. actionable_only=false counts even duplicates and refutations. Follow next_cursor for more places.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
@@ -422,18 +422,18 @@ REPORT, REVIEW AND RESOLVE
 - A location is {path,start_line,end_line?} or {path,snippet}. Paths may be absolute or repository-relative, must resolve inside the physical repository, and lines are inclusive and 1-based. Omitted end_line selects one line.
 - Prefer exact unique snippets; a single-line whitespace-normalized fallback is supported. Missing/ambiguous matches return candidate_lines for re-anchoring. The report response echoes resolved locations, avoiding an extra detail read.
 - For a pending report, omit verdict, verdict_rationale and counter_evidence. To record an initial verdict, supply all three together; supplying any one requires the other two. Put concerns about an unreviewed finding in evidence or false_positive_risk instead. An initial verdict records the reporter as verifier, which is self-verification, not independent review.
-- verify_bug records confirmed, partial or refuted on a pending report. It does not rerun or prove the finding. To replace a verdict that is already confirmed, partial or refuted, use correct_bug with changes.verdict. Severity and categories stay as reported unless you supply new ones.
+- verify_bug records confirmed, partial or refuted on a pending report. Pass rationale and counter_evidence. The saved rationale is verdict_rationale. Verification does not rerun the finding. Severity and categories stay as reported unless supplied. Use correct_bug to replace a verdict.
 - mark_duplicate records that bug_id is a repeat of the bug in canonical_bug_ref={ledger_id,bug_id}, which may be in another ledger. To close the problem later, resolve the canonical bug; the duplicate needs no closing. Supply expected_revision for the source and expected_target_revision for the selected target. The source ledger must be open; the target may be closed. Resolution stays unchanged; force cannot bypass cycles. Review candidate evidence first: overlapping lines or similar titles do not establish equivalence.
 - Full duplicate_of and summary canonical_bug_ref identify the current terminal root with both ledger_id and bug_id. Equal local IDs in different ledgers identify different reports. Repeating an assertion with the same terminal root is a no-op that preserves the original direct target and its history.
 - Check actionable in search results or queue bug references before assigning work. If a bug is marked duplicate, work on the bug its canonical reference names. self_verified=true means the reporter and verifier labels match. Neither value proves whether another reviewer checked the report.
 - find_overlapping_bugs and find_similar_titles always exclude already-marked duplicates. actionable_only=false adds refuted/resolved candidates but does not remove that exclusion. A connected overlap cluster need not overlap pairwise; its title_similarity is the maximum pairwise score.
-- Cross-ledger candidates include both addresses and, by default, resolved reports. mark_duplicate records equivalence across ledgers; related links record a broader association.
+- Cross-ledger candidates include both addresses and, by default, resolved reports. Each revision belongs to its row's ledger_id and bug_id. To target a different canonical root, read that root and use its own revision. Related links record a broader association.
 - find_similar_to_bug includes duplicate-classified and, by default, resolved candidates, excluding only the seed itself. threshold defaults to 0.5, limit to 25, and canonical_ref identifies the qualified terminal duplicate root. Scores suggest review, not equivalence.
 
 - resolve_bug closes confirmed or partial bugs that are not marked duplicate; a pending bug needs verify_bug first. In Git, commit_hash accepts HEAD or a hexadecimal commit ID and stores the full ID. For external references use verify_commit=false. fixed accepts optional commit_hash. already_fixed accepts optional commit_hash and resolution_reason. wont_fix requires resolution_reason and rejects commit_hash. Optional work_patch changes assigned_to, work_state or blocking_reason atomically under the same expected_revision and one revision increment; null clears and omitted fields remain.
 - reopen_bug returns a resolved bug to open, keeping its verdict and history and clearing its resolution. Supply a reason. The ledger must be open; if it is closed, call reopen_ledger first.
 - correct_bug patches existing fields, including title, evidence and bug tags, with expected_revision and override_reason. Supplied arrays replace sets; [] clears tags; permitted null values clear fields. Use dedicated lifecycle tools for ordinary transitions and notes for additive evidence.
-- correct_bug non-pending verdicts require verdict_rationale and counter_evidence in the same call. Resetting to pending forbids both and clears prior reasoning. The response's changed array names the fields that were changed.
+- For a non-pending verdict, put verdict, verdict_rationale and counter_evidence together in correct_bug changes. Resetting to pending forbids both reasoning fields and clears prior reasoning. The changed array lists groups. "verdict" can mean only the reasoning changed.
 - For correct_bug, changes.duplicate_of is a qualified target or null. Supply expected_target_revision only when setting a target. Neither correct_bug nor mark_duplicate detects new notes or attachments through revision checks. Review both reports before linking them.
 - set_bug_work records advisory assignment, work_state or blocking_reason without changing verdict/resolution. Omitted fields are preserved; null clears them. Assignment is only a label: any agent can still do the work. To give work to exactly one agent, use a queue and take_queue_item.
 - close_ledger refuses while actionable bugs, pending tasks or unfinished queue entries remain, then rejects writes such as new bugs, notes, tasks and resolutions. Files not yet scanned do not block closure; parked queue entries do. reopen_ledger allows writes again; its resolved bugs and finished tasks stay as they are.
@@ -1125,7 +1125,7 @@ const verifyInput = z.strictObject({
   expected_revision: expectedRevision,
   actor_id: actor,
   verdict: lenientEnum(["confirmed", "partial", "refuted"]),
-  rationale: inputText.describe("Why this verdict holds."),
+  rationale: inputText.describe("Why this verdict holds. Saved as verdict_rationale, the name used in correct_bug changes."),
   counter_evidence: inputText.describe("What was checked that could have refuted this verdict; name the strongest case against it."),
   severity: severity.optional().describe("Optional; provide only to adjust the reporter's severity (the original is kept as original_severity). Omit to leave it unchanged."),
   categories: z.array(category).min(1).optional().describe("Optional; provide only to correct the reporter's categories. Omit to leave them unchanged."),
@@ -1147,7 +1147,7 @@ server.registerTool("mark_duplicate", {
     bug_id: bugId,
     canonical_bug_ref: qualifiedBugInput.describe("Explicit target ledger and complete bug ID. The stored assertion retains this selected target; if that bug is itself a duplicate, reads show the bug at the end of the chain."),
     expected_revision: expectedRevision,
-    expected_target_revision: expectedRevision.describe("Revision of the selected canonical_bug_ref. A different revision rejects the call. Notes and attachments leave it unchanged."),
+    expected_target_revision: expectedRevision.describe("Use the revision you reviewed for the exact ledger_id and bug_id in canonical_bug_ref. If the search match points to a different root, read that root before targeting it. Notes and attachments leave revisions unchanged."),
     actor_id: actor,
   }),
   outputSchema: mutationStatus.extend({ canonical_bug_ref: qualifiedBugOutput }),
@@ -1164,7 +1164,7 @@ const resolveInput = z.strictObject({
   bug_id: bugId,
   expected_revision: expectedRevision,
   actor_id: actor,
-  resolution: lenientEnum(["fixed", "already_fixed", "wont_fix"]),
+  resolution: lenientEnum(["fixed", "already_fixed", "wont_fix"]).describe("To return a resolved bug to open, use reopen_bug."),
   commit_hash: nonBlank.optional().describe("Accepted for fixed and already_fixed. In Git, HEAD or an unambiguous hex ID is stored as the full commit ID. Rejected for wont_fix."),
   verify_commit: verifyCommit,
   resolution_reason: nonBlank.optional().describe("Required for wont_fix, optional for already_fixed, rejected for fixed."),
@@ -1247,7 +1247,7 @@ server.registerTool("correct_bug", {
     ledger_id: nonBlank,
     bug_id: bugId,
     expected_revision: expectedRevision,
-    expected_target_revision: expectedRevision.optional().describe("Required only when changes.duplicate_of is a qualified target. Omit when clearing duplicate status or changing other fields."),
+    expected_target_revision: expectedRevision.optional().describe("When setting changes.duplicate_of, use the revision reviewed for that exact ledger_id and bug_id. Omit when clearing duplicate status or changing other fields."),
     actor_id: actor,
     verify_commit: verifyCommit,
     override_reason: nonBlank.describe("Why this audited correction is justified, including when editing report text or tags."),
@@ -1260,7 +1260,7 @@ server.registerTool("correct_bug", {
       ctx.addIssue({ code: "custom", path: ["expected_target_revision"], message: "expected_target_revision is required only when setting a duplicate target." });
     }
   }),
-  outputSchema: mutationStatus.extend({ changed: z.array(z.string()).describe("Changed logical field groups, not a raw storage-column diff. Empty when the supplied values produce no change."),
+  outputSchema: mutationStatus.extend({ changed: z.array(z.string()).describe("Changed logical field groups. The verdict group includes edits to reasoning alone. Empty for a no-op."),
     reopen_ledger_required: z.literal(true).optional().describe("The corrected bug is actionable in a closed ledger. Use reopen_ledger before ordinary writes."),
     suggested_tools: z.tuple([z.literal("reopen_ledger")]).optional(),
   }),
@@ -1299,7 +1299,7 @@ const hotspotEntry = z.strictObject({
   ledgers: placeCount.describe("Ledgers with a report here."),
 });
 server.registerTool("hotspots", {
-  description: "Rank recorded files or directories by actionable bug count. Use rank_by=severity to prioritize urgent open bugs. Count each report once per place. Choose ledger_id or project_key. Paths can be historical. Check scan coverage with list_files.",
+  description: "Rank by actionable bug count. Supply group_by=file or group_by=dir and either ledger_id or project_key. Each report counts once per place. Use rank_by=severity for urgent open bugs first. Paths can be historical. Check scan coverage with list_files.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
@@ -2075,7 +2075,8 @@ server.registerTool("search_bugs", {
 const discoveryLedgerSelection = z.array(nonBlank).min(1).max(500).describe("Exactly these candidate ledgers. No implicit global search.");
 const similarMatch = z.strictObject({
   ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1), score: z.number().min(0).max(1),
-  canonical_ref: qualifiedBugOutput, truncated: z.literal(true).optional(), title: z.string().optional(),
+  canonical_ref: qualifiedBugOutput.describe("Current root. The match revision belongs to the matched bug. Read a different root separately before targeting it."),
+  truncated: z.literal(true).optional(), title: z.string().optional(),
   severity: outputSeverity.optional(), verdict: outputVerdict.optional(), resolution: outputResolution.optional(), duplicate_of: qualifiedBugOutput.nullable().optional(),
   why: z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("title_token_jaccard"), overlap_tokens: z.array(z.string()).describe("NFC-normalized lowercase overlapping tokens of at least three UTF-16 units. If a title has none, its complete trimmed normalized title is one fallback token.") }),
@@ -2150,10 +2151,10 @@ server.registerTool("search_attachments", {
 
 const crossLedgerBug = z.strictObject({
   ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1), title: z.string(), resolution: outputResolution,
-  canonical_bug_ref: qualifiedBugOutput.optional().describe("Present on a marked duplicate. Points to the current root, even outside the selection."),
+  canonical_bug_ref: qualifiedBugOutput.optional().describe("Current root of a marked duplicate, possibly outside the selection. Read it separately for its revision."),
 });
 server.registerTool("find_cross_ledger_duplicates", {
-  description: "Compare bugs across ledgers by location overlap or title similarity. Both sides include ledger and bug IDs. Marked duplicates stay eligible. If truncated, narrow ledger_ids or review a specific bug with find_similar_to_bug.",
+  description: "Compare bugs across ledgers by location overlap or title similarity. Marked duplicates stay eligible. Each revision belongs to that side's ledger_id and bug_id. If truncated, narrow ledger_ids or review one bug with find_similar_to_bug.",
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection, mode: lenientEnum(["location", "title"]).optional().describe("Default location: overlap in the same absolute file. title compares title-token sets."),
     include_resolved: z.boolean().optional().describe("Default true. False excludes resolved bugs, but unresolved refuted findings and duplicates remain eligible."),

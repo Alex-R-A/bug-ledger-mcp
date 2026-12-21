@@ -1435,6 +1435,9 @@ describe("MCP input strictness", () => {
     const verifySchema = tools.result.tools.find((tool: { name: string }) => tool.name === "verify_bug").inputSchema;
     expect(verifySchema.additionalProperties).toBe(false);
     expect(verifySchema.properties.verdict.enum).toEqual(["confirmed", "partial", "refuted"]);
+    expect(verifySchema.properties.rationale.description).toContain("verdict_rationale");
+    const targetSchema = tools.result.tools.find((tool: { name: string }) => tool.name === "mark_duplicate").inputSchema;
+    expect(targetSchema.properties.expected_target_revision.description).toMatch(/exact ledger_id and bug_id.*read that root/);
 
     const created = await rpc("tools/call", {
       name: "create_ledger",
@@ -1486,6 +1489,27 @@ describe("MCP input strictness", () => {
     });
     expect(edited.result.isError).toBe(true);
     expect(expectTextError(edited)).toMatch(/invalid|unrecognized/i);
+
+    const ref = { ledger_id: ledgerId, bug_id: bugId, actor_id: "v" };
+    const verdict = { verdict: "confirmed", counter_evidence: "checked the alternate path" };
+    expect(expectTextError(await rpc("tools/call", {
+      name: "verify_bug", arguments: { ...ref, expected_revision: 1, ...verdict, verdict_rationale: "reproduced" },
+    }))).toContain("use rationale.");
+    const verified = expectStructuredSuccess(await rpc("tools/call", {
+      name: "verify_bug", arguments: { ...ref, expected_revision: 1, ...verdict, rationale: "reproduced" },
+    }));
+    const correction = { ...ref, expected_revision: verified.revision, override_reason: "clarify the reasoning" };
+    expect(expectTextError(await rpc("tools/call", {
+      name: "correct_bug", arguments: { ...correction, changes: { ...verdict, rationale: "reproduced twice" } },
+    }))).toContain("use verdict_rationale.");
+    const corrected = expectStructuredSuccess(await rpc("tools/call", {
+      name: "correct_bug", arguments: { ...correction, changes: { ...verdict, verdict_rationale: "reproduced twice" } },
+    }));
+    expect(corrected.changed).toEqual(["verdict"]);
+    const read = expectStructuredSuccess(await rpc("tools/call", {
+      name: "get_bugs", arguments: { ledger_id: ledgerId, bug_ids: [bugId] },
+    }));
+    expect(read.bugs[0]).toMatchObject({ verdict: "confirmed", verdict_rationale: "reproduced twice" });
   });
 
   it("returns stable structured errors for stale revisions", async () => {

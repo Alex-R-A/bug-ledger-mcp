@@ -1871,7 +1871,7 @@ function applyVerdictEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, ar
   if (bug.verdict !== "pending") {
     if (!args.force) {
       throw new LedgerError(
-        `Verdict is already "${bug.verdict}", set by ${bug.verifier_actor ?? "unknown"} at ${bug.verified_at ?? "unknown"}. To replace a wrong verdict, use correct_bug; to record disagreement without changing it, use append_bug_note.`,
+        `Verdict is already "${bug.verdict}", set by ${bug.verifier_actor ?? "unknown"} at ${bug.verified_at ?? "unknown"}. To replace it, use correct_bug with override_reason and put verdict, verdict_rationale and counter_evidence in changes. For disagreement alone, use append_bug_note.`,
         {
           code: "VERDICT_ALREADY_SET",
           retry: "manual_decision",
@@ -1942,11 +1942,11 @@ function applyResolutionEdit(db: Db, ledgerId: string, seq: number, bug: BugRow,
   if (args.resolution === undefined) return [];
   const resolution = parseEnum(args.resolution, RESOLUTIONS, "resolution");
   guard(
-    "Patching the resolution axis through edit_bug requires force plus reason. Normal resolution writes go through close_bug; edit-force is the correction path (including reopen: resolution=open).",
+    "A direct resolution edit requires force plus reason. Use resolve_bug to close a verified bug or reopen_bug to reopen it.",
     args,
   );
   if (resolution === "wont_fix" && !(bug.resolution_reason ?? "").trim()) {
-    throw new LedgerError("wont_fix requires resolution_reason. Supply it through closeBug or correctBug instead.", {
+    throw new LedgerError("wont_fix requires resolution_reason. Supply it through resolve_bug or correct_bug.", {
       example: { resolution: "wont_fix", resolution_reason: "intended behavior per product decision" },
     });
   }
@@ -2056,7 +2056,7 @@ export function editBug(db: Db, args: EditBugArgs) {
     });
   }
   if (!mutationFields.some((field) => args[field] !== undefined)) {
-    throw new LedgerError("edit_bug requires at least one field to change.", {
+    throw new LedgerError("Supply at least one field to change.", {
       code: "EMPTY_PATCH",
     });
   }
@@ -2111,8 +2111,9 @@ export function closeBug(db: Db, args: CloseBugArgs) {
 
     if (r === "open") {
       throw new LedgerError(
-        "close_bug does not accept resolution=open. The reopen contract is edit_bug(resolution=open, force=true, reason=...).",
-        { example: { tool: "edit_bug", resolution: "open", force: true, reason: "fix verified still broken" } },
+        "resolve_bug does not accept resolution=open. Use reopen_bug with the reviewed revision and a reason.",
+        { example: { tool: "reopen_bug", ledger_id: ledger.id, bug_id: publicBugId(db, ledger.id, seq),
+          expected_revision: bug.revision, actor_id: args.actor_id, reason: "fix verified still broken" } },
       );
     }
     if (r === "wont_fix" && args.commit_hash != null) {
