@@ -90,8 +90,10 @@ while agents are investigating it.
 - **See where bugs cluster.** `hotspots` ranks recorded files or directories
   by actionable bug count. Use `dir` and `depth` to compare sibling directories.
   Set `include_additional:true` to include secondary locations. Each report
-  counts once per place. Paths can outlive files. Use `list_files` for scan
-  coverage. An absent directory may never have been scanned.
+  counts once per place. Paths can outlive files. A recorded directory
+  takes precedence over its current symlink target. Other existing aliases
+  resolve to their target. Use `list_files` for scan coverage. An absent
+  directory may never have been scanned.
 - **Choose what to fix first.** Set `rank_by:"severity"` to compare open
   critical counts first, then high, medium, low and informational. Count breaks
   ties. This adds `open_severity` and `open_verdicts` (confirmed, partial and
@@ -167,7 +169,9 @@ entry is taken next, not the order workers finish. Unfinished queue entries
 also prevent closing their owning ledger.
 
 Use a new request ID for each `enqueue_queue_item` or `take_queue_item`.
-Reuse the ID and arguments to recover an uncertain response. Only
+Reuse the ID and arguments to recover an uncertain response. A single or
+batch enqueue returns the current `queue_revision`, even on a retry. Pass
+it as `expected_queue_revision` to park a newly added entry. Only
 `claim.state="reserved"` grants work. Even an empty take has a recorded
 outcome, so polling again requires a new ID. Use the reservation token to
 `finish_queue_item` or `release_queue_item`. Finished entries and reservation
@@ -291,8 +295,13 @@ Summaries, actionable bug lists and closure check duplicate chains across
 ledgers. A cycle or missing target returns `DUPLICATE_GRAPH_INVALID` and
 blocks closure.
 
-The default `search_bugs` summary shows whether a report is actionable and
-whether the verifier and reporter labels match. Follow a duplicate's
+Both `search_bugs` views return `revision`. Pass it as `expected_revision`
+to `set_bug_work` to assign a finding directly from search. If the revision
+changed, refresh and reassess before retrying. Notes and attachments do not
+advance the revision.
+
+The default summary shows whether a report is actionable and whether
+the verifier and reporter labels match. Follow a duplicate's
 canonical link for any remaining bug work. Queue entries have their own
 work state. `remaining_work` and
 `ledger_summary` separately count unfinished queue entries that block sealing.
@@ -300,10 +309,12 @@ Use `remaining_work` with `assigned_to:null` to find unassigned bugs and
 pending tasks. Omit the filter to see all assignees. The separate queue count
 always covers the whole ledger or project.
 
-Unassigned bugs can be blocked or already in progress. To check before
-taking work, use `search_bugs` with the same scope (`ledger_ids` or
-`project_key`), `assigned_to:null`, `actionable_only:true` and
-`fields:["title","work_state","blocking_reason"]`. These labels are advisory.
+Unassigned bugs can be blocked or already in progress. Each bug in
+`remaining_work` has two flags. `has_work_state` means a work label is set.
+`has_blocker` means a blocking reason is recorded. If either is true,
+use `search_bugs` with `ledger_ids:[ledger_id]`, `bug_id` set to the
+record's `record_id` and `fields:["work_state","blocking_reason"]` to
+check before taking work. These labels are advisory.
 
 To monitor changes, take a cursor from `summarize_ledgers` and poll
 `list_bug_changes`. Its `triage_changes` stream shows duplicate and refutation
@@ -410,6 +421,13 @@ worktrees, try `find_cross_ledger_duplicates` with `mode:"title"`.
 Its `min_similarity` defaults to 0.6. Set it to 0.5 to match the default
 `threshold` of `find_similar_to_bug`. Both compare title tokens and can
 miss differently worded reports.
+
+`find_overlapping_bugs`, `find_similar_titles` and `find_cross_ledger_duplicates`
+return each candidate's `revision`. After reviewing the evidence, pass the
+source and target revisions to `mark_duplicate` as `expected_revision` and
+`expected_target_revision`. Cross-ledger results retain marked duplicates.
+Their `canonical_bug_ref` identifies the current root. Skip pairs that already
+share a root.
 
 Before reviewing a bug, request `fields=["evidence_counts"]` in either compact
 reader. Save the returned `revision` and `evidence_counts` (notes and attachments)
@@ -539,7 +557,8 @@ and arguments returns the saved result without reading the files again.
 
 Scan counts cover the paths already added to the ledger. Zero remaining
 can miss new files. After Git additions or renames, repeat `add_files` with
-`all_tracked:true` and the same directory scope. Check `rejected` and
+`all_tracked:true` and the same directory scope. Directory aliases must
+resolve inside the repository. Check `rejected` and
 `rejected_total`. New paths start pending. Old paths keep their history
 even if they no longer exist.
 
@@ -590,7 +609,8 @@ without questions is one literal phrase. With questions, only those terms
 and explicit IDs in the draft guide the search. Use either draft or seed.
 Add `paths` for exact case-sensitive filenames or paths, `tags` for
 normalized labels, or `references` for known qualified records and their
-mentions. Each adds leads independently. A shared filename does not
+mentions. Each adds leads independently. Use the recorded path or a
+filename because this search does not resolve symlinks. A shared filename does not
 establish an edit conflict. A bare legacy bug number in prose is ambiguous.
 
 The search covers task instructions, current resolutions, bug prose,
@@ -650,7 +670,9 @@ and unverified coordinates without opening the source, hashing it or storing an
 excerpt. Use `search_bugs` with `bug_id` to find exact current addresses across
 ledgers, including every match for a repeated legacy ID.
 
-`list_bug_notes` reads the latest few notes directly. Set `include_text:false`
+`list_bug_notes` returns up to 20 notes by default, newest first, within
+the 16 KiB default response budget. Use `limit:1` for only the latest
+note or `include_text:false`
 for an index of IDs, authors, times and sizes. Use `read_bug_note` with the
 returned ID for bounded text, or use `["notes","0","text"]` to select the first
 note by its current position. New `append_bug_note` calls return a stable ID
@@ -661,7 +683,8 @@ For the latest ledger handoff, call `list_ledger_notes` with `order:"newest"`
 and `limit:1`. Use `include_text:false` for IDs, authors and timestamps only.
 Use `query` to find a case-insensitive literal substring in ledger note text,
 including when text is omitted from the result. The default is oldest first
-with text. Keep the order and query unchanged when paging.
+with text. Ledger breaks timestamp ties by append order. Keep the order and
+query unchanged when paging.
 
 ### Add context without changing completed work
 
@@ -1255,8 +1278,10 @@ For `add_list_item`, pair `request_id` with `expected_ledger_id` for both tasks
 and nested lists. Reuse the original arguments and actor after a lost reply.
 A replay returns the original IDs even if the list moved. A fresh insert with
 the wrong ledger fails with `LIST_MOVED`. To reject intervening edits too,
-pass `list.revision` from `list_items` as `expected_list_revision`. Both guards
-also work without a retry key. An unkeyed repeat creates another item.
+pass `list.revision` from `list_items` as `expected_list_revision`. Use the
+returned `list_revision` for the next guarded insert. A replay returns the
+revision at insertion. Keyed inserts without a revision guard omit it.
+Both guards also work without a retry key. An unkeyed repeat creates another item.
 
 For task removal, completion, reopening and assignment, use the optional
 ownership and list-revision guards described by the tools. Read the owner and

@@ -96,6 +96,58 @@ async function stageFileAttachment(evidence: Buffer) {
 }
 
 describe("customer workflow features through the compiled MCP SDK", () => {
+  it("finds a tag by its original spelling when lowercasing enables Unicode composition", async () => {
+    const input = "J\u030c", composed = "\u01f0", tags = [input];
+    const { ledger_id } = await call<{ ledger_id: string }>("create_ledger", { project_key: "tag-check", repo_path: repo, name: "Tagged", tags });
+    const { list_id } = await call<{ list_id: string }>("create_list", { ledger_id, actor_id: actor, name: "Tagged" });
+    const task = { list_id, actor_id: actor, content: "Check tag", tags, expected_ledger_id: ledger_id, request_id: "tagged" };
+    const saved = await call("add_list_item", task);
+    await report("Tagged finding", { ledger_id, tags });
+    const scope = { ledger_ids: [ledger_id] };
+    expect(await call("find_ledgers", { tags })).toMatchObject({ total: 1, ledgers: [{ ledger_id, tags: [composed] }] });
+    // A previous writer stored the lowercase letter and combining mark separately.
+    const original = JSON.stringify(["j\u030c"]);
+    db.prepare("UPDATE bugs SET tags=? WHERE ledger_id=?").run(original, ledger_id);
+    for (const tag of [input, composed]) {
+      const filter = { ...scope, tags: [tag] };
+      expect(await call("list_bugs", { ledger_id, tag })).toMatchObject({ total: 1 });
+      expect(await call("search_bugs", filter)).toMatchObject({ total: 1 });
+      expect(await call("search_tasks", filter)).toMatchObject({ total: 1 });
+      expect(await call("search_prior_work", filter)).toMatchObject({ total: 2 });
+    }
+    expect(await call("tag_cloud", scope)).toMatchObject({ total_tags: 1, tags: [{ tag: composed, total: 2 }] });
+    expect(await call("add_list_item", task)).toEqual(saved);
+    expect(db.prepare("SELECT tags FROM bugs WHERE ledger_id=?").pluck().get(ledger_id)).toBe(original);
+  });
+
+  it("identifies a list and its owning ledger when their IDs are swapped", async () => {
+    const { list_id } = await call("create_list", { ledger_id: ledger, name: "Plan", actor_id: actor });
+    await failure("ledger_summary", { ledger_id: list_id }, "LEDGER_NOT_FOUND", { field: "ledger_id", current_ledger_id: ledger,
+      error: expect.stringContaining("list_id") });
+    await failure("list_items", { list_id: ledger }, "LIST_NOT_FOUND", { field: "list_id", suggested_tools: ["list_lists"],
+      error: expect.stringContaining("ledger_id") });
+  });
+
+  it("chains guarded inserts without changing the stored reply or refreshing it on replay", async () => {
+    const { list_id } = await call("create_list", { ledger_id: ledger, name: "Plan", actor_id: actor });
+    const task = { list_id, actor_id: actor, content: "First" };
+    const first = await call("add_list_item", task);
+    expect(first.list_revision).toBe(2);
+    const guarded = { ...task, content: "Second", expected_list_revision: first.list_revision, expected_ledger_id: ledger, request_id: "one" };
+    const second = await call("add_list_item", guarded);
+    expect(second.list_revision).toBe(3);
+    const saved = db.prepare("SELECT result_json FROM operation_receipts WHERE operation='add_list_item'").pluck().get() as string;
+    expect(JSON.parse(saved)).toEqual({ item_id: second.item_id, child_list_id: null });
+    const next = { ...task, content: "Third", expected_list_revision: second.list_revision };
+    expect(await call("add_list_item", next)).toMatchObject({ list_revision: 4 });
+    expect(await call("add_list_item", guarded)).toEqual(second);
+    await failure("add_list_item", next, "REVISION_CONFLICT", { current_revision: 4 });
+    const noGuard = { ...task, content: "Last", expected_ledger_id: ledger, request_id: "two" };
+    const last = await call("add_list_item", noGuard);
+    expect(last).not.toHaveProperty("list_revision");
+    expect(await call("add_list_item", noGuard)).toEqual(last);
+  });
+
   it("recovers only the matching root list after an uncertain creation", async () => {
     const args = { ledger_id: ledger, name: "plan", actor_id: actor };
     const other = await call<{ ledger_id: string }>("create_ledger", { project_key: "customer-sdk", repo_path: repo, name: "other plan" });
@@ -268,6 +320,42 @@ describe("customer workflow features through the compiled MCP SDK", () => {
       .toEqual({ revision: 2, verdict: "refuted", work_state: null });
   });
 
+  it("distinguishes work labels and blockers on unassigned bugs without copying the text into work pages", async () => {
+    const one = await report("Has a state"), two = await report("Has a reason"), three = await report("Unmarked");
+    const edit = { actor_id: actor, expected_revision: 1 };
+    await call("set_bug_work", { ...edit, ...address(one), work_state: "waiting" });
+    await call("set_bug_work", { ...edit, ...address(two), blocking_reason: "x".repeat(40_000) });
+    const { list_id } = await call("create_list", { ledger_id: ledger, actor_id: actor, name: "tasks" });
+    await call("add_list_item", { list_id, actor_id: actor, content: "Review" });
+    for (const scope of [{ ledger_id: ledger }, { project_key: "customer-sdk", max_bytes: 4096 }]) {
+      const page = await call<{ records: Record<string, unknown>[] }>("remaining_work", { ...scope, assigned_to: null });
+      expect(page.records).toMatchObject([
+        { record_id: one.bug_id, revision: 2, has_work_state: true, has_blocker: false },
+        { record_id: two.bug_id, revision: 2, has_work_state: false, has_blocker: true },
+        { record_id: three.bug_id, has_work_state: false, has_blocker: false },
+        { kind: "task" },
+      ]);
+      expect(page.records[3]).not.toHaveProperty("has_blocker");
+      expect(page.records[3]).not.toHaveProperty("has_work_state");
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(4096);
+    }
+  });
+
+  it("uses a search summary for a guarded edit and rejects a stale assignment", async () => {
+    const bug = await report("Claim this work");
+    const filter = { ledger_ids: [ledger], bug_id: bug.bug_id };
+    const [hit] = (await call<Search>("search_bugs", filter)).bugs;
+    expect(hit).toMatchObject({ ...address(bug), revision: bug.revision });
+    const edit = { ...address(hit), actor_id: actor, expected_revision: hit.revision };
+    await call("set_bug_work", { ...edit, assigned_to: "owner" });
+    await failure("set_bug_work", { ...edit, assigned_to: "other" }, "REVISION_CONFLICT");
+    for (const view of ["summary", "compact"]) {
+      expect(await call("search_bugs", { ...filter, view })).toMatchObject({ bugs: [{ ...address(bug), revision: 2 }] });
+    }
+    db.prepare("UPDATE bugs SET revision=0 WHERE ledger_id=?").run(ledger);
+    await failure("search_bugs", filter, "INVALID_STORED_DATA", { field: "revision", ...address(bug) });
+  });
+
   it("identifies a malformed note that prevents complete cross-ledger text search", async () => {
     const healthy = await report("amberneedle fixture");
     const valid = await report("Valid note fixture");
@@ -327,6 +415,38 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     await failure("add_attachment", { ...address(current), actor_id: actor, name: "sealed", content: "none" }, "LEDGER_CLOSED");
     await failure("move_bug", { ...address(current), target_ledger_id: destination.ledger_id,
       expected_revision: checked.revision, actor_id: actor }, "LEDGER_CLOSED");
+  });
+
+  it("resolves directory aliases for heat maps and Git scans while retaining historical locations", async () => {
+    const nested = join(repo, "nested"), alias = join(work, "workspace"), other = join(repo, "other");
+    symlinkSync(repo, alias);
+    symlinkSync(nested, join(repo, "shortcut"));
+    mkdirSync(other);
+    writeFileSync(join(other, "new.ts"), "other file\n");
+    for (const args of [["init", "-q"], ["add", "app.ts", "nested", "other"]]) {
+      expect(spawnSync("git", args, { cwd: repo }).status).toBe(0);
+    }
+    await report("Original", { location: { path: "nested/added.ts", start_line: 1 } });
+    await report("Other", { location: { path: "other/new.ts", start_line: 1 } });
+    const scan = { ledger_id: ledger, actor_id: actor, all_tracked: true };
+    for (const dir of [join(alias, "nested"), "shortcut"]) {
+      const scope = { ledger_id: ledger, dir };
+      expect(await call("hotspots", { ...scope, group_by: "file" })).toMatchObject({ total_entries: 1, top: [{ file: "nested/added.ts" }] });
+      expect(await call("hotspots", { ...scope, group_by: "dir" })).toMatchObject({ total_entries: 1, top: [{ dir: "nested" }] });
+      expect(await call("add_files", { ...scan, dir })).toMatchObject({ remaining: 1, rejected: [] });
+    }
+    expect(await call("hotspots", { project_key: "customer-sdk", dir: join(alias, "nested"), group_by: "dir" }))
+      .toMatchObject({ total_entries: 1, top: [{ dir: nested }] });
+    expect(await call("hotspots", { ledger_id: ledger, dir: "nested/added.ts", group_by: "dir" }))
+      .toMatchObject({ total_entries: 0, top: [] });
+    expect(await call("list_files", { ledger_id: ledger })).toMatchObject({ files: [{ path: "nested/added.ts" }] });
+    symlinkSync(work, join(repo, "outside"));
+    await failure("add_files", { ...scan, dir: "outside" }, "LOCATION_OUTSIDE_PROJECT", { field: "dir" });
+    renameSync(nested, join(repo, "former"));
+    const history = { ledger_id: ledger, dir: "nested", group_by: "file" };
+    expect(await call("hotspots", history)).toMatchObject({ top: [{ file: "nested/added.ts" }] });
+    symlinkSync(other, nested);
+    expect(await call("hotspots", history)).toMatchObject({ total_entries: 1, top: [{ file: "nested/added.ts" }] });
   });
 
   it("keeps recorded file identities after a symlink replacement or missing aliased leaf", async () => {
@@ -433,6 +553,25 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const pending = await report("Ordinary pending report");
     await failure("resolve_bug", { ...address(pending), expected_revision: pending.revision, actor_id: actor, resolution: "fixed" },
       "BUG_NOT_VERIFIED", { current_verdict: "pending", suggested_tools: ["verify_bug"] });
+  });
+
+  it("uses enqueue revisions to park work and rejects a stale queue observation", async () => {
+    const { queue } = await call<{ queue: { queue_id: string } }>("create_queue", { ledger_id: ledger, name: "Checks", mode: "fifo", actor_id: actor });
+    const base = { queue_id: queue.queue_id, actor_id: actor };
+    const input = { ...base, request_id: "job", content: "First" };
+    const first = await call<{ queue_revision: number; item: { item_id: string } }>("enqueue_queue_item", input);
+    expect(first.queue_revision).toBe(2);
+    const park = { ...base, reason: "Review", expected_queue_revision: first.queue_revision };
+    await call("park_queue_item", { ...park, item_id: first.item.item_id });
+    const batch = { ...base, request_id: "batch", items: [{ content: "Second" }, { content: "Third" }] };
+    const added = await call<{ queue_revision: number; items: { item_id: string }[] }>("enqueue_queue_item", batch);
+    expect(added.queue_revision).toBe(4);
+    const item_id = added.items[0].item_id;
+    await failure("park_queue_item", { ...park, item_id }, "REVISION_CONFLICT", { current_revision: 4 });
+    await call("park_queue_item", { ...park, item_id, expected_queue_revision: added.queue_revision });
+    for (const request of [input, batch]) {
+      expect(await call("enqueue_queue_item", request)).toMatchObject({ created: false, queue_revision: 5 });
+    }
   });
 
   it("parks an unreadable queue payload without changing it and takes the next entry", async () => {
@@ -701,6 +840,22 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     await failure("how_to_use_this_mcp", { section: "made_up" }, "section");
   }, 15_000);
 
+  it("reads twenty short notes by default and keeps explicit limits and continuations", async () => {
+    const ref = address(await report("Handoff notes"));
+    const ids: string[] = [];
+    for (let i = 0; i < 21; i++) {
+      const { note_id } = await call<{ note_id: string }>("append_bug_note", { ...ref, actor_id: actor, text: `Check ${i}` });
+      ids.unshift(note_id);
+    }
+    type Page = { notes: { note_id: string }[]; next_cursor: string | null };
+    const first = await call<Page>("list_bug_notes", ref);
+    expect(first.notes.map(note => note.note_id)).toEqual(ids.slice(0, 20));
+    expect(Buffer.byteLength(JSON.stringify(first))).toBeLessThanOrEqual(16_384);
+    expect(await call("list_bug_notes", { ...ref, cursor: first.next_cursor }))
+      .toMatchObject({ notes: [{ note_id: ids[20] }], next_cursor: null });
+    expect(await call("list_bug_notes", { ...ref, limit: 1 })).toMatchObject({ notes: [{ note_id: ids[0] }] });
+  });
+
   it("fits a cursor-free note page within the exact byte budget", async () => {
     const bug = await report("Exact note budget");
     const selection = { ...address(bug), include_text: false };
@@ -940,6 +1095,7 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     type Schema = { description?: string; maxLength?: number; minItems?: number; maxItems?: number; properties?: Record<string, Schema> };
     const input = (name: string) => tool(name).inputSchema as Schema;
     const filing = tool("report_bug").description!;
+    expect(filing).toContain("location.metadata_only=true");
     for (const field of ["verdict", "verdict_rationale", "counter_evidence"]) expect(filing).toContain(field);
     expect(filing).toContain("all three together"); expect(filing).toContain("pending"); expect(filing).toContain("request_id");
     expect(input("correct_bug").properties!.changes.description).toContain("When verdict is omitted or pending, omit both");

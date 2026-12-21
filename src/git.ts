@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { toProjectRelative } from "./locations.js";
 import { LedgerError } from "./util.js";
 
 interface TreeState {
@@ -96,8 +96,11 @@ export function captureTreeState(projectPath: string): TreeState {
 
 /** Repository-relative paths Git tracks under a ledger's repo_path, optionally in one directory. */
 export function trackedFiles(repoPath: string, dir?: string): string[] {
-  const scope = dir === undefined ? "." : relative(repoPath, resolve(repoPath, dir)) || ".";
-  if (isAbsolute(scope) || scope === ".." || scope.startsWith(`..${sep}`)) {
+  let scope = ".";
+  try {
+    if (dir !== undefined) scope = toProjectRelative(repoPath, dir, { allowProjectRoot: true }) || ".";
+  } catch (error) {
+    if (!(error instanceof LedgerError && error.code === "LOCATION_OUTSIDE_PROJECT")) throw error;
     throw new LedgerError("dir must be inside the ledger's repo_path.", { code: "LOCATION_OUTSIDE_PROJECT", field: "dir" });
   }
   let listing: string;

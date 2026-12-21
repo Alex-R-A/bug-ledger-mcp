@@ -176,7 +176,7 @@ function expectedClusters(fixtures: ClusterFixture[], top: number) {
   return { total_clusters: eligible.length, returned: Math.min(top, ranked.length), clusters: ranked.slice(0, top).map(fixture => ({
     file: fixture.file, line_span: { start: 1, end: 1 }, title_similarity: fixture.shared === 2 ? 0.5 : 0.2,
     members_total: fixture.size, bugs: fixture.titles.map((title, index) => ({ bug_id: `B-${String(fixture.first + index).padStart(3, "0")}`,
-      title, ranges: [{ start_line: 1, end_line: 1 }], verdict: "pending", resolution: "open" })),
+      revision: 1, title, ranges: [{ start_line: 1, end_line: 1 }], verdict: "pending", resolution: "open" })),
   })) };
 }
 

@@ -148,7 +148,8 @@ export function normalizeEnum(input: string): string {
 // Tags also fold Unicode composition. Filters apply this to stored tags too, so
 // tags saved in another composition still match.
 export function normalizeTag(input: string): string {
-  return normalizeEnum(input.normalize("NFC"));
+  // Lowercasing can create a composable pair, e.g. J plus a caron.
+  return normalizeEnum(input.normalize("NFC")).normalize("NFC");
 }
 
 // Tags are a free-form, normalized set, not a closed enum: any label is accepted,

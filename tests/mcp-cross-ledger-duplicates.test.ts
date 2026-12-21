@@ -81,6 +81,31 @@ describe("qualified duplicate assertions through the real SDK", () => {
     }
     expect((await get(source)).duplicate_of).toBeNull();
   });
+  it("returns both revision guards and identifies reconciled cross-ledger candidates in either mode", async () => {
+    const local = finding(source.ledger_id);
+    await call("correct_bug", { ...source, expected_revision: 1, actor_id: actor, override_reason: "update evidence", changes: { evidence: "confirmed" } });
+    const localBugs = [{ bug_id: source.bug_id, revision: 2 }, { bug_id: local.bug_id, revision: 1 }];
+    expect(await call("find_overlapping_bugs", { ledger_id: source.ledger_id })).toMatchObject({ clusters: [{ bugs: localBugs }] });
+    expect(await call("find_similar_titles", { ledger_id: source.ledger_id })).toMatchObject({ pairs: [{ bugs: localBugs }] });
+    type Side = Ref & { revision: number; canonical_bug_ref?: Ref };
+    const candidates = async (mode: string) => {
+      const { pairs } = await call<{ pairs: { left: Side; right: Side }[] }>("find_cross_ledger_duplicates", {
+        ledger_ids: [source.ledger_id, target.ledger_id], mode, include_resolved: false,
+      });
+      expect(pairs).toHaveLength(2);
+      return pairs.flatMap(pair => [pair.left, pair.right]);
+    };
+    const before = await candidates("title");
+    expect(before.every(side => !side.canonical_bug_ref)).toBe(true);
+    const from = before.find(side => side.ledger_id === source.ledger_id && side.bug_id === source.bug_id)!;
+    const to = before.find(side => side.ledger_id === target.ledger_id)!;
+    expect(await mark(source, target, from.revision, to.revision)).toMatchObject({ revision: 3 });
+    for (const mode of ["location", "title"]) {
+      const results = await candidates(mode);
+      expect(results).toContainEqual(expect.objectContaining({ ...source, revision: 3, canonical_bug_ref: target }));
+      expect(results.filter(side => side.canonical_bug_ref)).toHaveLength(1);
+    }
+  });
   it("disambiguates colliding B-001 records and excludes an external-root alias from selected work", async () => {
     expect(source.bug_id).toBe("B-001"); expect(target.bug_id).toBe("B-001");
     expect(await mark(source, target)).toEqual({ bug_id: "B-001", revision: 2, canonical_bug_ref: target });

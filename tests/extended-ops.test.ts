@@ -75,6 +75,24 @@ describe("ledger notes and task discovery", () => {
     expect(ids()).toEqual([second, first]);
   });
 
+  it("breaks ledger handoff ties by append order and rejects a cursor for the old ID order", () => {
+    const at = "2026-11-01T08:00:00.000Z", ids = ["N-z", "N-a", "N-m"];
+    const insert = db.prepare("INSERT INTO ledger_notes(rowid,id,ledger_id,actor_id,text,created_at) VALUES(?,?,?,'fixture',?,?)");
+    ids.forEach((id, i) => insert.run(9007199254740992n + BigInt(i), id, a, "handoff " + i, at));
+    for (const order of ["oldest", "newest"] as const) {
+      const args = { ledger_id: a, order, limit: 2, query: "handoff", include_text: false };
+      const page = listLedgerNotes(db, args);
+      const rest = listLedgerNotes(db, { ...args, cursor: page.next_cursor!, limit: 1 });
+      expect([...page.notes, ...rest.notes].map(note => note.note_id)).toEqual(order === "oldest" ? ids : [...ids].reverse());
+      expect(rest.next_cursor).toBeNull();
+    }
+    const hash = createHash("sha256");
+    for (const id of [...ids].sort()) hash.update(JSON.stringify([at, id])).update("\n");
+    const oldCursor = { version: 1, scope: JSON.stringify({ ledger_id: a }), after: [at, "N-a"], fingerprint: hash.digest("hex") };
+    expect(() => listLedgerNotes(db, { ledger_id: a, cursor: Buffer.from(JSON.stringify(oldCursor)).toString("base64url") }))
+      .toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
+  });
+
   it("orders ledger notes by instant across offsets and pages", () => {
     const insert = db.prepare("INSERT INTO ledger_notes(id,ledger_id,actor_id,text,created_at) VALUES(?,?,'fixture',?,?)");
     insert.run("N-unknown", a, "unknown", "unknown");

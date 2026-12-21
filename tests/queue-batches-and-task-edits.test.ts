@@ -37,7 +37,8 @@ describe("enqueueing several entries", () => {
     const solo = enqueueQueueItem(db, input);
     const change = db.prepare("UPDATE queue_items SET enqueue_request_id=? WHERE seq=?");
     change.run("r\tbatch\t0", 1); change.run("r\tbatch\t1", 2); change.run(input.request_id, 3);
-    expect(batch(items)).toEqual({ ...saved, created: false });
+    expect(saved.queue_revision).toBe(2);
+    expect(batch(items)).toEqual({ ...saved, queue_revision: 3, created: false });
     expect(enqueueQueueItem(db, input)).toEqual({ ...solo, created: false });
     expect(entries()).toHaveLength(3);
   });

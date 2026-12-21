@@ -31,7 +31,7 @@ import { NOTE_CHARS, NOTE_PAGE, readFollowUpNote } from "./record-notes.js";
 import { appendQueueItemNote, createQueue, enqueueQueueItem, enqueueQueueItems, findQueueItems, finishQueueItem, getQueueItem, listQueueItems, listQueues, parkQueueItem, queueItemOutput, releaseQueueItem, resumeQueueItem, takeQueueItem } from "./queues.js";
 import { appendBugLocations, APPEND_LOCATION_LIMIT, BUG_LOCATION_LIMIT } from "./bug-locations.js";
 import { addBugReference, listBugReferences, removeBugReference } from "./bug-references.js";
-import { readBugField, readBugFields, readBugNote, listBugNotes, BUG_FIELD_ROOTS, MAX_BUG_FIELD_SELECTIONS, MAX_BUG_FIELD_PATH_SEGMENTS } from "./bug-fields.js";
+import { readBugField, readBugFields, readBugNote, listBugNotes, BUG_FIELD_ROOTS, DEFAULT_BUG_NOTE_LIMIT, MAX_BUG_FIELD_SELECTIONS, MAX_BUG_FIELD_PATH_SEGMENTS } from "./bug-fields.js";
 import { createProject, findProjects, getProject, updateProject, appendProjectNote, listProjectNotes, linkProjectLedger, unlinkProjectLedger, linkChildProject, unlinkChildProject, listProjectLedgers } from "./projects.js";
 import { appendMcpFeedbackNote, reportMcpFeedback, listMcpFeedback, getMcpFeedback, triageMcpFeedback, MCP_FEEDBACK_KINDS, MCP_FEEDBACK_STATUSES } from "./product-feedback.js";
 import { addAttachmentFromFile, resolveAttachmentDirectory } from "./attachment-files.js";
@@ -150,11 +150,11 @@ const cursorInput = z.string().max(MAX_CURSOR_CHARS, `Must not exceed ${MAX_CURS
     try { assertWellFormedText(value, "cursor"); return true; }
     catch { return false; }
   }, "Must not contain unpaired UTF-16 surrogates.")
-  .describe("Opaque continuation token returned by this server. Copy unchanged; at most 1048576 encoded characters.");
-const storedWorkId = inputText.describe("Exact stored list/item ID. Preserve empty or whitespace-only legacy IDs literally; never trim.");
+  .describe("Copy the returned cursor unchanged.");
+const storedWorkId = inputText.describe("Copy exactly, even empty or spaces. Never trim.");
 const nullableNonBlank = nonBlank.nullable();
-const actor = nonBlank.describe("Stable caller-chosen agent identity label. Reuse across calls; independent reviewers should use distinct labels. Compared literally, not authenticated.");
-const writeRequestId = nonBlank.max(128).describe("Optional retry key per ledger and operation, up to 128 UTF-16 code units. After a lost reply, repeat the original ledger, key, actor and arguments even after a move, edit or closure. Switching ledgers starts a new write. Within the same scope, changed arguments return REQUEST_ID_CONFLICT. Use a fresh key for new work. Without a key, check current state before resending to avoid duplicates or reversing later changes.");
+const actor = nonBlank.describe("Stable caller-chosen agent identity. Case-sensitive, unauthenticated. Independent reviewers use distinct labels.");
+const writeRequestId = nonBlank.max(128).describe("New key per write, up to 128 UTF-16 units. Lost reply? Repeat the same tool with the original ledger, request_id, actor_id and arguments even after a move or closure. Switching ledgers starts a new write. Changed arguments cause REQUEST_ID_CONFLICT. Without a key, check state first.");
 const boundedJson = z.unknown().refine((value) => {
   try {
     const encoded = stringifyJsonValue(value, "value", true);
@@ -204,8 +204,8 @@ const outputVerdict = z.enum(VERDICTS);
 const outputResolution = z.enum(RESOLUTIONS);
 const actionableOutput = z.boolean().describe("True for an unresolved, unrefuted report without a duplicate classification. Follow a duplicate's canonical reference for any remaining bug work.");
 const selfVerifiedOutput = z.boolean().describe("True when verifier and reporter have the same recorded actor label. False includes missing attribution. Use full bug records for the actor labels.");
-const bugId = inputText.refine(isBugReference, 'Invalid bug id. Use the complete returned identifier, such as "B-REVIEW-OCT25-007"; legacy unprefixed IDs such as "B-007" remain valid for legacy bugs.').describe("Copy the complete server-returned bug ID, including its prefix. Pair it with the owning ledger_id; legacy short IDs are ledger-scoped.");
-const expectedRevision = z.number().int().min(1).describe("Latest revision of the record being changed, from your most recent read of it. On REVISION_CONFLICT, reread and reassess before retrying.");
+const bugId = inputText.refine(isBugReference, 'Invalid bug id. Use the complete returned identifier, such as "B-REVIEW-OCT25-007"; legacy unprefixed IDs such as "B-007" remain valid for legacy bugs.').describe("Copy the full ID with prefix and use its ledger_id. Short IDs are ledger-local.");
+const expectedRevision = z.number().int().min(1).describe("Latest revision read. On REVISION_CONFLICT, reread and reassess.");
 
 const lineLocation = z.strictObject({
   path: nonBlank.describe("Source-file path, absolute or relative to this ledger's repo_path; must resolve inside that repository."),
@@ -363,7 +363,7 @@ CHOOSE THE SMALLEST READ
 - server_info: confirm the running build, schema and canonical database path.
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
 - ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
-- remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. assigned_to=null includes blocked bugs. Check work_state and blocking_reason with search_bugs before taking work. On remaining_work and list_items, max_bytes selects previews of the first nonblank line and limits the entire result_data including the cursor.
+- remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. assigned_to=null includes blocked bugs. If has_work_state or has_blocker is true, read work_state and blocking_reason with search_bugs before taking work. On remaining_work and list_items, max_bytes selects previews of the first nonblank line and limits the entire result_data including the cursor.
 - search_prior_work: compare earlier bugs and tasks before assigning work. Pass ledger_ids and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
 - search_prior_work includes bug and task notes. search_task_notes=false skips only task notes. For nested task strings repeat with data_mode=values and no cursor. Follow each excerpt's reader with expected_hash and offset 0. Read task notes with read_attachment(attachment_id=note_id) and bug notes with read_bug_note(note_id). For fields use read_list_item_field with item_id=record_id or read_bug_field with ledger_id and bug_id=record_id. Recheck current ownership.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
@@ -454,7 +454,7 @@ READ SIZE AND SOURCE CHECKS
 - read_bug_field uses the same typed-value hash and UTF-16 offsets, with expected_hash required for offset>0. Select one note via field_path=["notes","0"] or ["notes","0","text"]; note_index is a snapshot-relative ordinal, not a durable ID. note_count helps select later notes. Whole-note arrays are not returned, and returned-text bounds do not bound hashing of the complete selected value.
 - Use list_bug_notes for newest notes and note IDs. It returns an empty list for a bug without notes. Both note readers hash the complete UTF-8 encoding of JSON.stringify(text), including quotes and escapes. Set include_text=false for a small index; continue a chunk with read_bug_note(note_id, offset=next_offset, expected_hash=hash). New append_bug_note calls return note_id; exact retries of pre-upgrade writes can return the older response. A note ID remains the same after moving its bug.
 - search_bugs(bug_id=...) discovers exact current addresses, including repeated legacy short IDs. query still searches prose. Copy a qualified address from the matches before writing.
-- For a sanitized location set metadata_only=true alongside a path and positive line range. The path must resolve to a file inside the repository. The source file is not opened or hashed, and the line range is unverified. Use one capture mode per resolved file and range. Get the metadata_only flag in full bug records from get_bugs or get_bugs_across_ledgers. Search location summaries show coordinates only.
+- For a sanitized report, set location.metadata_only=true with a path and positive line range. The path must resolve to a file inside the repository. The source file is not opened or hashed, and the line range is unverified. Use one capture mode per resolved file and range. Get the metadata_only flag in full bug records from get_bugs or get_bugs_across_ledgers. Search location summaries show coordinates only.
 - read_bug_fields limits paths to 16 segments and total max_bytes to 1..1048576, default 16384. Its strict UTF-8 budget includes identities, hashes, continuation and error markers. A successful read can fit only empty field markers: if non-null next_offset equals offset, increase max_bytes or request fewer selections instead of repeating unchanged. If one selection still cannot progress or fit at the maximum budget, use read_bug_field. max_chars_per_field bounds displayed UTF-16 text, not full-value hashing work. Malformed roots/selections and storage corruption fail the call; missing fields, changed hashes and invalid offsets become ordered field_error outcomes.
 - read_attachment integrity checks may reuse validated content/hash state while the stored representation remains unchanged; a hash is not freshly recomputed for every chunk.
 - Ordinary text and list JSON fields have a 40000-unit limit. Attachments allow 16 MiB of valid UTF-8 text and keep evidence separate from work items. Source capture accepts files up to 16 MiB.
@@ -463,7 +463,7 @@ READ SIZE AND SOURCE CHECKS
 
 WORK LISTS AND COVERAGE
 - create_list creates a root container. add_list_item defaults to a task; kind=list creates a structural entry plus its child list. content names that child list, data belongs to the item, and child_list_data belongs to the container.
-- Additions append by default. Use before_item_id or after_item_id for a sibling position. Positions are server-managed. Use expected_ledger_id with request_id to retry add_list_item safely across list moves. Add expected_list_revision to reject intervening edits.
+- Additions append by default. Use before_item_id or after_item_id for a sibling position. Positions are server-managed. Use expected_ledger_id with request_id to retry add_list_item safely across list moves. Add expected_list_revision to reject intervening edits and receive the updated list_revision. A replay returns the original revision.
 - list_items defaults status=all and reveals structural entries. pending/done hides nested-list entries and returns only tasks directly in that list, so an empty result does not mean the work below is finished: check counts.remaining or get_list_tree.
 - edit_task changes a pending task's content or data. list_work_history keeps the old values, as data_fields holding only the top-level data keys that changed.
 - mark_list_items_done, reopen_list_items and assign_list_items accept task leaves only. Structural entries have null status/done. assign_lists assigns containers and does not assign their task leaves.
@@ -561,7 +561,7 @@ const sectionStarts = sections.map(([, heading]) => HOW_TO.indexOf(`\n${heading}
 const sectionIndex = sections.map(([key, heading]) => `${key}: ${heading}`).join("\n");
 
 server.registerTool("how_to_use_this_mcp", {
-  description: "Start with section=index to find the relevant section, then request it by name. Covers tool choice, workflows and error recovery. Omit section for the full guide. Returned in structuredContent.guide and equivalent JSON text.",
+  description: "Start with section=index for the short menu, then request one section by name. Omit section only for the full guide. Read structuredContent.guide or the equivalent JSON text.",
   inputSchema: z.strictObject({ section: z.enum(["index", ...Object.keys(guideHeadings)]).optional() }),
   outputSchema: z.strictObject({ guide: z.string() }),
   annotations: { readOnlyHint: true, openWorldHint: false },
@@ -762,7 +762,7 @@ server.registerTool("remaining_work", {
   description:"List actionable bugs and unfinished tasks by ledger_id or project_key, including closed ledgers. Exact stored project keys win before normalized fallback. Legacy tasks without a status count until done. pending_queue_items counts unfinished queue entries separately. Find them with list_queues and list_queue_items. Check scan coverage with list_files. Restart without a cursor on CURSOR_STALE.",
   inputSchema:z.strictObject({
     ledger_id:nonBlank.optional(),project_key:storedLookupText.optional(),kind:lenientEnum(["bug","task"]).optional(),
-    created_by:nonBlank.optional(),assigned_to:nullableNonBlank.optional().describe("Omit for all assignees. Null includes all unassigned work, even blocked bugs. Check work_state and blocking_reason with search_bugs."),max_bytes:workBudget,limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
+    created_by:nonBlank.optional(),assigned_to:nullableNonBlank.optional().describe("Null includes blocked bugs. If has_work_state or has_blocker is true, use search_bugs for work_state and blocking_reason. Omit for all assignees."),max_bytes:workBudget,limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
   }),
   outputSchema:z.strictObject({
     ...workBudgetOutput,
@@ -771,6 +771,7 @@ server.registerTool("remaining_work", {
     total:z.number().int().min(0),pending_queue_items:z.number().int().min(0).describe("Unfinished queue entries in the full ledger or project scope. Independent of the bug and task filters."),
     returned:z.number().int().min(0),next_cursor:z.string().nullable(),
     records:z.array(z.strictObject({kind:z.enum(["bug","task"]),ledger_id:z.string(),record_id:z.string(),title:z.string(),title_truncated:z.literal(true).optional(),created_by:z.string(),
+      has_work_state:z.boolean().optional(),has_blocker:z.boolean().optional(),
       assigned_to:z.string().nullable(),revision:z.number().int().min(1).nullable(),list_id:z.string().nullable(),ledger_name:z.string(),project_key:z.string(),repo_path:z.string()})),
   }),
   annotations:{readOnlyHint:true,openWorldHint:false},
@@ -889,7 +890,7 @@ const reportInput = z.strictObject({
 });
 
 server.registerTool("report_bug", {
-  description: "File a distinct defect. For a pending report omit verdict, verdict_rationale and counter_evidence. Put doubts in false_positive_risk. For an initial verdict supply all three together. First check find_similar_to_draft with mode=location and the file and lines. Title searches miss reworded bugs. This check covers the original project_key only. Use search_bugs for other linked ledgers. Add observations to known bugs with append_bug_note. Use metadata_only=true to skip source capture for a line range. Supply request_id for safe retries. Choose categories from " + CATEGORIES.join(", ") + ". Use tags for other labels.",
+  description: "File a distinct defect. For a pending report omit verdict, verdict_rationale and counter_evidence. Put doubts in false_positive_risk. For an initial verdict supply all three together. First check find_similar_to_draft with mode=location and the file and lines. Title searches miss reworded bugs. This check covers the original project_key only. Use search_bugs for other linked ledgers. Add observations to known bugs with append_bug_note. To skip source capture, set location.path, location.start_line and location.metadata_only=true. Supply request_id for safe retries. Choose categories from " + CATEGORIES.join(", ") + ". Use tags for other labels.",
   inputSchema: reportInput,
   outputSchema: mutationStatus.extend({
     ledger_id: z.string(),
@@ -1020,7 +1021,7 @@ server.registerTool("read_bug_fields", {
 
 const bugReference = z.strictObject({ ledger_id: nonBlank, bug_id: bugId });
 const compactFieldsInput = z.array(z.enum(COMPACT_BUG_FIELDS)).max(COMPACT_BUG_FIELDS.length).optional().describe("Select optional metadata. Each record already includes ledger_id, bug_id and revision. Omit fields for defaults or pass [] for identity and revision alone. Select tags, reporter_actor, created_at, actionable and self_verified explicitly when needed. Select evidence_counts to guard a verdict or resolution against new notes and attachments.");
-const compactBytesInput = z.number().int().min(1).max(1048576).optional().describe("Default 16384, maximum 1048576 UTF-8 bytes over the complete serialized successful result_data, including cursor and per-reference outcomes. Excludes MCP text duplication, transport and whole-call errors. Too-small budgets return BUDGET_TOO_SMALL.");
+const compactBytesInput = z.number().int().min(1).max(1048576).optional().describe("UTF-8 bytes of result_data including cursor and outcomes, excluding MCP wrapping and whole-call errors. Default 16384, max 1048576. Increase on BUDGET_TOO_SMALL.");
 const noteIdHelp = "Copy the complete note_id from append_bug_note or list_bug_notes. With a ledger_id and bug_id, call list_bug_notes first.";
 const bugNoteId = z.string(noteIdHelp).regex(BUG_NOTE_ID_PATTERN, noteIdHelp).describe(noteIdHelp);
 const bugNoteChunk = z.strictObject({ value: z.string().max(MAX_FIELD_CHARS), length: z.number().int().min(0),
@@ -1029,7 +1030,7 @@ const bugNoteChunk = z.strictObject({ value: z.string().max(MAX_FIELD_CHARS), le
 server.registerTool("list_bug_notes", {
   description: "Read recent bug notes newest first, with stable IDs, authors and timestamps. Use next_cursor as cursor here for older notes. For more text in one note, call read_bug_note with note_id, chunk.next_offset as offset, and chunk.hash as expected_hash. Use include_text=false for a lightweight index. Restart without a cursor on CURSOR_STALE.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId,
-    limit: z.number().int().min(1).max(100).optional().describe("Default 3 newest notes, maximum 100 per page."),
+    limit: z.number().int().min(1).max(100).optional().describe(`Up to ${DEFAULT_BUG_NOTE_LIMIT} newest notes by default, subject to max_bytes. Use 1 for the latest note.`),
     include_text: z.boolean().optional().describe("Default true. False returns metadata without reading note bodies."),
     max_chars_per_note: z.number().int().min(2).max(MAX_FIELD_CHARS).optional().describe("Default 4000. Max returned UTF-16 code units per note. Use the returned hash and next_offset with read_bug_note."),
     max_bytes: compactBytesInput, cursor: z.string().min(1).max(512).optional().describe("Copy next_cursor from list_bug_notes to continue listing older notes.") }),
@@ -1281,7 +1282,7 @@ server.registerTool("hotspots", {
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
-    dir: nonBlank.optional().describe("Only this directory and below. Absolute, or relative to repo_path when ledger_id is used."),
+    dir: nonBlank.optional().describe("Directory, absolute or relative to repo_path with ledger_id. Recorded paths take precedence over a current symlink target."),
     depth: z.number().int().min(1).max(100).optional().describe("With group_by=dir: compare directories this many levels below dir, or below the repository root. Each location then counts in one directory only. Without it, parent directories are listed along with their children."),
     group_by: lenientEnum(["file", "dir"]),
     rank_by: lenientEnum(["count", "severity"]).optional().describe("Default count. Severity compares open critical counts first, then high, medium, low and informational. Count breaks ties. Includes open_severity and open_verdicts."),
@@ -1326,6 +1327,7 @@ server.registerTool("find_overlapping_bugs", {
       members_total: z.number().int().min(0).describe("Total bugs in the cluster; bugs is capped, so this may exceed bugs.length."),
       bugs: z.array(z.strictObject({
         bug_id: z.string(),
+        revision: z.number().int().min(1),
         title: z.string(),
         ranges: z.array(z.strictObject({
           start_line: z.number().int().min(1),
@@ -1354,6 +1356,7 @@ server.registerTool("find_similar_titles", {
       title_similarity: z.number().min(0).max(1),
       bugs: z.array(z.strictObject({
         bug_id: z.string(),
+        revision: z.number().int().min(1),
         title: z.string(),
         file: z.string().nullable(),
         start_line: storedLineNumber.nullable(),
@@ -1372,7 +1375,7 @@ server.registerTool("add_files", {
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000).optional().describe("Source files, absolute or relative to this ledger's repo_path. Omit when all_tracked=true."),
     all_tracked: z.literal(true).optional().describe("Add every file Git tracks in this ledger's repo_path, so you need not list them. Use instead of paths."),
-    dir: nonBlank.optional().describe("With all_tracked=true, add only tracked files in this directory and below, absolute or relative to repo_path."),
+    dir: nonBlank.optional().describe("With all_tracked=true, limit Git files to this directory. Absolute or relative to repo_path. Aliases must resolve inside the repository."),
     actor_id: actor,
   }).superRefine((args, ctx) => {
     if ((args.paths === undefined) === (args.all_tracked === undefined)) ctx.addIssue({ code: "custom", path: ["paths"], message: "Pass either paths or all_tracked=true." });
@@ -1547,7 +1550,7 @@ server.registerTool("list_queues", {
 }, args => run(() => listQueues(db, args)));
 
 server.registerTool("enqueue_queue_item", {
-  description: "Add content and/or a bug/list-item reference, optionally with JSON data. To add several entries, pass them in items with one request_id: all are added in that order, or none. New entries need an open ledger; a retry with an existing request_id still works after closure. References follow moves and may target closed ledgers. Same request_id/values safely retries, ignoring object-key order; a new ID means another entry.",
+  description: "Add content or a bug/list-item reference or both, with optional JSON data. Use items for an atomic batch in input order. New entries need an open ledger. References follow moves and may target closed ledgers. Retry with the same request_id and values even after closure. Object-key order is ignored. A new ID adds work. Returns the current queue_revision, including on retry.",
   inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor, content: nonBlank.optional(), data: boundedJson.optional(), reference: queueReferenceInput.optional(),
     items: z.array(z.strictObject({ content: nonBlank.optional(), data: boundedJson.optional(), reference: queueReferenceInput.optional() })
       .refine(entry => entry.content !== undefined || entry.reference !== undefined, "Provide content or reference.")).min(1).max(200).optional()
@@ -1557,7 +1560,7 @@ server.registerTool("enqueue_queue_item", {
       if (args.items !== undefined && single) ctx.addIssue({ code: "custom", path: ["items"], message: "Pass either items, or one entry with content or reference, not both." });
       if (args.items === undefined && args.content === undefined && args.reference === undefined) ctx.addIssue({ code: "custom", path: ["content"], message: "Provide content or reference, or several entries in items." });
     }),
-  outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput.optional().describe("The entry, unless items was used."),
+  outputSchema: z.strictObject({ queue_id: z.string(), queue_revision: z.number().int().min(1), item: queueItemOutput.optional().describe("The entry, unless items was used."),
     items: z.array(z.strictObject({ item_id: z.string(), sequence: z.number().int().min(1) })).optional().describe("Only with items: the new entries in request order."), created: z.boolean() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, ({ items, ...args }) => run(() => items === undefined ? enqueueQueueItem(db, args)
@@ -1674,11 +1677,12 @@ server.registerTool("add_list_item", {
   inputSchema: z.strictObject({
     request_id:writeRequestId.optional().describe("Reuse the original key, ledger and arguments after a lost reply, even after a move."),
     expected_ledger_id:nonBlank.optional().describe("Reject an insert if the list belongs to another ledger. Required with request_id."),
-    expected_list_revision:expectedRevision.optional().describe("Optional list.revision from list_items. Reject a new insert if the list changed."),
+    expected_list_revision:expectedRevision.optional().describe("Pass list.revision from list_items or the last insert's list_revision to reject changes since then. A retry returns the original insert's revision."),
     list_id:storedWorkId,kind:lenientEnum(["task","list"]).optional().describe("Default task. list creates a structural item and its child list."),content:nonBlank.describe("Task instructions, or the new child-list name for kind=list."),data:boundedJson.optional().describe("JSON metadata on this item. Send exact numbers that cannot be retained, including large integers and negative zero, as strings. Use child_list_data for child-list metadata."),child_list_data:boundedJson.optional().describe("JSON metadata on the new child list; accepted only for kind=list. Send exact numbers that cannot be retained, including large integers and negative zero, as strings."),tags:z.array(tag).optional().describe("Task tags after normalization must serialize to at most 40000 UTF-16 units, including JSON punctuation."),actor_id:actor,assigned_to:nonBlank.optional().describe("Task-leaf assignee, or child-list assignee for kind=list. Advisory; it does not reserve work."),before_item_id:storedWorkId.optional(),after_item_id:storedWorkId.optional() })
     .refine(args => args.request_id === undefined || args.expected_ledger_id !== undefined,
       { path: ["expected_ledger_id"], message: "Supply the original expected_ledger_id with request_id." }),
-  outputSchema: z.strictObject({ item_id: z.string(), child_list_id: z.string().nullable() }),
+  outputSchema: z.strictObject({ item_id: z.string(), child_list_id: z.string().nullable(),
+    list_revision: z.number().int().min(1).optional().describe("Parent revision just after insertion. Omitted for request_id without expected_list_revision.") }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => addListItem(db, args)));
 
@@ -2005,7 +2009,7 @@ server.registerTool("search_bugs", {
     created_since: zonedTimestamp.optional().describe("Inclusive bug-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."), resolved_since: zonedTimestamp.optional().describe("Inclusive latest actual closure bound for bugs closed now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened bugs and conflicts with status=open."),
     assigned_to: nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."), work_state: nonBlank.optional().describe("Exact advisory work-state label after trimming the supplied filter."), has_blocker: z.boolean().optional().describe("True selects non-null blocking_reason; false selects null. This is advisory metadata."),
     severity: severity.optional(), confidence: confidence.optional(), category: category.optional().describe("Only bugs filed under this category."), verdict: verdict.optional(), actionable_only: z.boolean().optional().describe("True requires unresolved, non-refuted bugs without a duplicate classification. Combines with the other filters."),
-    view: lenientEnum(["summary", "compact"]).optional().describe("Without fields or max_bytes, the default summary includes actionable, self_verified and any canonical duplicate reference. Set compact for selected metadata with identity and revision within a byte budget."),
+    view: lenientEnum(["summary", "compact"]).optional().describe("Default summary includes actionable, self_verified and any canonical duplicate reference. Both views return revision for expected_revision. Use compact for selected metadata within a byte budget."),
     fields: compactFieldsInput.describe("Implies view=compact. Omit for standard metadata plus actionable and self_verified; an explicit list replaces that selection. Each record already includes ledger_id, bug_id and revision. Pass [] for identity and revision alone. Select evidence_counts for note and attachment counts. Use read_bug_fields for report text and list_bug_notes for notes."),
     max_bytes: compactBytesInput.describe("Implies view=compact. Default 16384, maximum 1048576 UTF-8 bytes over the complete serialized successful result_data, including cursor. Excludes MCP text duplication, transport and whole-call errors. BUDGET_TOO_SMALL requires a larger budget."),
     limit: z.number().int().min(1).max(500).optional().describe("Default 100, maximum 500 records. Bounds returned rows, not response characters or scan work."), cursor: cursorInput.optional(),
@@ -2021,7 +2025,7 @@ server.registerTool("search_bugs", {
     query_totals: z.array(z.strictObject({ query: z.string(), total: z.number().int().min(0) })).optional().describe("Only with queries: matching bugs per term, in request order. One bug can count under several terms."),
     view: z.literal("compact").optional(), budget_scope: z.literal("result_data").optional(), max_bytes: z.number().int().min(1).max(1048576).optional(),
     bugs: z.array(z.union([z.strictObject({
-      ledger_id: z.string(), bug_id: z.string(), title: z.string(), created_at: z.string(), matched_queries: z.array(z.string()).optional(), ...bugChangeOutput,
+      ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1), title: z.string(), created_at: z.string(), matched_queries: z.array(z.string()).optional(), ...bugChangeOutput,
       resolution: outputResolution, verdict: outputVerdict, severity: outputSeverity,
       actionable: actionableOutput, self_verified: selfVerifiedOutput, canonical_bug_ref: qualifiedBugOutput.optional(),
       tags: z.array(z.string()), reporter_model: z.string().nullable(),
@@ -2117,7 +2121,10 @@ server.registerTool("search_attachments", {
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => searchAttachments(db, args)));
 
-const crossLedgerBug = z.strictObject({ ledger_id: z.string(), bug_id: z.string(), title: z.string(), resolution: outputResolution });
+const crossLedgerBug = z.strictObject({
+  ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1), title: z.string(), resolution: outputResolution,
+  canonical_bug_ref: qualifiedBugOutput.optional().describe("Present on a marked duplicate. Points to the current root, even outside the selection."),
+});
 server.registerTool("find_cross_ledger_duplicates", {
   description: "Find possible-duplicate pairs from different ledgers by overlapping locations or title similarity. Both sides include ledger and bug IDs. Review candidates before reconciliation; limit bounds results, not comparison work.",
   inputSchema: z.strictObject({
@@ -2289,7 +2296,7 @@ server.registerTool("search_prior_work", {
       alternatives: z.array(priorTerm).min(1).max(MAX_SEARCH_QUERIES) })])).min(1).max(MAX_SEARCH_QUERIES).optional()
       .describe('Use separate questions for independent concepts, e.g. ["receipt",{"alternatives":["retry","replay"]}]. Any term can match. Group synonyms only. At most 50 terms total. Labels are not searched.'),
     whole_word: z.boolean().optional().describe("Default false for case-insensitive literal substrings. True requires Unicode word boundaries."),
-    paths: z.array(nonBlank).min(1).max(50).optional().describe("Case-sensitive filenames or paths in prose and stored locations. Independent leads, without current file access."),
+    paths: z.array(nonBlank).min(1).max(50).optional().describe("Independent case-sensitive leads in prose and stored locations. Use stored paths or filenames. No filesystem or symlink lookup."),
     references: z.array(priorEndpoint).min(1).max(50).optional().describe("Include these qualified records and search for their IDs. Use current addresses in selected ledgers."),
     tags: z.array(storedTag).min(1).max(50).optional().describe("Any normalized tag adds a lead. Untagged text hits stay eligible."),
     search_task_notes: z.boolean().optional().describe("Default true. Include task attachments with role=note. False skips task notes only. Bug notes are always searched."),

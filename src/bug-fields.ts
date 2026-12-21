@@ -301,9 +301,11 @@ interface ListBugNotesArgs extends Identity {
   max_bytes?: number;
 }
 
+export const DEFAULT_BUG_NOTE_LIMIT = 20;
+
 export function listBugNotes(db: Db, args: ListBugNotesArgs) {
   validateIdentity(args);
-  const limit = args.limit ?? 3;
+  const limit = args.limit ?? DEFAULT_BUG_NOTE_LIMIT;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
     throw new LedgerError("limit must be an integer from 1 to 100.", { code: "INVALID_LIMIT", field: "limit" });
   }

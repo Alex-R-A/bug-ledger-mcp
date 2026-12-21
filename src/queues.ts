@@ -283,10 +283,10 @@ export function enqueueQueueItem(db: Db, args: { queue_id: string; request_id: s
     const requestKey = entryKey(args.request_id);
     const existing = previousEntry(db, owner, requestKey, prepared)
       ?? (requestKey === args.request_id ? undefined : previousEntry(db, owner, args.request_id, prepared));
-    if (existing !== undefined) return { queue_id: owner.id, item: itemView(db, item(db, existing)), created: false };
+    if (existing !== undefined) return { queue_id: owner.id, queue_revision: owner.revision, item: itemView(db, item(db, existing)), created: false };
     if (requestKeyUsed(db, owner, entryKey(args.request_id, 0)) || requestKeyUsed(db, owner, legacyBatchKey(args.request_id, 0))) requestConflict();
     const [inserted] = insertEntries(db, owner, args.actor_id, [{ prepared, requestKey }]);
-    return { queue_id: owner.id, item: itemView(db, item(db, inserted.id)), created: true };
+    return { queue_id: owner.id, queue_revision: owner.revision, item: itemView(db, item(db, inserted.id)), created: true };
   }).immediate();
 }
 function requestKeyUsed(db: Db, owner: QueueRow, requestKey: string): boolean {
@@ -311,7 +311,7 @@ export function enqueueQueueItems(db: Db, args: { queue_id: string; request_id: 
       const existing = previousEntry(db, owner, requestKey, prepared);
       return existing === undefined ? requestConflict() : { id: existing, seq: item(db, existing, false).seq };
     });
-    return { queue_id: owner.id, items: rows.map(row => ({ item_id: row.id, sequence: row.seq })), created };
+    return { queue_id: owner.id, queue_revision: owner.revision, items: rows.map(row => ({ item_id: row.id, sequence: row.seq })), created };
   }).immediate();
 }
 

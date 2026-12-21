@@ -164,7 +164,9 @@ export function listLedgerNotes(db: Db, args: { ledger_id: string; note_id?: str
   return db.transaction(() => {
     ledger(db, args.ledger_id);
     const hash = createHash("sha256");
-    const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "id"];
+    // Appends in the same millisecond have random IDs. Resolve the cursor's
+    // stable note ID to its current rowid inside this snapshot only.
+    const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "rowid"];
     const order = columns.map(column => newest ? column + " DESC" : column).join(",");
     const keys = db.prepare(`SELECT created_at,id FROM ledger_notes WHERE ${filter} ORDER BY ${order}`)
       .raw().iterate(...params) as Iterable<unknown[]>;
@@ -172,13 +174,14 @@ export function listLedgerNotes(db: Db, args: { ledger_id: string; note_id?: str
     for (const key of keys) { hash.update(JSON.stringify(key)).update("\n"); total++; }
     const fingerprint = hash.digest("hex"), after = cursor(args.cursor, scope, fingerprint);
     datedCursor(after);
-    if (after && !db.prepare(`SELECT 1 FROM ledger_notes WHERE ${filter} AND created_at=? AND id=?`)
-      .get(...params, after[0], after[1])) fail("Invalid ledger-note cursor position.", "INVALID_CURSOR", "cursor");
+    const anchor = after ? db.prepare(`SELECT rowid FROM ledger_notes WHERE ${filter} AND created_at=? AND id=?`)
+      .safeIntegers().pluck().get(...params, after[0], after[1]) as bigint | undefined : undefined;
+    if (after && anchor === undefined) fail("Invalid ledger-note cursor position.", "INVALID_CURSOR", "cursor");
     const instant = after ? timestampSortKey(after[0]) : undefined;
     type Note = { note_id: string; ledger_id: string; actor_id: string; text?: string; created_at: string };
     const rows = db.prepare(`SELECT id AS note_id,ledger_id,actor_id,${args.include_text === false ? "" : "text,"}created_at FROM ledger_notes WHERE ${filter}
       ${after ? `AND (${columns.join(",")}) ${newest ? "<" : ">"} (?,?,?)` : ""} ORDER BY ${order} LIMIT ?`)
-      .iterate(...params, ...(after ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? after[0] : "", after[1]] : []), pageLimit + 1) as Iterable<Note>;
+      .iterate(...params, ...(after ? [instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? after[0] : "", anchor] : []), pageLimit + 1) as Iterable<Note>;
     const notes: Note[] = [];
     let chars = 0, more = false;
     for (const row of rows) {

@@ -92,7 +92,9 @@ describe.each(kinds)("%s dated membership pagination", (kind) => {
   it("rejects an earlier random ID inserted at the same millisecond", () => {
     const f = fixture(kind), earlier = f.insert(earlierSuffix);
     stale(() => f.read(f.cursor));
-    expect(f.read(undefined, 5)).toMatchObject({ total: 3, ids: [earlier, f.first, f.last] });
+    // Ledger handoffs use append order for tied instants. Other indexes break ties by ID.
+    const ids = kind === "notes" ? [f.first, f.last, earlier] : [earlier, f.first, f.last];
+    expect(f.read(undefined, 5)).toMatchObject({ total: 3, ids });
   });
 
   it("rejects deleted members and replacements even when the total stays equal", () => {
@@ -102,7 +104,8 @@ describe.each(kinds)("%s dated membership pagination", (kind) => {
     else removeListItem(writer, { item_id: f.last, actor_id: "fixture" });
     stale(() => f.read(f.cursor));
     const replacement = f.insert(earlierSuffix);
-    expect(f.read(undefined, 5)).toMatchObject({ total: 2, ids: [replacement, f.first] });
+    const ids = kind === "notes" ? [f.first, replacement] : [replacement, f.first];
+    expect(f.read(undefined, 5)).toMatchObject({ total: 2, ids });
     stale(() => f.read(f.cursor));
   });
 
