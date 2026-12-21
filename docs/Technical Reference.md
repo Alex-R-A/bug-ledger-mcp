@@ -536,8 +536,9 @@ include notes. A mismatch on a pending task cancels the batch with
 
 `mark_list_items_done` preserves earlier completions. If a supplied resolution
 was skipped, `resolution_skipped_indices` lists every affected position in
-`item_ids`, starting at zero. Counts use distinct tasks. Check `get_list_item`
-before adding any new findings with `append_task_note`.
+`item_ids`, starting at zero. Counts use distinct tasks. An earlier call may
+already have saved the resolution. Check `get_list_item` before adding new
+findings with `append_task_note`.
 
 For `remove_list_item`, pass `expected_owner` with the `item.list_id` and
 `list_revision` from one `get_list_item` read. To detect new evidence, include
@@ -618,7 +619,10 @@ even if they no longer exist.
 
 For `list_files`, a tracked directory keeps its original paths if replaced
 by a symlink. To inspect the target, pass the target directory directly.
-Use filesystem paths for scan writes.
+Use filesystem paths for scan writes. Changes to matching paths, assignments
+or completion metadata can invalidate a cursor. Restart without a cursor on
+`CURSOR_STALE`. During active scans, filter by `dir` or `assigned_to` to
+reduce restarts. The `counts` summary still covers the whole ledger.
 
 If a path disappears before review, leave it pending. Use `append_ledger_note`
 to record the rename or deletion before closing the ledger. Pending paths

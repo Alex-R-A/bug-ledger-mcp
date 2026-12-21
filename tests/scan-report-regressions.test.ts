@@ -161,6 +161,34 @@ describe("scan report cursor regressions", () => {
     expect(next.next_cursor).toBeNull();
   });
 
+  it("rejects missing and terminal scan positions on the same or a new connection", () => {
+    const first = listScanTargets(db, { ledger_id: ledgerId, limit: 1 });
+    for (const connection of [db, second]) {
+      for (const after_path of ["a.ts", "n.ts", "z.ts", "zz.ts"]) {
+        const cursor = rewrite(first.next_cursor!, { after_path });
+        expectCursorError(() => listScanTargets(connection, { ledger_id: ledgerId, cursor }), "INVALID_CURSOR");
+      }
+    }
+  });
+
+  it("keeps rolled-back scan metadata out of later pages and detects local changes", () => {
+    const args = { ledger_id: ledgerId, limit: 1 };
+    const cursor = listScanTargets(db, args).next_cursor!;
+    const assign = db.prepare("UPDATE scan_targets SET assigned_to='worker' WHERE ledger_id=? AND path='z.ts'");
+    let uncommitted: string;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      assign.run(ledgerId);
+      expectCursorError(() => listScanTargets(db, { ...args, cursor }), "CURSOR_STALE");
+      uncommitted = listScanTargets(db, args).next_cursor!;
+      expect(listScanTargets(db, { ...args, cursor: uncommitted }).files[0].assigned_to).toBe("worker");
+    } finally { db.exec("ROLLBACK"); }
+    expectCursorError(() => listScanTargets(db, { ...args, cursor: uncommitted }), "CURSOR_STALE");
+    expect(listScanTargets(db, { ...args, cursor }).files[0].assigned_to).toBeNull();
+    assign.run(ledgerId);
+    expectCursorError(() => listScanTargets(db, { ...args, cursor }), "CURSOR_STALE");
+  });
+
   it("rejects a scan cursor after another connection adds a path behind it", () => {
     const first = listScanTargets(db, { ledger_id: ledgerId, limit: 1 });
     expect(first.files[0].path).toBe("m.ts");

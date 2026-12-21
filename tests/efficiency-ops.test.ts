@@ -163,6 +163,12 @@ it("keeps file coverage separate from filtered membership counts", () => {
   const keys = db.prepare("SELECT path,done_at,done_by,assigned_to FROM scan_targets WHERE ledger_id=? AND done_at IS NULL ORDER BY path").raw().all(ledger) as unknown[][];
   expect(page.total).toBe(2); expect(page.counts).toEqual({ total: 3, done: 1, remaining: 2 }); expect(cursorHash(page.next_cursor)).toBe(fingerprint(keys));
   expect(tracked.calls.some(call => call.sql.startsWith("SELECT COUNT(*) AS c FROM scan_targets WHERE"))).toBe(false);
+  const follow = trace(), next = listScanTargets(db, { ledger_id: ledger, cursor: page.next_cursor! }); follow.restore();
+  expect(next.files.map(file => file.path)).toEqual(["other.ts"]);
+  expect(next.counts).toEqual(page.counts);
+  const reads = follow.calls.filter(call => call.sql.includes("FROM scan_targets"));
+  expect(reads).toHaveLength(1);
+  expect(reads[0].sql).toContain("LIMIT");
 });
 it("keeps list fingerprint bytes and totals without recounting", () => {
   list(); list("second"); const tracked = trace(), page = listLists(db, { ledger_id: ledger, limit: 1 }); tracked.restore();

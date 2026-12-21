@@ -2935,6 +2935,13 @@ export function resetScanFiles(db: Db, args: {
   }));
 }
 
+// Keep only the last selection's summary per connection. Pages and current
+// file contents are always read again.
+const scanPageMetadata = new WeakMap<Db, {
+  ledgerId: string; scope: string; dataVersion: number; totalChanges: bigint;
+  fingerprint: string; total: number; counts: { total: number; done: number };
+}>();
+
 export function listScanTargets(db: Db, args: {
   ledger_id: string; status?: string; dir?: string; assigned_to?: string | null; cursor?: string; limit?: number; check_files?: boolean;
 }) {
@@ -2945,6 +2952,8 @@ export function listScanTargets(db: Db, args: {
   const input = args.dir === undefined ? undefined : readFilterPath(args.dir, "dir");
   const fallback = input === undefined ? undefined : normalizeFilterPath(repoPath!, input, true);
   const exact = input === undefined ? undefined : exactProjectPath(repoPath!, input);
+  // An enclosing transaction can expose changes that later roll back.
+  const cacheAllowed = !db.inTransaction;
 
   const { repo, ...result } = readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
@@ -2955,11 +2964,6 @@ export function listScanTargets(db: Db, args: {
     const bounds = (path: string) => [path + "/", path + "0", path + "/"];
     const dir = exact !== undefined && exact !== fallback && db.prepare(`SELECT 1 FROM scan_targets
       WHERE ledger_id=? AND ${underDir} LIMIT 1`).get(ledger.id, ...bounds(exact)) ? exact : fallback;
-    // Global coverage summary, independent of the status/dir/assigned_to filter.
-    const counts = db.prepare(
-      "SELECT COUNT(*) AS total, COUNT(done_at) AS done FROM scan_targets WHERE ledger_id = ?",
-    ).get(ledger.id) as { total: number; done: number };
-
     const where: string[] = ["ledger_id = ?"];
     const params: (string | number)[] = [ledger.id];
     if (status === "pending") where.push("done_at IS NULL");
@@ -2992,10 +2996,23 @@ export function listScanTargets(db: Db, args: {
       afterPath = cursor.after_path;
       previousFingerprint = cursor.fingerprint;
     }
-    const { fingerprint, total } = metadataFingerprint(db.prepare(`SELECT path, done_at, done_by, assigned_to
+    // The ledger read pinned this snapshot. data_version covers other
+    // connections, total_changes covers writes on this connection.
+    const version = cacheAllowed ? {
+      dataVersion: db.pragma("data_version", { simple: true }) as number,
+      totalChanges: db.prepare("SELECT total_changes()").pluck().safeIntegers(true).get() as bigint,
+    } : undefined;
+    const prior = version && afterPath !== undefined ? scanPageMetadata.get(db) : undefined;
+    const cached = prior && version && prior.ledgerId === ledger.id && prior.scope === scope
+      && prior.dataVersion === version.dataVersion && prior.totalChanges === version.totalChanges ? prior : undefined;
+    // Coverage counts include all paths, independent of the filters.
+    const counts = cached?.counts ?? db.prepare(
+      "SELECT COUNT(*) AS total, COUNT(done_at) AS done FROM scan_targets WHERE ledger_id = ?",
+    ).get(ledger.id) as { total: number; done: number };
+    const { fingerprint, total } = cached ?? metadataFingerprint(db.prepare(`SELECT path, done_at, done_by, assigned_to
       FROM scan_targets WHERE ${whereSql} ORDER BY path`).raw().iterate(...params) as IterableIterator<unknown[]>);
     if (previousFingerprint !== undefined && previousFingerprint !== fingerprint) {
-      throw new LedgerError("The matching scan files changed. Restart without a cursor.", {
+      throw new LedgerError("The matching scan files changed. Restart without a cursor. During an active scan, narrow the selection with dir or assigned_to.", {
         code: "CURSOR_STALE", field: "cursor", retry: "after_refresh",
       });
     }
@@ -3003,17 +3020,25 @@ export function listScanTargets(db: Db, args: {
     const limit = boundedReadLimit(args.limit, LIST_LIMIT_DEFAULT);
     const pageParams = [...params];
     let sql = `SELECT path, done_at, done_by, assigned_to FROM scan_targets WHERE ${whereSql}`;
-    if (afterPath !== undefined) { sql += " AND path > ?"; pageParams.push(afterPath); }
+    if (afterPath !== undefined) { sql += " AND path >= ?"; pageParams.push(afterPath); }
     sql += " ORDER BY path LIMIT ?";
-    pageParams.push(limit + 1); // one extra row reveals whether a next page exists
+    pageParams.push(limit + (afterPath === undefined ? 1 : 2)); // lookahead plus the cursor row
     const fetched = db.prepare(sql).all(...pageParams) as {
       path: string; done_at: string | null; done_by: string | null; assigned_to: string | null;
     }[];
+    if (afterPath !== undefined && (fetched.shift()?.path !== afterPath || !fetched.length)) {
+      throw new LedgerError("Invalid list_files cursor. Use the next_cursor returned by the previous page.", {
+        code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+      });
+    }
     const hasNext = fetched.length > limit;
     const page = fetched.slice(0, limit);
     const nextCursor = hasNext && page.length > 0
       ? encodeScanCursor({ version: 1, ledger_id: ledger.id, scope, after_path: page[page.length - 1].path, fingerprint })
       : null;
+    if (version && nextCursor && !cached) {
+      scanPageMetadata.set(db, { ledgerId: ledger.id, scope, ...version, fingerprint, total, counts });
+    }
 
     const baseline = scanCompletionReader(db);
     return {

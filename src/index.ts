@@ -1458,7 +1458,7 @@ server.registerTool("reset_files", {
 }, (args) => run(() => resetScanFiles(db, args)));
 
 server.registerTool("list_files", {
-  description: "Filter scans by completion, directory or assignee. Counts cover the ledger's saved paths. New Git paths require add_files. For completed paths use status=done and check_files=true to compare hashes. file_changed=null means unknown, including missing files. Restart without a cursor on CURSOR_STALE.",
+  description: "Filter scans by completion, directory or assignee. Counts cover all saved paths. New Git paths require add_files. Use status=done and check_files=true to compare hashes. file_changed=null means unknown, including missing files. On CURSOR_STALE restart without a cursor. During active scans narrow by dir or assigned_to.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     status: lenientEnum(["pending", "done", "all"]).optional().describe("Default pending."),
@@ -1768,7 +1768,7 @@ server.registerTool("remove_list", {
 },(args)=>run(()=>removeList(db,args)));
 
 server.registerTool("mark_list_items_done", {
-  description: "Complete named task leaves. The optional JSON resolution applies only to pending tasks. For skipped tasks, read get_list_item and use append_task_note for additional findings. Pass expected_items to guard every task's owner and list revision. Optional counts guard against new evidence.",
+  description: "Complete named task leaves. The optional JSON resolution applies only to pending tasks. A skipped resolution may already be saved. Check get_list_item before adding new findings with append_task_note. Pass expected_items to guard every task's owner and list revision. Optional counts guard against new evidence.",
   inputSchema: z.strictObject({ item_ids:z.array(storedWorkId).min(1).max(1000),actor_id:actor,resolution:boundedJson.optional(),
     expected_items:z.array(reviewedItemOwner.extend({ item_id:storedWorkId })).min(1).max(1000).optional()
       .describe("One entry per distinct task. Copy list_id, list_revision and optional counts from get_list_item. Use zero for absent counts. attachment_count includes notes. Any conflict cancels the batch.") }),
