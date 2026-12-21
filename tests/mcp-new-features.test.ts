@@ -147,6 +147,28 @@ describe("argument checks that only the server makes", () => {
     expect(await refused("find_similar_to_draft", { mode: "location", ledger_id: ledger })).toContain("Location mode requires resolved line locations.");
   });
 
+  it("gives usable corrections for field selections, resolution filters and budget units", async () => {
+    const ledger_id = ledger, bug_id = await file({ title: "Wire correction" });
+    const fields = await refused("read_bug_fields", { ledger_id, bug_id, fields: ["title"] });
+    expect(fields).toContain('"selections":[{"field_path":["title"]}]');
+    expect(await ok("read_bug_fields", { ledger_id, bug_id, selections: [{ field_path: ["title"] }] }))
+      .toMatchObject({ outcomes: [{ kind: "field", value: "Wire correction" }] });
+    const resolution = await refused("search_bugs", { resolution: "fixed" });
+    expect(resolution).toContain("status accepts open, closed or all");
+    expect(resolution).toContain("list_bugs");
+    expect(await ok("list_bugs", { ledger_id, resolution: "fixed", actionable_only: false })).toHaveProperty("bugs");
+    expect(await refused("list_mcp_feedback", { resolution: "fixed" })).not.toContain("use status.");
+    expect(await refused("list_ledger_notes", { ledger_id, max_bytes: 1000 })).toContain("cannot enforce a byte limit");
+    expect(await refused("search_tasks", { max_chars: 1000 })).toContain("max_bytes in UTF-8 bytes");
+    expect(await refused("get_list_tree", { ledger_id, list_id: list })).toContain("use root_list_id");
+    expect(await refused("list_bug_notes", { ledger_id, bug_id, per_note_chars: 100 })).toContain("use max_chars_per_note");
+    const reportHint = await refused("report_bug", { ...report(), file: "src/a.ts", expected_behavior: "ok", actual_behavior: "fail" });
+    for (const field of ["location.path", "reproduction.expected", "reproduction.observed"]) expect(reportHint).toContain(field);
+    for (const field of ["parent_id", "child_id"]) {
+      expect(JSON.parse(await refused("find_projects", { [field]: "missing" }))).toMatchObject({ code: "PROJECT_NOT_FOUND", field });
+    }
+  });
+
   it("names the right parameter when a wrong one is sent", async () => {
     expect(await refused("search_bugs", { ledger_id: ledger })).toContain('"ledger_id": use ledger_ids.');
     expect(await refused("report_bug", { ...report(), observed: "o" })).toContain("belongs inside reproduction.");

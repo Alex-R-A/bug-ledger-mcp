@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, type Db } from "../src/db.js";
 import { addBug, addListItem, closeLedger, createLedger, createList, removeListItem } from "../src/ops.js";
 import {
-  createQueue, enqueueQueueItem, enqueueQueueItems, finishQueueItem, listQueueItems, listQueues,
+  createQueue, enqueueQueueItem, enqueueQueueItems, findQueueItems, finishQueueItem, listQueueItems, listQueues,
   parkQueueItem, releaseQueueItem, resumeQueueItem, takeQueueItem,
 } from "../src/queues.js";
 import { MAX_FIELD_CHARS } from "../src/util.js";
@@ -160,6 +160,10 @@ describe("what queue entries show about the work they point at", () => {
     expect(view()[1]).toEqual({ kind: "item", ledger_id: ledger, record_id: task, title: null, available: false });
     db.prepare("DELETE FROM work_events").run();
     expect(view()[1]).toEqual({ kind: "item", ledger_id: ledger, record_id: task, title: null, available: false });
+    const reference = { kind: "item" as const, ledger_id: ledger, record_id: task };
+    expect(findQueueItems(db, { reference })).toMatchObject({ total: 1, items: [{ reference: view()[1] }] });
+    refuses(() => findQueueItems(db, { reference: { ...reference, record_id: "missing" } }), "ITEM_NOT_FOUND", "reference.record_id");
+    refuses(() => add({ reference }), "ITEM_NOT_FOUND", "reference.record_id");
   });
 
   it("leaves data out unless asked, and then distinguishes no data from a saved null", () => {

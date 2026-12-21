@@ -95,7 +95,11 @@ function item(db: Db, itemId: string, includeData = true): ItemRow {
   if (!row) fail("Queue item not found.", "QUEUE_ITEM_NOT_FOUND", "item_id");
   return row;
 }
-function reference(db: Db, input: QueueReference): { kind: "bug" | "item"; id: string; ledger_id: string } {
+function lastItemLedger(db: Db, itemId: string) {
+  return db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
+    .pluck().get(itemId) as string | undefined;
+}
+function reference(db: Db, input: QueueReference, search = false): { kind: "bug" | "item"; id: string; ledger_id: string; storedOnly?: true } {
   if (!input || (input.kind !== "bug" && input.kind !== "item")) fail("reference.kind must be bug or item.", "INVALID_REFERENCE", "reference");
   text(input.ledger_id, "reference.ledger_id"); text(input.record_id, "reference.record_id", MAX_FIELD_CHARS, input.kind === "item");
   if (input.kind === "bug") {
@@ -103,10 +107,18 @@ function reference(db: Db, input: QueueReference): { kind: "bug" | "item"; id: s
     return { kind: "bug", id: resolved.uid, ledger_id: input.ledger_id };
   }
   getLedger(db, input.ledger_id);
-  const row = db.prepare("SELECT l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").get(input.record_id) as { ledger_id: string } | undefined;
-  if (!row) fail("The referenced list item does not exist.", "ITEM_NOT_FOUND", "reference.record_id");
-  if (row.ledger_id !== input.ledger_id) throw new LedgerError("The item belongs to another ledger. Call get_list_item for its current ledger_id, then enqueue it with that ledger_id.", {
-    code: "ITEM_WRONG_LEDGER", field: "reference.ledger_id", retry: "after_refresh", extra: { current_ledger_id: row.ledger_id },
+  const current = db.prepare("SELECT l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").pluck().get(input.record_id) as string | undefined;
+  const owner = current ?? (search ? lastItemLedger(db, input.record_id) : undefined);
+  if (owner === undefined) {
+    // Without history, each retained entry can confirm only its own saved address.
+    if (search && db.prepare("SELECT 1 FROM queue_items WHERE reference_kind='item' AND reference_id=? AND reference_ledger_id=? LIMIT 1")
+      .get(input.record_id, input.ledger_id)) {
+      return { kind: "item", id: input.record_id, ledger_id: input.ledger_id, storedOnly: true };
+    }
+    fail("The referenced list item does not exist.", "ITEM_NOT_FOUND", "reference.record_id");
+  }
+  if (owner !== input.ledger_id) throw new LedgerError("The item belongs to another ledger. Retry with current_ledger_id as reference.ledger_id.", {
+    code: "ITEM_WRONG_LEDGER", field: "reference.ledger_id", retry: "after_refresh", extra: { current_ledger_id: owner },
   });
   return { kind: "item", id: input.record_id, ledger_id: input.ledger_id };
 }
@@ -131,9 +143,7 @@ function referenceView(db: Db, row: ReferenceRow, includeBugResolution: boolean,
     });
     return { kind: "item" as const, ledger_id: target.ledger_id, record_id: row.reference_id!, ...itemTitle(target.content), available: true };
   }
-  const historical = db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
-    .get(row.reference_id) as { ledger_id: string } | undefined;
-  return { kind: "item" as const, ledger_id: historical?.ledger_id ?? row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
+  return { kind: "item" as const, ledger_id: lastItemLedger(db, row.reference_id!) ?? row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
 }
 function claimView(row: ClaimRow) {
   return { reservation_token: row.id, request_id: row.request_id, actor_id: row.actor_id, state: row.state,
@@ -475,7 +485,7 @@ export function findQueueItems(db: Db, args: {
   }
   return db.transaction(() => {
     const owners = args.ledger_ids && [...new Set(args.ledger_ids)].sort();
-    const target = args.reference === undefined ? undefined : reference(db, args.reference);
+    const target = args.reference === undefined ? undefined : reference(db, args.reference, true);
     const where: string[] = [], params: string[] = [];
     if (owners) {
       for (const owner of owners) { text(owner, "ledger_ids"); getLedger(db, owner); }
@@ -486,6 +496,7 @@ export function findQueueItems(db: Db, args: {
       where.push("i.queue_id=?"); params.push(queue(db, args.queue_id).id);
     }
     if (target) { where.push("i.reference_kind=? AND i.reference_id=?"); params.push(target.kind, target.id); }
+    if (target?.storedOnly) { where.push("i.reference_ledger_id=?"); params.push(target.ledger_id); }
     if (state !== "all") { where.push("i.state=?"); params.push(state); }
     if (args.reserved_by !== undefined) { where.push("c.actor_id COLLATE BINARY=?"); params.push(args.reserved_by); }
     if (args.unfinished_with_resolved_bug) {
@@ -500,6 +511,7 @@ export function findQueueItems(db: Db, args: {
       } else where.push("0");
     }
     const scope = digest(JSON.stringify(["find_queue_items", owners, target?.kind, target?.id, state, args.reserved_by,
+      ...(target?.storedOnly ? [{ stored_ledger_id: target.ledger_id }] : []),
       !!args.unfinished_with_resolved_bug, ...(args.queue_id === undefined ? [] : [{ queue_id: args.queue_id }]),
       ...(since ? [{ noted_since: since }] : []), ...(args.note_query === undefined ? [] : [args.note_query])]));
     const cursor = decode(args.cursor, scope), start = (cursor?.after ?? 0) as number;

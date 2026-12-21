@@ -2901,6 +2901,7 @@ function uniqueWorkIds(ids:string[]|undefined,field:string):string[]{
 }
 
 type ItemOwnerExpectation = { list_id: string; list_revision: number };
+type ItemEvidenceExpectation = { note_count?: number; attachment_count?: number };
 type ItemExpectation = ItemOwnerExpectation & { item_id: string };
 type ListOwnerExpectation = { ledger_id: string; parent_list_id: string | null; list_revision: number };
 type ListAssignmentExpectation = { list_id: string; ledger_id: string; list_revision: number };
@@ -2971,6 +2972,7 @@ function itemRecord(row: WorkItemRow, includeData = true, includeResolution = tr
 
 const TASK_ATTACHMENT = "ledger_id=? AND subject_kind='item' AND subject_id=?";
 export const TASK_NOTE_ROLE = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.role') END='note'";
+export const TASK_NOTE_ORDER = `${CREATED_AT_INSTANT} DESC,${CREATED_AT_FALLBACK} DESC,id DESC`;
 
 export function taskAttachmentCounts(db: Db, ledgerId: string, itemId: string): { attachment_count?: number; note_count?: number } {
   const counts = db.prepare(`SELECT COUNT(*) AS attachment_count, COUNT(*) FILTER (WHERE ${TASK_NOTE_ROLE}) AS note_count
@@ -2978,16 +2980,31 @@ export function taskAttachmentCounts(db: Db, ledgerId: string, itemId: string): 
   return counts.attachment_count ? counts : {};
 }
 
+function requireItemEvidence(db: Db, item: { ledger_id: string; id: string }, expected: ItemEvidenceExpectation | undefined,
+  field: "expected_items" | "expected_owner"): void {
+  if (expected?.note_count === undefined && expected?.attachment_count === undefined) return;
+  const counts = taskAttachmentCounts(db, item.ledger_id, item.id);
+  if ((expected.note_count !== undefined && expected.note_count !== (counts.note_count ?? 0))
+    || (expected.attachment_count !== undefined && expected.attachment_count !== (counts.attachment_count ?? 0))) {
+    throw new LedgerError("Item evidence changed. Review get_list_item and list_attachments before retrying.", {
+      code: "EVIDENCE_CHANGED", field, retry: "after_refresh", extra: { item_id: item.id, ...counts },
+    });
+  }
+}
+
 function taskNotes(db: Db, ledgerId: string, itemId: string, before?: string) {
   const where = `${TASK_ATTACHMENT} AND ${TASK_NOTE_ROLE}`;
-  const params = [ledgerId, itemId];
+  const params: (string | number)[] = [ledgerId, itemId];
+  let anchor = "";
   if (before !== undefined) {
     const at = db.prepare(`SELECT created_at FROM attachments WHERE ${where} AND id=?`).pluck().get(...params, before);
     if (typeof at !== "string") invalidNoteAnchor();
-    params.push(at, before);
+    const instant = timestampSortKey(at);
+    anchor = ` AND (${CREATED_AT_INSTANT},${CREATED_AT_FALLBACK},id)<(?,?,?)`;
+    params.push(instant, instant === UNKNOWN_TIMESTAMP_SORT_KEY ? at : "", before);
   }
-  const ids = db.prepare(`SELECT id FROM attachments WHERE ${where} ${before === undefined ? "" : "AND (created_at,id)<(?,?)"}
-    ORDER BY created_at DESC,id DESC LIMIT ?`).pluck().all(...params, NOTE_PAGE + 1) as string[];
+  const ids = db.prepare(`SELECT id FROM attachments WHERE ${where}${anchor}
+    ORDER BY ${TASK_NOTE_ORDER} LIMIT ?`).pluck().all(...params, NOTE_PAGE + 1) as string[];
   if (!ids.length && before === undefined) return {};
   const page = notePage(ids.map(note_id => ({ note_id })));
   return { ...page, notes: page.notes.map(({ note_id }) => {
@@ -3464,12 +3481,13 @@ export function moveListItem(db: Db, args: {
   return result;
 }
 
-export function removeListItem(db: Db, args: { item_id: string; actor_id: string; expected_owner?: ItemOwnerExpectation }) {
+export function removeListItem(db: Db, args: { item_id: string; actor_id: string; expected_owner?: ItemOwnerExpectation & ItemEvidenceExpectation }) {
   requireWorkActor(args.actor_id);
   immediateTx(db, () => {
     const item = getWorkItem(db,args.item_id);
     requireItemOwner(db, item, args.expected_owner);
     requireOpenLedger(db, item.ledger_id, {});
+    requireItemEvidence(db, item, args.expected_owner, "expected_owner");
     if (item.child_list_id !== null) {
       const child = getList(db, item.child_list_id);
       if (item.kind !== "list" || child.ledger_id !== item.ledger_id || child.parent_item_id !== item.id) {
@@ -3545,7 +3563,7 @@ export function removeList(db: Db,args:{list_id:string;actor_id:string;expected_
   return {removed:true};
 }
 
-export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: string; resolution?: unknown; expected_items?: (ItemExpectation & { note_count?: number; attachment_count?: number })[] }) {
+export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: string; resolution?: unknown; expected_items?: (ItemExpectation & ItemEvidenceExpectation)[] }) {
   requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.item_ids,"item_ids");
   const expectations = expectedItems(ids, args.expected_items);
   const resolution = jsonText(args.resolution, "resolution"); let marked = 0; let already = 0;
@@ -3554,16 +3572,7 @@ export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: s
     const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
     if (item.kind !== "task") throw new LedgerError("Only task items can be completed.", { code:"ITEM_NOT_TASK",field:"item_ids" });
     if (item.status === "done") { already++; continue; }
-    const expected = expectations?.get(id);
-    if (expected && (expected.note_count !== undefined || expected.attachment_count !== undefined)) {
-      const counts = taskAttachmentCounts(db, item.ledger_id, id);
-      if ((expected.note_count !== undefined && expected.note_count !== (counts.note_count ?? 0))
-        || (expected.attachment_count !== undefined && expected.attachment_count !== (counts.attachment_count ?? 0))) {
-        throw new LedgerError("Task evidence changed. Review get_list_item and list_attachments before completing this batch.", {
-          code: "EVIDENCE_CHANGED", field: "expected_items", retry: "after_refresh", extra: { item_id: id, ...counts },
-        });
-      }
-    }
+    requireItemEvidence(db, item, expectations?.get(id), "expected_items");
     const at = nowIso();
     db.prepare("UPDATE list_items SET status='done',resolution_json=?,completed_by=?,completed_at=? WHERE id=?").run(resolution,args.actor_id,at,id);
     recordWorkEvent(db,{ledger_id:item.ledger_id,list_id:item.list_id,subject_kind:"item",subject_id:id,

@@ -155,6 +155,57 @@ it("rejects stale reviews and resets atomically and replays only the original sc
   expect(await files("done")).toMatchObject([{ done_by: actor_id }, { done_by: "other" }]);
 });
 
+it("fetches one indexed ledger or project note within its owner and filters", async () => {
+  const [writer, reader] = clients, actor_id = "author";
+  await reader.listTools();
+  const other = createLedger(db, { project_key: "other", repo_path: join(work, "project"), name: "Other" }).ledger_id;
+  const project = async (ledger_id: string) => (await call<{ projects: { project_id: string }[] }>(reader,
+    "find_projects", { ledger_id })).projects[0].project_id;
+  for (const [kind, owner, foreign] of [
+    ["ledger", { ledger_id: ledger }, { ledger_id: other }],
+    ["project", { project_id: await project(ledger) }, { project_id: await project(other) }],
+  ] as const) {
+    const name = "list_" + kind + "_notes";
+    for (const text of ["First", "Second"]) await call(writer, "append_" + kind + "_note", { ...owner, actor_id, text });
+    const index = await call<{ notes: { note_id: string }[]; next_cursor: string }>(reader, name, { ...owner, limit: 1, include_text: false });
+    expect(index.notes[0]).not.toHaveProperty("text");
+    const { note_id } = index.notes[0];
+    const result = await call<{ notes: { text: string }[] }>(reader, name, { ...owner, note_id });
+    expect(result).toMatchObject({ total: 1, returned: 1, notes: [{ note_id }], next_cursor: null });
+    const query = result.notes[0].text.toUpperCase();
+    const filtered = await call<typeof index>(reader, name, { ...owner, note_id, query, include_text: false });
+    expect(filtered.notes).toEqual(index.notes);
+    expect(await call(reader, name, { ...owner, note_id, query: "missing" })).toMatchObject({ total: 0, notes: [] });
+    expect(await call(reader, name, { ...foreign, note_id })).toMatchObject({ total: 0, notes: [] });
+    expect(error(await reader.callTool({ name, arguments: { ...owner, note_id, cursor: index.next_cursor } })).code).toBe("CURSOR_MISMATCH");
+  }
+});
+
+it("finds retained queue references after a task moves and is removed, without allowing new links", async () => {
+  const [reader, writer] = clients, actor_id = "lead", ledger_id = ledger;
+  await reader.listTools();
+  const target = createLedger(db, { project_key: "queue-sdk", repo_path: join(work, "project"), name: "Archive" }).ledger_id;
+  const { list_id } = createList(db, { ledger_id, name: "Source", actor_id });
+  const target_list_id = createList(db, { ledger_id: target, name: "Target", actor_id }).list_id;
+  const { item_id } = addListItem(db, { list_id, actor_id, content: "Inspect" });
+  const { queue_id } = createQueue(db, { ledger_id, name: "Jobs", mode: "fifo", actor_id }).queue;
+  const reference = { kind: "item" as const, ledger_id, record_id: item_id };
+  const queued = enqueueQueueItem(db, { queue_id, actor_id, request_id: "original", reference }).item;
+  await call(writer, "move_item_across_ledgers", { item_id, source_list_id: list_id, target_list_id,
+    expected_source_revision: 2, expected_target_revision: 1, actor_id });
+  const name = "find_queue_items", moved = { ...reference, ledger_id: target };
+  const failed = async () => error(await reader.callTool({ name, arguments: { reference } }));
+  expect((await failed()).error).not.toContain("enqueue");
+  await call(writer, "remove_list_item", { item_id, actor_id });
+  expect(await failed()).toMatchObject({ code: "ITEM_WRONG_LEDGER", current_ledger_id: target });
+  expect(await call(reader, name, { reference: moved, ledger_ids: [ledger], queue_id }))
+    .toMatchObject({ total: 1, items: [{ item_id: queued.item_id, reference: { ...moved, available: false } }] });
+  expect(await call(reader, name, { reference: moved, ledger_ids: [target] })).toMatchObject({ total: 0 });
+  expect(error(await writer.callTool({ name: "enqueue_queue_item", arguments: { actor_id, queue_id, request_id: "new", reference: moved } })))
+    .toMatchObject({ code: "ITEM_NOT_FOUND" });
+  expect(await call(reader, "list_queue_items", { queue_id })).toMatchObject({ total: 1 });
+});
+
 it("replays one project note across clients after later edits and scopes literal searches to the query", async () => {
   const [one, two] = clients, actor_id = "owner";
   await one.listTools();
@@ -270,6 +321,57 @@ describe("append-only follow-ups across two MCP sessions", () => {
       expect(second.next_cursor).toBeNull();
       expect([first[key][0].item_id, second[key][0].item_id].sort()).toEqual(a[key].sort());
     }
+  });
+
+  it("rejects removal after late notes or other evidence without changing the task or history", async () => {
+    const [reader, writer] = clients, actor_id = "reader", ledger_id = ledger;
+    await reader.listTools();
+    const { list_id } = createList(db, { ledger_id, actor_id, name: "Review" });
+    const { item_id } = addListItem(db, { list_id, actor_id, content: "Check results" });
+    const owner = { ledger_id, item_id };
+    const { list_revision } = await call<{ list_revision: number }>(reader, "get_list_item", { item_id });
+    const args = (counts: object) => ({ item_id, actor_id, expected_owner: { list_id, list_revision, ...counts } });
+    const reject = async (counts: object) => error(await reader.callTool({ name: "remove_list_item", arguments: args(counts) }));
+    const saved = await call<Receipt>(writer, "append_task_note", { ...owner, ...note });
+    expect(await reject({ note_count: 0 })).toMatchObject({ code: "EVIDENCE_CHANGED", field: "expected_owner", note_count: 1 });
+    await call(writer, "add_attachment", { ...owner, name: "Trace", content: "new", actor_id: "writer" });
+    expect(await reject({ note_count: 1, attachment_count: 1 })).toMatchObject({ code: "EVIDENCE_CHANGED", attachment_count: 2 });
+    expect(await call(reader, "list_work_history", owner)).toMatchObject({ events: [{ event_type: "created" }] });
+    expect(await call(reader, "get_list_item", { item_id })).toMatchObject({ list_revision, item: { note_count: 1, attachment_count: 2 } });
+    expect(await call(reader, "remove_list_item", args({ note_count: 1, attachment_count: 2 }))).toEqual({ removed: true });
+    expect(await call(reader, "list_attachments", owner)).toMatchObject({ total: 2 });
+    expect(await call(reader, "read_attachment", { attachment_id: saved.note_id })).toMatchObject({ value: note.text });
+  });
+
+  it("agrees on task note instants across offsets, ties, paging and prior work", async () => {
+    const [reader, writer] = clients, actor_id = "reader", ledger_id = ledger;
+    await reader.listTools();
+    const { list_id } = createList(db, { ledger_id, actor_id, name: "Handoffs" });
+    const { item_id } = addListItem(db, { list_id, actor_id, content: "Instructions" });
+    const add = async (time: string, text: string) => {
+      const { note_id } = await call<Receipt>(writer, "append_task_note", { ledger_id, item_id, actor_id, request_id: text, text });
+      db.prepare("UPDATE attachments SET created_at=? WHERE id=?").run(time, note_id);
+      return note_id;
+    };
+    const early = await add("2026-11-01T10:00:00+02:00", "handoff run");
+    const latest = await add("2026-11-01T09:00:00Z", "handoff stop");
+    const middle = [];
+    for (let i = 9; i >= 2; i--) middle.push(await add(`2026-11-01T08:0${i}:00Z`, "middle " + i));
+    const tied = [await add("2026-11-01T08:01:00Z", "tie A"), await add("2026-11-01T07:01:00-01:00", "tie B")].sort().reverse();
+    const ledger_ids = [ledger_id];
+    for (const filter of [{}, { noted_since: "2026-11-01T08:00:00Z" }]) {
+      expect(await call(reader, "search_tasks", { ledger_ids, query: "handoff", ...filter }))
+        .toMatchObject({ tasks: [{ matching_note_id: latest }] });
+    }
+    expect(await call(reader, "search_prior_work", { ledger_ids, questions: ["handoff run"] }))
+      .toMatchObject({ results: [{ notes: { latest_id: latest, match_id: early, newer_than_match: 11 } }] });
+    const unknown = await add("unknown", "undated");
+    const first = await call<Page>(reader, "get_list_item", { item_id });
+    expect(first.next_before_note_id).toBe(tied[0]);
+    const second = await call<Page>(reader, "get_list_item", { item_id, before_note_id: first.next_before_note_id });
+    expect(second.next_before_note_id).toBeNull();
+    expect([...first.notes, ...second.notes].map(n => n.note_id)).toEqual([latest, ...middle, ...tied, early, unknown]);
+    expect((await call<Page>(reader, "get_list_item", { item_id, before_note_id: unknown })).notes).toEqual([]);
   });
 
   it("checks late task evidence across the whole batch and finds the newest qualifying note", async () => {

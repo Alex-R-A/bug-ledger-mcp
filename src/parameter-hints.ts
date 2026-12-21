@@ -3,10 +3,9 @@ import { z } from "zod";
 // Names callers used in practice that share no word with the real parameter.
 const ALIASES: Record<string, string[]> = {
   reply_query: ["note_query"], previous_assigned_to: ["expected_assigned_to"], expected_invariant: ["invariant"],
-  refs: ["references"], fields: ["selections"], sections: ["selections"], contents: ["content"],
+  refs: ["references"], contents: ["content"], list_id: ["root_list_id"], per_note_chars: ["max_chars_per_note"],
   query: ["name_fragment", "title_fragment"], name_contains: ["name_fragment"], title_fragment: ["query"],
-  max_bytes: ["max_chars"], max_chars: ["max_bytes"], resolution: ["status"], file: ["path", "location"],
-  summary: ["title"], expected_behavior: ["reproduction"], actual_behavior: ["reproduction"],
+  file: ["path"], summary: ["title"],
 };
 
 type Shape = Record<string, unknown>;
@@ -38,6 +37,18 @@ export function unknownParameterMessage(keys: readonly string[], shape: Shape | 
   const names = Object.keys(shape);
   const hints = keys.slice(0, 5).map(key => {
     const label = JSON.stringify(key.slice(0, 64));
+    if (key === "max_bytes" && names.includes("max_chars")) return `${label} is unsupported. max_chars counts UTF-16 units and cannot enforce a byte limit.`;
+    if (key === "max_chars" && names.includes("max_bytes")) return `${label} is unsupported. Choose max_bytes in UTF-8 bytes for the serialized result_data.`;
+    if ((key === "fields" || key === "sections") && names.includes("selections")) {
+      return `${label} is unsupported. Pass one object per field, e.g. "selections":[{"field_path":["title"]}].`;
+    }
+    if (key === "resolution" && names.includes("status") && names.includes("commit_hash")) {
+      return `${label} is unsupported. status accepts open, closed or all. For an exact resolution use list_bugs with one ledger_id and actionable_only=false.`;
+    }
+    if (key === "file" && names.includes("location")) return `${label} belongs in location.path. Include start_line or snippet.`;
+    if ((key === "expected_behavior" || key === "actual_behavior") && names.includes("reproduction")) {
+      return `${label} belongs in reproduction.${key === "expected_behavior" ? "expected" : "observed"}. Supply steps, observed and expected together.`;
+    }
     const parent = names.find(name => Object.hasOwn(shapeOf(shape[name]) ?? {}, key));
     const match = closest(key, names);
     if (match !== undefined) return `${label}: use ${match}.`;

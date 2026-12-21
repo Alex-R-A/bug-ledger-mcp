@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText, taskAttachmentCounts, TASK_NOTE_ROLE } from "./ops.js";
+import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -141,18 +141,25 @@ export function appendLedgerNote(db: Db, args: { ledger_id: string; actor_id: st
   }).immediate());
 }
 
-export function listLedgerNotes(db: Db, args: { ledger_id: string; query?: string; cursor?: string; limit?: number; max_chars?: number; order?: "oldest" | "newest"; include_text?: boolean }) {
+export function listLedgerNotes(db: Db, args: { ledger_id: string; note_id?: string; query?: string; cursor?: string; limit?: number; max_chars?: number; order?: "oldest" | "newest"; include_text?: boolean }) {
   const pageLimit = limit(args.limit), budget = args.max_chars ?? MAX_FIELD_CHARS;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > MAX_FIELD_CHARS) fail(`max_chars must be between 1 and ${MAX_FIELD_CHARS}.`, "INVALID_MAX_CHARS", "max_chars");
   if (args.order !== undefined && args.order !== "oldest" && args.order !== "newest") fail("Use oldest or newest.", "INVALID_FIELD", "order");
   const newest = args.order === "newest";
+  let filter = "ledger_id=?";
+  const params = [args.ledger_id];
+  if (args.note_id !== undefined) {
+    text(args.note_id, "note_id");
+    filter += " AND id=?";
+    params.push(args.note_id);
+  }
   if (args.query !== undefined) {
     text(args.query, "query");
     registerTextContains(db);
+    filter += " AND ledger_text_contains(text,?)";
+    params.push(args.query);
   }
-  const filter = args.query === undefined ? "ledger_id=?" : "ledger_id=? AND ledger_text_contains(text,?)";
-  const params = args.query === undefined ? [args.ledger_id] : [args.ledger_id, args.query];
-  const scope = JSON.stringify({ ledger_id: args.ledger_id, order: newest ? "newest" : undefined, query: args.query });
+  const scope = JSON.stringify({ ledger_id: args.ledger_id, order: newest ? "newest" : undefined, query: args.query, note_id: args.note_id });
   registerTimestampSortKey(db);
   return db.transaction(() => {
     ledger(db, args.ledger_id);
@@ -353,7 +360,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     ].filter(Boolean).join(" AND ");
     const noteMatch = `(SELECT a.id FROM attachments a WHERE a.ledger_id=l.ledger_id AND a.subject_kind='item' AND a.subject_id=i.id
       AND CASE WHEN ${TASK_NOTE_ROLE} THEN ${noteConditions} END=1
-      ORDER BY a.created_at DESC,a.id DESC LIMIT 1)`;
+      ORDER BY ${TASK_NOTE_ORDER} LIMIT 1)`;
     const matchColumn = notedSince ? `,${noteMatch} AS hit`
       : searchNotes ? `,CASE WHEN ledger_text_contains(i.content,?) THEN 1 ELSE ${noteMatch} END AS hit`
       : matchesContent ? ",i.content" : "";

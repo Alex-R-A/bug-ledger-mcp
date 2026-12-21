@@ -366,6 +366,13 @@ from the first `get_list_item` page, using zero for absent counts. Attachments
 include notes. A mismatch on a pending task cancels the batch with
 `EVIDENCE_CHANGED`. Review the evidence before retrying.
 
+For `remove_list_item`, pass `expected_owner` with the `item.list_id` and
+`list_revision` from one `get_list_item` read. To detect new evidence, include
+`note_count` and `attachment_count` in the same object. Copy both from
+`item`, using zero for an absent count. Adding evidence leaves the list
+revision unchanged. A count mismatch returns `EVIDENCE_CHANGED` and leaves
+the item in place.
+
 `remaining_work` and `list_items` return full text by default. Set `max_bytes`
 (1 to 1048576) for previews up to 240 UTF-16 units. Task previews skip leading
 whitespace and stop at the first line break. The budget covers the entire
@@ -554,6 +561,11 @@ another note. The `query` filter matches a literal substring, ignoring case.
 `newest` and `limit` to 1 for the latest note. Use `include_text:false` for
 metadata only. Keep the same order and query when paging.
 
+To read one indexed note, call `list_project_notes` with `project_id` and
+`note_id`, or `list_ledger_notes` with `ledger_id` and `note_id`. Omit
+`cursor` and `include_text`. The note must belong to that owner and match
+any supplied `query`. A missing match returns an empty page.
+
 Use `append_task_note` with `ledger_id` and `item_id` for a pending or
 completed task. Notes follow the task across moves. They leave the list
 revision, completion and work history intact. Full task reads and untruncated results
@@ -562,6 +574,11 @@ show `attachment_count` when positive and `note_count` for the subset with
 role. Use `list_attachments` for other evidence. For a long existing note,
 continue with `read_attachment` using `note_id` as `attachment_id` and
 `next_offset` as `offset`.
+
+For task notes, `get_list_item`, `search_tasks` and `search_prior_work`
+compare timestamps by instant across time zones. Ties use note ID as a
+stable ordering key. Unknown times sort as oldest. If a review spans an
+upgrade, restart from the newest page to pick up the corrected order.
 
 Use `append_queue_item_note` with `queue_id` and the queue entry's own
 `item_id` to add a correction in any state. It preserves the original result,
@@ -621,6 +638,10 @@ alongside `ledger_ids`. Keep the same filters on subsequent pages.
 Starting with a bug or task, use `find_queue_items` with a `reference` containing
 `kind` (`bug` or `item`), current `ledger_id` and `record_id`. Omit `ledger_ids`
 to find entries in queues owned elsewhere. Supplying it restricts queue owners.
+For a removed task, copy only `kind`, `ledger_id` and `record_id` from the
+retained reference. The ledger is the task's last known owner, falling back
+to the saved address if work history is missing. Matches show
+`available:false`. New queue entries still require a live target.
 Use `reserved_by` for an exact active worker label or `state` for a queue state.
 `unfinished_with_resolved_bug:true` finds outstanding work linked to closed
 bugs. Follow-up checks may still be necessary. Nothing is finished automatically.

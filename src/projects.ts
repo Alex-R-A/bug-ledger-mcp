@@ -42,11 +42,11 @@ function id(prefix: "P" | "N"): string { return `${prefix}-${newLedgerId().slice
 function immediate<T>(db: Db, action: () => T): T { return db.transaction(action).immediate(); }
 function snapshot<T>(db: Db, action: () => T): T { return db.transaction(action).deferred(); }
 
-function projectRow(db: Db, projectId: string): ProjectRow {
-  text(projectId, "project_id");
+function projectRow(db: Db, projectId: string, field = "project_id"): ProjectRow {
+  text(projectId, field);
   const row = db.prepare(`SELECT ${PROJECT_COLUMNS} FROM projects WHERE id=?`).get(projectId) as ProjectRow | undefined;
   if (!row) throw new LedgerError(`No project with id "${projectId}". Use find_projects with the stored project_key or a name_fragment and copy the returned project_id.`, {
-    code: "PROJECT_NOT_FOUND", field: "project_id", retry: "after_refresh",
+    code: "PROJECT_NOT_FOUND", field, retry: "after_refresh",
   });
   if (!Number.isSafeInteger(row.revision) || row.revision < 1) {
     throw new LedgerError("The stored project revision is invalid.", { code: "PROJECT_REVISION_INVALID", extra: { project_id: projectId } });
@@ -229,8 +229,8 @@ export function unlinkChildProject(db: Db, args: ProjectLinkMutation) { return e
 function editChildProject(db: Db, args: ProjectLinkMutation, link: boolean) {
   actor(args);
   return immediate(db, () => {
-    const parent = projectRow(db, args.parent_id); expected(parent, args.expected_revision);
-    const child = projectRow(db, args.child_id);
+    const parent = projectRow(db, args.parent_id, "parent_id"); expected(parent, args.expected_revision);
+    const child = projectRow(db, args.child_id, "child_id");
     if (parent.id === child.id) throw new LedgerError("A project cannot be its own child.", { code: "PROJECT_CYCLE", field: "child_id" });
     const exists = !!db.prepare("SELECT 1 FROM project_links WHERE parent_id=? AND child_id=?").get(parent.id, child.id), changed = exists !== link;
     if (link) {
@@ -302,8 +302,8 @@ export function findProjects(db: Db, args: PageArgs & { project_key?: string; na
   if (args.name_fragment !== undefined) text(args.name_fragment, "name_fragment");
   if (args.name_fragment !== undefined) registerTextContains(db);
   return snapshot(db, () => {
-    if (args.parent_id !== undefined) projectRow(db, args.parent_id);
-    if (args.child_id !== undefined) projectRow(db, args.child_id);
+    if (args.parent_id !== undefined) projectRow(db, args.parent_id, "parent_id");
+    if (args.child_id !== undefined) projectRow(db, args.child_id, "child_id");
     if (args.ledger_id !== undefined) requireLedger(db, args.ledger_id);
     // Explicit project keys include preserved legacy keys; discovery matches raw keys exactly.
     const scope = createHash("sha256").update(JSON.stringify(["projects", args.project_key ?? null, args.name_fragment ?? null, args.parent_id ?? null,
@@ -325,21 +325,24 @@ export function findProjects(db: Db, args: PageArgs & { project_key?: string; na
 }
 
 export function listProjectNotes<IncludeText extends boolean = true>(db: Db, args: PageArgs & {
-  project_id: string; query?: string; order?: "oldest" | "newest"; include_text?: IncludeText;
+  project_id: string; note_id?: string; query?: string; order?: "oldest" | "newest"; include_text?: IncludeText;
 }) {
   const options = pageOptions(args);
   registerTimestampSortKey(db);
   if (args.order !== undefined && args.order !== "oldest" && args.order !== "newest") {
     throw new LedgerError("Use oldest or newest.", { code: "INVALID_FIELD", field: "order" });
   }
-  const { query } = args, newest = args.order === "newest";
+  const { query, note_id } = args, newest = args.order === "newest";
+  if (note_id !== undefined) text(note_id, "note_id");
   if (query !== undefined) { text(query, "query"); registerTextContains(db); }
   return snapshot(db, () => {
     const project = projectRow(db, args.project_id);
-    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query]), ...(newest ? [{ newest }] : [])]);
+    const scope = JSON.stringify(["project_notes", project.id, "instant", ...(query === undefined ? [] : [query]),
+      ...(newest ? [{ newest }] : []), ...(note_id === undefined ? [] : [{ note_id }])]);
     const previous = cursor(args.cursor, scope);
-    const where = "project_id=?" + (query === undefined ? "" : " AND ledger_text_contains(text,?)=1");
-    let after = "", params: unknown[] = query === undefined ? [project.id] : [project.id, query];
+    let where = "project_id=?", after = "", params: unknown[] = [project.id];
+    if (note_id !== undefined) { where += " AND id=?"; params.push(note_id); }
+    if (query !== undefined) { where += " AND ledger_text_contains(text,?)=1"; params.push(query); }
     const columns = [CREATED_AT_INSTANT, CREATED_AT_FALLBACK, "id"];
     const order = columns.map(column => newest ? column + " DESC" : column).join(",");
     const info = fingerprint(db.prepare(`SELECT id,created_at FROM project_notes WHERE ${where} ORDER BY ${order}`).raw().iterate(...params) as Iterable<unknown[]>);

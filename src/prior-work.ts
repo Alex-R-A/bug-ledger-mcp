@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Db } from "./db.js";
 import type { RecordEndpoint } from "./extended-ops.js";
 import { resolveBugRef } from "./identity.js";
-import { getLedger, makeCanonicalResolver, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
+import { getLedger, makeCanonicalResolver, TASK_NOTE_ORDER, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
 import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer } from "./compact-reads.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
 import { canonicalTags, formatBugId, isDeferredJsonNumber, LedgerError, parseJsonArray, parseStoredJson } from "./util.js";
@@ -139,7 +139,7 @@ function readers(db: Db, selected: Set<string>, data: boolean) {
   // Sort only metadata. A role=note attachment can be much larger than append_task_note allows.
   const taskNotes = db.prepare(`SELECT id AS attachment_id,content_hash AS hash,char_length,byte_length,created_at,created_by
     FROM attachments WHERE ledger_id=? AND subject_kind='item' AND subject_id=? AND ${TASK_NOTE_ROLE}
-    ORDER BY created_at DESC,id DESC`);
+    ORDER BY ${TASK_NOTE_ORDER}`);
   const locations = db.prepare("SELECT path FROM bug_locations WHERE ledger_id=? AND bug_seq=? ORDER BY idx");
   const dataField = db.prepare("SELECT data_json FROM list_items WHERE id=?");
 
