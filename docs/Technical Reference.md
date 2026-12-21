@@ -307,7 +307,8 @@ work state. `remaining_work` and
 `ledger_summary` separately count unfinished queue entries that block sealing.
 Use `remaining_work` with `assigned_to:null` to find unassigned bugs and
 pending tasks. Omit the filter to see all assignees. The separate queue count
-always covers the whole ledger or project.
+always covers the whole ledger or project. Tasks sort by ID within each
+ledger. Use `list_items` for the order of a plan.
 
 Unassigned bugs can be blocked or already in progress. Each bug in
 `remaining_work` has two flags. `has_work_state` means a work label is set.
@@ -327,6 +328,10 @@ Changing a duplicate target or directed reference counts on the source bug
 only. Adding a related link leaves both bugs out of the feed unless they
 change separately. For current relationships, check `list_related_links`
 and `list_bug_references` with `direction:"incoming"` on the latter.
+Both readers show each available bug's current `resolution`, `verdict`
+and `actionable` flag. Follow `canonical_bug_ref` on a duplicate to
+check the root separately. Links to live tasks show `task_status`.
+Retrying a keyed addition returns the original write receipt.
 
 The ledger and project filters use each bug's current owner, including for
 events before a move. An unreadable note or attachment timestamp on a bug
@@ -731,6 +736,8 @@ To recover a note, page through `list_work_history` with `item_id` and any
 `ledger_id` that held the task. Call `list_attachments` with the same
 `item_id` and the `ledger_id` from the `removed` event. For entries with
 `metadata.role` equal to `note`, pass `attachment_id` to `read_attachment`.
+The index uses attachment ID order. Compare `created_at` across pages to
+reconstruct the timeline. Equal timestamps do not establish write order.
 
 For task notes, `get_list_item`, `search_tasks` and `search_prior_work`
 compare timestamps by instant across time zones. Ties use note ID as a
@@ -786,9 +793,11 @@ A linked record has its own separate `record_id`. The reply includes any
 recorded result. Set `include_data` to true for the original data. Both
 `get_queue_item` and `list_queue_items` accept `include_bug_resolution:true`
 to show a linked bug's resolution, verdict, actionable status and any
-canonical duplicate reference. For a linked task, `available:true` means
-it still exists. Pass `reference.record_id` as `item_id` to `get_list_item`
-and check `item.status`. Queue work can remain after task completion.
+canonical duplicate reference. `find_queue_items` includes these by default.
+All three reads show `reference.task_status` for a live task. Legacy tasks
+with no status count as pending. Removed items have `available:false`.
+Neither removed items nor nested lists have a task status. Completing
+a task leaves its queue entry unchanged.
 
 Use `list_id` in `search_tasks` for direct tasks in one list, excluding nested
 lists. Use `queue_id` in `find_queue_items` for one queue. Both filters apply

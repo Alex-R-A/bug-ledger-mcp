@@ -5,8 +5,8 @@ import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef } from "./identity.js";
 import { appendRecordNote, hasRecordNotes, matchingNoteColumn, noteSince, requireNoteCount, NOTE_CHARS, recordNoteCount, recordNotes, type NoteInput, type NotePageArgs } from "./record-notes.js";
 import { registerTextContains } from "./text-search.js";
-import { getLedger, isActionableBug, makeCanonicalResolver, requireOpenLedger } from "./ops.js";
-import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, formatBugId, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
+import { getLedger, lastItemLedger, makeReferenceReader, requireOpenLedger } from "./ops.js";
+import { LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, VERDICTS, assertWellFormedText, itemTitle, nowIso, parseEnum, parseStoredJson, stringifyJsonValue } from "./util.js";
 
 type QueueMode = "fifo" | "lifo";
 type ItemState = "waiting" | "reserved" | "parked" | "done";
@@ -32,9 +32,9 @@ export const queueItemOutput = z.strictObject({
   item_id: z.string(), queue_id: z.string(), sequence: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   content: z.string(), state: z.enum(["waiting", "reserved", "parked", "done"]),
   reference: z.strictObject({ kind: z.enum(["bug", "item"]), ledger_id: z.string(), record_id: z.string(), title: z.string().nullable(), available: z.boolean(),
-    title_truncated: z.literal(true).optional(),
+    title_truncated: z.literal(true).optional(), task_status: z.enum(["pending", "done"]).optional(),
     resolution: z.enum(RESOLUTIONS).optional(), verdict: z.enum(VERDICTS).optional(),
-    actionable: z.boolean().describe("True for an unresolved, unrefuted report without a duplicate classification. Follow a duplicate's canonical reference for any remaining bug work.").optional(),
+    actionable: z.boolean().describe("True for open, unrefuted bugs without a duplicate link. Follow canonical_bug_ref for a duplicate.").optional(),
     canonical_bug_ref: z.strictObject({ ledger_id: z.string(), bug_id: z.string() }).optional() }).nullable(),
   enqueued_by: z.string(), created_at: z.string(),
   reservation: z.strictObject({ reservation_token: z.string(), actor_id: z.string(), reserved_at: z.string() }).nullable(),
@@ -95,10 +95,6 @@ function item(db: Db, itemId: string, includeData = true): ItemRow {
   if (!row) fail("Queue item not found.", "QUEUE_ITEM_NOT_FOUND", "item_id");
   return row;
 }
-function lastItemLedger(db: Db, itemId: string) {
-  return db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
-    .pluck().get(itemId) as string | undefined;
-}
 function reference(db: Db, input: QueueReference, search = false): { kind: "bug" | "item"; id: string; ledger_id: string; storedOnly?: true } {
   if (!input || (input.kind !== "bug" && input.kind !== "item")) fail("reference.kind must be bug or item.", "INVALID_REFERENCE", "reference");
   text(input.ledger_id, "reference.ledger_id"); text(input.record_id, "reference.record_id", MAX_FIELD_CHARS, input.kind === "item");
@@ -123,25 +119,20 @@ function reference(db: Db, input: QueueReference, search = false): { kind: "bug"
   return { kind: "item", id: input.record_id, ledger_id: input.ledger_id };
 }
 type ReferenceRow = Pick<ItemRow, "id" | "queue_id" | "reference_kind" | "reference_id" | "reference_ledger_id">;
-function referenceView(db: Db, row: ReferenceRow, includeBugResolution: boolean, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>) {
+function referenceView(db: Db, row: ReferenceRow, reader: ReturnType<typeof makeReferenceReader>) {
   if (!row.reference_kind) return null;
   if (row.reference_kind === "bug") {
-    const target = db.prepare(`SELECT ledger_id,seq,public_id,title${includeBugResolution ? ",resolution,verdict,duplicate_of_uid" : ""} FROM bugs WHERE uid=?`).get(row.reference_id) as {
-      ledger_id: string; seq: number; public_id: string | null; title: string;
-      resolution: typeof RESOLUTIONS[number]; verdict: string; duplicate_of_uid: string | null;
-    } | undefined;
-    return target
-      ? { kind: "bug" as const, ledger_id: target.ledger_id, record_id: target.public_id ?? formatBugId(target.seq), title: target.title, available: true,
-        ...(includeBugResolution ? { resolution: target.resolution, verdict: target.verdict, actionable: isActionableBug(target),
-          ...(target.duplicate_of_uid == null ? {} : { canonical_bug_ref: (resolveCanonical ?? makeCanonicalResolver(db))(target.duplicate_of_uid).ref }) } : {}) }
-      : { kind: "bug" as const, ledger_id: row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
+    const target = reader.bug(row.reference_id!);
+    if (!target) return { kind: "bug" as const, ledger_id: row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
+    const { bug_id, ...details } = target;
+    return { kind: "bug" as const, ...details, record_id: bug_id, available: true };
   }
-  const target = db.prepare("SELECT l.ledger_id,i.content FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").get(row.reference_id) as { ledger_id: string; content: string } | undefined;
+  const target = reader.item(row.reference_id!);
   if (target) {
-    if (typeof target.content !== "string") throw new LedgerError("Invalid stored queue reference title.", {
+    if (typeof target.title !== "string") throw new LedgerError("Invalid stored queue reference title.", {
       code: "INVALID_STORED_DATA", field: "reference.title", retry: "manual_decision", extra: { queue_id: row.queue_id, item_id: row.id },
     });
-    return { kind: "item" as const, ledger_id: target.ledger_id, record_id: row.reference_id!, ...itemTitle(target.content), available: true };
+    return { kind: "item" as const, ...target, record_id: row.reference_id!, ...itemTitle(target.title), available: true };
   }
   return { kind: "item" as const, ledger_id: lastItemLedger(db, row.reference_id!) ?? row.reference_ledger_id!, record_id: row.reference_id!, title: null, available: false };
 }
@@ -149,13 +140,13 @@ function claimView(row: ClaimRow) {
   return { reservation_token: row.id, request_id: row.request_id, actor_id: row.actor_id, state: row.state,
     reserved_at: row.reserved_at, finished_at: row.finished_at, finished_by: row.finished_by };
 }
-function itemView(db: Db, row: ItemRow, includeData = true, includeBugResolution = false, resolveCanonical?: ReturnType<typeof makeCanonicalResolver>) {
+function itemView(db: Db, row: ItemRow, includeData = true, reader = makeReferenceReader(db, "none")) {
   const active = row.state === "reserved" && row.active_claim_id
     ? db.prepare("SELECT id,actor_id,reserved_at FROM queue_claims WHERE id=?").get(row.active_claim_id) as Pick<ClaimRow, "id" | "actor_id" | "reserved_at"> | undefined : undefined;
   const outcome = row.state === "done" ? storedResult(db, row.id) : undefined;
   const result = { item_id: row.id, queue_id: row.queue_id, sequence: row.seq, content: row.content, state: row.state,
     ...recordNoteCount(db, "queue", row.id),
-    reference: referenceView(db, row, includeBugResolution, resolveCanonical), enqueued_by: row.enqueued_by, created_at: row.created_at,
+    reference: referenceView(db, row, reader), enqueued_by: row.enqueued_by, created_at: row.created_at,
     reservation: active ? { reservation_token: active.id, actor_id: active.actor_id, reserved_at: active.reserved_at } : null,
     completed_by: row.completed_by, completed_at: row.completed_at,
     parked_reason: row.parked_reason, parked_by: row.parked_by, parked_at: row.parked_at,
@@ -537,7 +528,7 @@ export function findQueueItems(db: Db, args: {
       FROM queue_items i JOIN queues q ON q.id=i.queue_id
       LEFT JOIN queue_claims c ON i.state='reserved' AND c.id=i.active_claim_id AND c.state='reserved'
       ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY q.ledger_id,i.queue_id,i.seq`).iterate(...params) as Iterable<Match>;
-    const hash = createHash("sha256"), items = [], canonical = makeCanonicalResolver(db);
+    const hash = createHash("sha256"), items = [], reader = makeReferenceReader(db, "all");
     let total = 0, chars = 0, full = false;
     for (const row of rows) {
       hash.update(JSON.stringify([row.id, row.queue_revision]));
@@ -547,7 +538,7 @@ export function findQueueItems(db: Db, args: {
         reserved_by: row.reserved_by, reserved_at: row.reserved_at, parked_reason: row.parked_reason,
         ...(row.matching_note_id && { matching_note_id: row.matching_note_id }),
         ...recordNoteCount(db, "queue", row.id),
-        reference: referenceView(db, row, true, canonical) };
+        reference: referenceView(db, row, reader) };
       const length = JSON.stringify(value).length;
       if (items.length && chars + length > budget) { full = true; continue; }
       items.push(value); chars += length;
@@ -592,7 +583,7 @@ export function getQueueItem(db: Db, args: NotePageArgs & { queue_id: string; it
     const row = db.prepare(`SELECT ${ITEM_COLUMNS}${includeData ? ",data_json" : ""} FROM queue_items WHERE queue_id=? AND ${key}=?`)
       .get(owner.id, args.sequence ?? args.item_id) as ItemRow | undefined;
     if (!row) fail("No such entry in this queue. Check list_queue_items.", "QUEUE_ITEM_NOT_FOUND", args.sequence === undefined ? "item_id" : "sequence");
-    const entry = itemView(db, row, includeData, args.include_bug_resolution === true);
+    const entry = itemView(db, row, includeData, makeReferenceReader(db, args.include_bug_resolution === true ? "all" : "tasks"));
     requireNoteCount(entry.note_count, args.expected_note_count);
     return { queue: queueView(owner), item: entry,
       ...recordNotes(db, "queue", row.id, args.before_note_id) };
@@ -619,10 +610,10 @@ export function listQueueItems(db: Db, args: { queue_id: string; state?: string;
     const rows = db.prepare(`SELECT ${ITEM_COLUMNS}${includeData ? ",data_json" : ""} FROM queue_items WHERE queue_id=? ${state === "all" ? "" : "AND state=?"} ${cursor ? `AND seq${ascending ? ">" : "<"}?` : ""} ORDER BY seq ${ascending ? "ASC" : "DESC"} LIMIT ?`)
       .iterate(owner.id, ...(state === "all" ? [] : [state]), ...(cursor ? [cursor.after] : []), limit + 1) as Iterable<ItemRow>;
     const items: ReturnType<typeof itemView>[] = []; let chars = 0, more = false;
-    const resolveCanonical = includeBugResolution ? makeCanonicalResolver(db) : undefined;
+    const reader = makeReferenceReader(db, includeBugResolution ? "all" : "tasks");
     for (const row of rows) {
       if (items.length === limit) { more = true; break; }
-      const value = itemView(db, row, includeData, includeBugResolution, resolveCanonical), length = JSON.stringify(value).length;
+      const value = itemView(db, row, includeData, reader), length = JSON.stringify(value).length;
       if (items.length > 0 && chars + length > budget) { more = true; break; }
       items.push(value); chars += length;
     }

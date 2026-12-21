@@ -202,7 +202,7 @@ describe("queue references preserve Ledger records", () => {
       expected_source_revision: getListItem(db, { item_id: task }).list_revision,
       expected_target_revision: listItems(db, { list_id: destinationList }).list.revision, actor_id: "mover" });
     expect(listQueueItems(db, { queue_id: queue }).items[0].reference)
-      .toEqual({ kind: "item", ledger_id: owner, record_id: task, title: "Original task", available: true });
+      .toEqual({ kind: "item", ledger_id: owner, record_id: task, title: "Original task", task_status: "pending", available: true });
     removeListItem(db, { item_id: task, actor_id: "remover" });
     const before = targetState(), after = listQueueItems(db, { queue_id: queue });
     expect(after.total).toBe(1); expect(after.items[0]).toMatchObject({ item_id: original.item_id, reference: { kind: "item", ledger_id: owner, record_id: task, available: false } });

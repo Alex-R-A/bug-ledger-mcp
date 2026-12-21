@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
+import { lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -542,11 +542,6 @@ export type RecordEndpoint = { kind: "bug" | "item"; ledger_id: string; record_i
 type Endpoint = { kind: "bug" | "item"; id: string; ledger_id: string };
 type LinkRow = { id: string; left_kind: "bug" | "item"; left_id: string; left_ledger_id: string; right_kind: "bug" | "item"; right_id: string; right_ledger_id: string; actor_id: string; created_at: string };
 
-function lastItemOwner(db: Db, id: string) {
-  return db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
-    .get(id) as { ledger_id: string } | undefined;
-}
-
 function endpoint(db: Db, input: RecordEndpoint, allowRemoved = false): Endpoint {
   ledger(db, input.ledger_id);
   if (input.kind === "item") workIdText(input.record_id, "record_id");
@@ -560,37 +555,37 @@ function endpoint(db: Db, input: RecordEndpoint, allowRemoved = false): Endpoint
   if (input.kind !== "item") fail("Record kind must be bug or item.", "INVALID_RECORD_KIND", "kind");
   const current = db.prepare("SELECT l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?")
     .get(input.record_id) as { ledger_id: string } | undefined;
-  const row = current ?? (allowRemoved ? lastItemOwner(db, input.record_id) : undefined);
-  if (!row) fail("Item not found.", "ITEM_NOT_FOUND", "item_id");
-  if (row.ledger_id !== input.ledger_id) fail("Use the item's current or last owning ledger.", "ITEM_WRONG_LEDGER", "ledger_id", { current_ledger_id: row.ledger_id });
-  return { kind: "item", id: input.record_id, ledger_id: row.ledger_id };
+  const owner = current?.ledger_id ?? (allowRemoved ? lastItemLedger(db, input.record_id) : undefined);
+  if (owner === undefined) fail("Item not found.", "ITEM_NOT_FOUND", "item_id");
+  if (owner !== input.ledger_id) fail("Use the item's current or last owning ledger.", "ITEM_WRONG_LEDGER", "ledger_id", { current_ledger_id: owner });
+  return { kind: "item", id: input.record_id, ledger_id: owner };
 }
-function endpointView(db: Db, value: Endpoint) {
+function endpointView(db: Db, value: Endpoint, reader: ReturnType<typeof makeReferenceReader>) {
   if (value.kind === "bug") {
-    const row = db.prepare("SELECT ledger_id,seq,public_id,title FROM bugs WHERE uid=?").get(value.id) as { ledger_id: string; seq: number; public_id: string | null; title: string } | undefined;
-    if (row && typeof row.title !== "string") throw new LedgerError("The linked bug has an invalid stored title.", {
+    const row = reader.bug(value.id);
+    if (!row) return { kind: value.kind, ledger_id: value.ledger_id, record_id: value.id, title: null, available: false };
+    if (typeof row.title !== "string") throw new LedgerError("The linked bug has an invalid stored title.", {
       code: "INVALID_STORED_DATA", field: "title", retry: "manual_decision",
-      extra: { ledger_id: row.ledger_id, bug_id: row.public_id ?? formatBugId(row.seq) },
+      extra: { ledger_id: row.ledger_id, bug_id: row.bug_id },
     });
-    return row ? { kind: value.kind, ledger_id: row.ledger_id, record_id: row.public_id ?? formatBugId(row.seq), title: row.title, available: true }
-      : { kind: value.kind, ledger_id: value.ledger_id, record_id: value.id, title: null, available: false };
+    const { bug_id, ...details } = row;
+    return { kind: value.kind, ...details, record_id: bug_id, available: true };
   }
-  const row = db.prepare("SELECT l.ledger_id,i.content FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?").get(value.id) as { ledger_id: string; content: string } | undefined;
-  if (row && typeof row.content !== "string") throw new LedgerError("The linked item has invalid stored content.", {
+  const row = reader.item(value.id);
+  if (row && typeof row.title !== "string") throw new LedgerError("The linked item has invalid stored content.", {
     code: "INVALID_STORED_DATA", field: "content", retry: "manual_decision",
     extra: { ledger_id: row.ledger_id, item_id: value.id },
   });
-  if (row) return { kind: value.kind, ledger_id: row.ledger_id, record_id: value.id, title: row.content, available: true };
-  const historical = lastItemOwner(db, value.id);
-  return { kind: value.kind, ledger_id: historical?.ledger_id ?? value.ledger_id, record_id: value.id, title: null, available: false };
+  if (row) return { kind: value.kind, ...row, record_id: value.id, available: true };
+  return { kind: value.kind, ledger_id: lastItemLedger(db, value.id) ?? value.ledger_id, record_id: value.id, title: null, available: false };
 }
-function linkView(db: Db, row: LinkRow, views?: Map<string, ReturnType<typeof endpointView>>) {
+function linkView(db: Db, row: LinkRow, reader = makeReferenceReader(db, "none"), views?: Map<string, ReturnType<typeof endpointView>>) {
   const view = (value: Endpoint) => {
-    if (!views) return endpointView(db, value);
+    if (!views) return endpointView(db, value, reader);
     // Missing endpoints may use the link's historical ledger as a fallback.
     const key = JSON.stringify([value.kind, value.id, value.ledger_id]);
     let result = views.get(key);
-    if (!result) { result = endpointView(db, value); views.set(key, result); }
+    if (!result) { result = endpointView(db, value, reader); views.set(key, result); }
     return { ...result };
   };
   return { link_id: row.id, relation: "related" as const, actor_id: row.actor_id, created_at: row.created_at,
@@ -652,7 +647,8 @@ export function listRelatedLinks(db: Db, args: RecordEndpoint & { cursor?: strin
     const rows = db.prepare(`SELECT * FROM record_links WHERE ${where}${after ? " AND id>?" : ""} ORDER BY id LIMIT ?`).all(...params, ...(after ?? []), pageLimit + 1) as LinkRow[];
     const page = rows.slice(0, pageLimit), last = page.at(-1);
     const views = page.length > 1 ? new Map<string, ReturnType<typeof endpointView>>() : undefined;
-    return { total, returned: page.length, links: page.map(row => compactLink(linkView(db, row, views))), next_cursor: rows.length > pageLimit && last ? nextCursor(scope, [last.id], fingerprint) : null };
+    const reader = makeReferenceReader(db, "all");
+    return { total, returned: page.length, links: page.map(row => compactLink(linkView(db, row, reader, views))), next_cursor: rows.length > pageLimit && last ? nextCursor(scope, [last.id], fingerprint) : null };
   }).deferred();
 }
 

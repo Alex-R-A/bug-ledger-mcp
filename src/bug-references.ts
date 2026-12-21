@@ -2,8 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Db } from "./db.js";
 import { encodeBoundedCursor } from "./cursors.js";
 import { resolveBugRef, type BugRef } from "./identity.js";
-import { requireEditLogCapacity, requireOpenLedger } from "./ops.js";
-import { LedgerError, MAX_FIELD_CHARS, assertWellFormedText, formatBugId, nowIso, parseEnum } from "./util.js";
+import { makeReferenceReader, requireEditLogCapacity, requireOpenLedger } from "./ops.js";
+import { LedgerError, MAX_FIELD_CHARS, assertWellFormedText, nowIso, parseEnum } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 
 interface ReferenceRow {
@@ -25,9 +25,8 @@ function bounded(value: number | undefined, fallback: number, maximum: number, f
   return result;
 }
 
-function bugView(db: Db, uid: string) {
-  const bug = db.prepare("SELECT ledger_id,seq,public_id,title FROM bugs WHERE uid=?")
-    .get(uid) as { ledger_id: string; seq: number; public_id: string | null; title: string } | undefined;
+function bugView(reader: ReturnType<typeof makeReferenceReader>, uid: string) {
+  const bug = reader.bug(uid);
   if (!bug) {
     throw new LedgerError("A referenced bug is missing. Inspect reference integrity before changing this relationship.", {
       code: "REFERENCE_INVALID", retry: "manual_decision",
@@ -36,14 +35,14 @@ function bugView(db: Db, uid: string) {
   if (typeof bug.title !== "string") {
     throw new LedgerError("The referenced bug has an invalid stored title.", {
       code: "INVALID_STORED_DATA", field: "title", retry: "manual_decision",
-      extra: { ledger_id: bug.ledger_id, bug_id: bug.public_id ?? formatBugId(bug.seq) },
+      extra: { ledger_id: bug.ledger_id, bug_id: bug.bug_id },
     });
   }
-  return { ledger_id: bug.ledger_id, bug_id: bug.public_id ?? formatBugId(bug.seq), title: bug.title };
+  return bug;
 }
 
-function referenceView(db: Db, row: ReferenceRow) {
-  return { reference_id: row.id, source: bugView(db, row.source_bug_uid), target: bugView(db, row.target_bug_uid),
+function referenceView(db: Db, row: ReferenceRow, reader = makeReferenceReader(db, "none")) {
+  return { reference_id: row.id, source: bugView(reader, row.source_bug_uid), target: bugView(reader, row.target_bug_uid),
     actor_id: row.actor_id, created_at: row.created_at };
 }
 
@@ -134,9 +133,10 @@ export function listBugReferences(db: Db, args: BugRef & {
     const rows = db.prepare(`SELECT * FROM bug_references WHERE ${where}${after === undefined ? "" : " AND id>?"} ORDER BY id LIMIT ?`)
       .iterate(...params, ...(after === undefined ? [] : [after]), limit + 1) as Iterable<ReferenceRow>;
     const references: ReturnType<typeof referenceView>[] = []; let serializedChars = 0, more = false;
+    const reader = makeReferenceReader(db, "all");
     for (const row of rows) {
       if (references.length === limit) { more = true; break; }
-      const view = referenceView(db, row), length = JSON.stringify(view).length;
+      const view = referenceView(db, row, reader), length = JSON.stringify(view).length;
       if (references.length > 0 && serializedChars + length > budget) { more = true; break; }
       references.push(view); serializedChars += length;
     }

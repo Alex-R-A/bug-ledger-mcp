@@ -148,12 +148,30 @@ describe("what queue entries show about the work they point at", () => {
     expect(second).toMatchObject({ actionable: false, canonical_bug_ref: { ledger_id: ledger, bug_id: canonical } });
   });
 
+  it("refuses to infer work from invalid linked statuses and preserves the queue", () => {
+    const record_id = bug("damaged");
+    add({ reference: { kind: "bug", ledger_id: ledger, record_id } });
+    const { list_id } = createList(db, { ledger_id: ledger, name: "tasks", actor_id: "a" });
+    const task = addListItem(db, { list_id, content: "task", actor_id: "a" }).item_id;
+    add({ reference: { kind: "item", ledger_id: ledger, record_id: task } });
+    db.pragma("ignore_check_constraints = ON");
+    db.prepare("UPDATE bugs SET verdict='unknown' WHERE ledger_id=?").run(ledger);
+    expect(view()).toHaveLength(2);
+    refuses(() => view(true), "INVALID_STORED_DATA", "verdict");
+    db.prepare("UPDATE bugs SET verdict='pending', resolution='unknown' WHERE ledger_id=?").run(ledger);
+    refuses(() => findQueueItems(db, { queue_id }), "INVALID_STORED_DATA", "resolution");
+    db.prepare("UPDATE list_items SET status='unknown' WHERE id=?").run(task);
+    refuses(() => view(), "INVALID_STORED_DATA", "status");
+  });
+
   it("marks a bug or task that no longer exists as unavailable", () => {
     const record_id = bug("gone"); add({ reference: { kind: "bug", ledger_id: ledger, record_id } });
     const { list_id } = createList(db, { ledger_id: ledger, name: "l", actor_id: "a" });
     const task = addListItem(db, { list_id, content: "task text", actor_id: "a" }).item_id;
     add({ reference: { kind: "item", ledger_id: ledger, record_id: task } });
-    expect(view()[1]).toEqual({ kind: "item", ledger_id: ledger, record_id: task, title: "task text", available: true });
+    expect(view()[1]).toEqual({ kind: "item", ledger_id: ledger, record_id: task, title: "task text", task_status: "pending", available: true });
+    db.prepare("UPDATE list_items SET status=NULL WHERE id=?").run(task);
+    expect(view()[1]).toMatchObject({ task_status: "pending" });
     removeListItem(db, { item_id: task, actor_id: "a" });
     db.pragma("foreign_keys = OFF"); db.prepare("DELETE FROM bugs").run();
     expect(view()[0]).toMatchObject({ kind: "bug", ledger_id: ledger, title: null, available: false });

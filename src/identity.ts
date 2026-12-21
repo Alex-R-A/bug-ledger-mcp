@@ -68,7 +68,7 @@ export function bugNotFoundError(ledgerId: string, bugId: string): LedgerError {
 
 function movedError(ref: string, current: Locator): never {
   const currentId = current.public_id ?? formatBugId(current.seq);
-  throw new LedgerError(`Bug ${ref} moved. Read ${currentId} in ledger ${current.ledger_id} before deciding on a write.`, {
+  throw new LedgerError(`Bug ${ref} moved. Read ${currentId} in ledger ${current.ledger_id} before a new write. To recover a lost reply, retry the original arguments. Switching ledgers starts a new write even with the same request_id.`, {
     code: "BUG_MOVED", field: "bug_id", retry: "after_refresh",
     extra: { current_ledger_id: current.ledger_id, current_bug_id: currentId, suggested_tools: ["get_bugs"] },
   });

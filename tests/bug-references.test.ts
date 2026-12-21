@@ -51,7 +51,9 @@ describe("source-owned bug references", () => {
     expect(targetRows()).toEqual(archived); expect(db.prepare("SELECT uid,revision FROM bugs ORDER BY uid").all()).toEqual(revisions);
     expect(listBugReferences(db, target).references).toEqual([]);
     expect(listBugReferences(db, { ...target, direction: "incoming" }).references).toEqual([{ reference_id: added.reference_id,
-      source: added.source, target: added.target, actor_id: added.actor_id, created_at: added.created_at }]);
+      source: { ...added.source, verdict: "confirmed", resolution: "open", actionable: true },
+      target: { ...added.target, verdict: "confirmed", resolution: "fixed", actionable: false },
+      actor_id: added.actor_id, created_at: added.created_at }]);
     const audit = db.prepare("SELECT actor,field,old_value,new_value FROM edit_log WHERE ledger_id=? AND field='bug_reference'").all(source.ledger_id);
     expect(audit).toHaveLength(1); expect(audit[0]).toMatchObject({ actor: "reviewer", field: "bug_reference", old_value: null });
     const payload = JSON.parse((audit[0] as { new_value: string }).new_value);

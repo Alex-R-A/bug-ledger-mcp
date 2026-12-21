@@ -129,7 +129,11 @@ describe("related records", () => {
     const link = addRelatedLink(db, { left: right, right: left, actor_id: a }); expect(addRelatedLink(db, { left, right, actor_id: a })).toEqual({ ...link, created: false });
     for (const ledger of [one, two]) { close(ledger); refuses(() => removeRelatedLink(db, { link_id: link.link_id, actor_id: a }), "LEDGER_CLOSED"); db.prepare("UPDATE ledgers SET status='open'").run(); }
     const seen = () => { const [entry] = listRelatedLinks(db, left).links; return [entry.left, entry.right].find(end => end.kind === "item"); };
-    expect(seen()).toEqual({ ...right, title: "target text", available: true }); removeListItem(db, { item_id, actor_id: a }); expect(seen()).toEqual({ ...right, title: null, available: false }); db.prepare("DELETE FROM work_events").run(); expect(seen()).toEqual({ ...right, title: null, available: false });
+    expect(seen()).toEqual({ ...right, title: "target text", task_status: "pending", available: true });
+    removeListItem(db, { item_id, actor_id: a });
+    expect(seen()).toEqual({ ...right, title: null, available: false });
+    db.prepare("DELETE FROM work_events").run();
+    expect(seen()).toEqual({ ...right, title: null, available: false });
     expect(removeRelatedLink(db, { link_id: link.link_id, actor_id: a })).toMatchObject({ removed: true }); expect(removeRelatedLink(db, { link_id: link.link_id, actor_id: a })).toMatchObject({ removed: false });
   });
   it("name only the files where two bugs really overlap", () => {

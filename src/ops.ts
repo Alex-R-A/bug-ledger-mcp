@@ -550,6 +550,50 @@ export function isActionableBug(bug: Pick<BugRow, "resolution" | "verdict" | "du
   return bucketOf(bug) === "actionable_open";
 }
 
+export function lastItemLedger(db: Db, itemId: string) {
+  return db.prepare("SELECT ledger_id FROM work_events WHERE subject_kind='item' AND subject_id=? ORDER BY id DESC LIMIT 1")
+    .pluck().get(itemId) as string | undefined;
+}
+
+// One reader per transaction. Historical write replies omit live status.
+export function makeReferenceReader(db: Db, status: "none" | "tasks" | "all") {
+  type Bug = Pick<BugRow, "ledger_id" | "seq" | "public_id" | "title" | "resolution" | "verdict" | "duplicate_of_uid">;
+  type Item = Pick<WorkItemRow, "kind" | "content" | "status"> & { ledger_id: string };
+  let bugs: Statement<[string], Bug> | undefined, items: Statement<[string], Item> | undefined;
+  let canonical: CanonicalResolver | undefined;
+  return {
+    bug(uid: string) {
+      bugs ??= db.prepare(`SELECT ledger_id,seq,public_id,title${status === "all" ? ",resolution,verdict,duplicate_of_uid" : ""} FROM bugs WHERE uid=?`);
+      const row = bugs.get(uid);
+      if (!row) return;
+      const bug_id = row.public_id ?? formatBugId(row.seq);
+      if (status === "all") {
+        for (const [field, values] of [["resolution", RESOLUTIONS], ["verdict", VERDICTS]] as const) {
+          if (!values.some(value => value === row[field])) throw new LedgerError(`Invalid stored bug ${field}.`, {
+            code: "INVALID_STORED_DATA", field, retry: "manual_decision", extra: { ledger_id: row.ledger_id, bug_id },
+          });
+        }
+      }
+      return { ledger_id: row.ledger_id, bug_id, title: row.title,
+        ...(status === "all" && { resolution: row.resolution, verdict: row.verdict, actionable: isActionableBug(row),
+          ...(row.duplicate_of_uid === null ? {} : { canonical_bug_ref: (canonical ??= makeCanonicalResolver(db))(row.duplicate_of_uid).ref }) }) };
+    },
+    item(id: string) {
+      items ??= db.prepare(`SELECT l.ledger_id,i.content${status === "none" ? "" : ",i.kind,i.status"}
+        FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?`);
+      const row = items.get(id);
+      if (!row) return;
+      if (status !== "none" && row.kind === "task" && row.status !== null && row.status !== "pending" && row.status !== "done") {
+        throw new LedgerError("Invalid stored task status.", {
+          code: "INVALID_STORED_DATA", field: "status", retry: "manual_decision", extra: { ledger_id: row.ledger_id, item_id: id },
+        });
+      }
+      return { ledger_id: row.ledger_id, title: row.content,
+        ...(status !== "none" && row.kind === "task" && { task_status: row.status ?? "pending" }) };
+    },
+  };
+}
+
 function requireKnownResolutions(db: Db, scope: { ledger_id?: string; project_key?: string; ledger_ids?: string[] | null }): void {
   const where: string[] = [];
   const params: string[] = [];

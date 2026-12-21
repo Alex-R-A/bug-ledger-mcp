@@ -389,7 +389,9 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const recovery = { current_ledger_id: destination.ledger_id, current_bug_id: moved.bug_id };
     await failure("append_bug_locations", { ...address(bug), expected_revision: bug.revision, actor_id: actor,
       locations: [{ path: "missing.ts", start_line: 1 }] }, "BUG_MOVED", recovery);
-    await failure("add_attachment", { ...attachment, request_id: "after-move" }, "BUG_MOVED", recovery);
+    await failure("add_attachment", { ...attachment, request_id: "after-move" }, "BUG_MOVED", {
+      ...recovery, error: expect.stringContaining("Switching ledgers starts a new write even with the same request_id"),
+    });
     await failure("add_attachment_from_file", { ...fileUpload.upload, ...address(bug), path: "missing.txt", expected_context: undefined }, "BUG_MOVED", recovery);
     await failure("move_bug", { ...address(bug), target_ledger_id: destination.ledger_id,
       expected_revision: bug.revision, actor_id: actor }, "BUG_MOVED", recovery);
@@ -705,6 +707,37 @@ describe("customer workflow features through the compiled MCP SDK", () => {
       db.exec("DROP TRIGGER fail_file_receipt");
     }
     expect(await call("add_attachment_from_file", upload)).toMatchObject({ hash: upload.expected_sha256 });
+  });
+
+  it("keeps current linked work separate from saved receipts and queue state", async () => {
+    const source = address(await report("Source")), target = address(await report("Target")), root = address(await report("Root"));
+    const create = { source, target, actor_id: actor, request_id: "reference" };
+    const saved = await call<Reference>("add_bug_reference", create);
+    const { list_id } = await call("create_list", { ledger_id: ledger, name: "Checks", actor_id: actor });
+    const { item_id } = await call("add_list_item", { list_id, content: "Review", actor_id: actor });
+    const left = { kind: "bug", ledger_id: ledger, record_id: target.bug_id };
+    const right = { kind: "item", ledger_id: ledger, record_id: item_id };
+    const link = { left, right, actor_id: actor, request_id: "link" };
+    const linked = await call("add_related_link", link);
+    const { queue } = await call<{ queue: { queue_id: string } }>("create_queue", {
+      ledger_id: ledger, name: "Checks", mode: "fifo", actor_id: actor,
+    });
+    await call("enqueue_queue_item", { queue_id: queue.queue_id, reference: right, request_id: "job", actor_id: actor });
+    await call("mark_duplicate", { ...target, canonical_bug_ref: root, expected_revision: 1, expected_target_revision: 1, actor_id: actor });
+    await call("mark_list_items_done", { item_ids: [item_id], actor_id: actor });
+    const bug = { resolution: "open", verdict: "pending", actionable: false, canonical_bug_ref: root };
+    expect(await call("list_bug_references", source)).toMatchObject({ references: [{ source: { actionable: true }, target: bug }] });
+    expect(await call("list_related_links", right)).toMatchObject({ links: [{ left: { ...left, ...bug }, right: { ...right, task_status: "done" } }] });
+    for (const tool of ["find_queue_items", "list_queue_items"]) {
+      expect(await call(tool, { queue_id: queue.queue_id })).toMatchObject({ items: [{ state: "waiting", reference: { ...right, task_status: "done" } }] });
+    }
+    await call("reopen_list_items", { item_ids: [item_id], actor_id: actor });
+    expect(await call("get_queue_item", { queue_id: queue.queue_id, sequence: 1 }))
+      .toMatchObject({ item: { state: "waiting", reference: { task_status: "pending" } } });
+    expect(saved.target).not.toHaveProperty("actionable");
+    expect(linked.right).not.toHaveProperty("task_status");
+    expect(await call("add_bug_reference", create)).toEqual(saved);
+    expect(await call("add_related_link", link)).toEqual(linked);
   });
 
   it("shows who verified confirmed results and where duplicate work belongs in search, queues and filing hints", async () => {

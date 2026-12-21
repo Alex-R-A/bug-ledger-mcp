@@ -483,7 +483,7 @@ QUEUES
 - Supply your own unique request_id for each new enqueue or take. Retry uncertain calls with the SAME request_id, actor and values. JSON object-key order is ignored for enqueue retries; array order and values matter, and original stored data is unchanged. A new ID means new work; repeated entries referencing the same bug are allowed. To add many entries, pass items, up to 200 per request_id: all are added in order, or none.
 - take_queue_item reserves one waiting entry atomically. Only claim.state=reserved grants work. A retry returns the same claim with its current state. An empty take stays empty. Poll with a new request_id.
 - finish_queue_item requires the reservation_token and reserving actor_id. It finishes only the entry. Pass result to save an outcome for list_queue_items. To recover stalled work, confirm the worker stopped, read reservation.reservation_token from list_queue_items(state=reserved), then call release_queue_item. This restores the original position. Use take_queue_item for a new reservation.
-- remaining_work.total counts actionable bugs and pending tasks. pending_queue_items counts unfinished queue entries separately. For linked tasks, available=true means the task exists. Check item.status with get_list_item(item_id=reference.record_id).
+- remaining_work.total counts actionable bugs and pending tasks. pending_queue_items counts unfinished queue entries separately. On queue reads, available=true means the linked record exists. Check reference.task_status for tasks. Completing a task leaves its queue entry unchanged.
 - find_queue_items accepts a reference with kind, ledger_id and record_id. For removed items, use the last ledger_id shown in the reference. Use queue_id for one queue, ledger_ids for queue owners and reserved_by for active reservations. Search notes with note_query. Use get_queue_item(queue_id,item_id) for results and notes. Use read_follow_up_note with note_id=matching_note_id and queue_id plus item_id, or feedback_id for a ticket.
 - unfinished_with_resolved_bug=true checks the directly linked bug. To review duplicates, omit that filter or use list_queue_items(include_bug_resolution=true). Pass each reference.canonical_bug_ref to get_compact_bugs in references with fields=["resolution","actionable"].
 - park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
@@ -759,7 +759,7 @@ const workBudget = z.number().int().min(1).max(1048576).optional().describe("Pre
 const workBudgetOutput = { max_bytes: z.number().int().positive().optional(), budget_scope: z.literal("result_data").optional() };
 
 server.registerTool("remaining_work", {
-  description:"List actionable bugs and unfinished tasks by ledger_id or project_key, including closed ledgers. Exact stored project keys win before normalized fallback. Legacy tasks without a status count until done. pending_queue_items counts unfinished queue entries separately. Find them with list_queues and list_queue_items. Check scan coverage with list_files. Restart without a cursor on CURSOR_STALE.",
+  description:"List actionable bugs and unfinished tasks by ledger_id or project_key, including closed ledgers. Exact stored project keys win before normalized fallback. Legacy tasks without a status count until done. Tasks sort by ID within a ledger. Use list_items for plan order. pending_queue_items counts unfinished queue entries separately. Find them with list_queues and list_queue_items. Check scan coverage with list_files. Restart without a cursor on CURSOR_STALE.",
   inputSchema:z.strictObject({
     ledger_id:nonBlank.optional(),project_key:storedLookupText.optional(),kind:lenientEnum(["bug","task"]).optional(),
     created_by:nonBlank.optional(),assigned_to:nullableNonBlank.optional().describe("Null includes blocked bugs. If has_work_state or has_blocker is true, use search_bugs for work_state and blocking_reason. Omit for all assignees."),max_bytes:workBudget,limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
@@ -1610,7 +1610,7 @@ server.registerTool("append_queue_item_note", {
 }, args => run(() => appendQueueItemNote(db, args)));
 
 server.registerTool("get_queue_item", {
-  description: "Read one queue entry, its saved result and recent notes. Pass queue_id and exactly one of item_id (the queue entry ID) or sequence (its original enqueue number). For an available linked task, check item.status with get_list_item(item_id=reference.record_id).",
+  description: "Read one queue entry, its saved result and recent notes. Pass queue_id and exactly one of item_id (queue entry ID) or sequence (enqueue number). For linked tasks check reference.task_status. Get details with get_list_item(item_id=reference.record_id).",
   inputSchema: z.strictObject({ queue_id: nonBlank, before_note_id: beforeNote, expected_note_count: expectedNoteCount, item_id: storedWorkId.optional(), sequence: z.number().int().positive().optional(),
     include_data: z.boolean().optional().describe("Default false. Include optional entry data."),
     include_bug_resolution: z.boolean().optional().describe("Default false. Include the linked bug's verdict, resolution, actionable status and any canonical duplicate reference.") }),
@@ -1657,7 +1657,7 @@ server.registerTool("find_queue_items", {
 }, args => run(() => findQueueItems(db, args)));
 
 server.registerTool("list_queue_items", {
-  description: "Inspect queue entries in FIFO/LIFO order. Use get_queue_item to read the follow-ups counted by note_count. Set include_bug_resolution=true for each linked bug's actionable status, verdict, resolution and canonical reference when duplicated. Each entry's state (waiting, reserved, parked or done) is separate from the linked bug's state. On CURSOR_STALE, restart without a cursor.",
+  description: "Inspect queue entries in FIFO/LIFO order. Use get_queue_item to read the follow-ups counted by note_count. Set include_bug_resolution=true for bug status and duplicate links. Linked tasks show reference.task_status. Entry state is independent of both. On CURSOR_STALE, restart without a cursor.",
   inputSchema: z.strictObject({ queue_id: nonBlank, state: lenientEnum(["waiting", "reserved", "parked", "done", "all"]).optional(), include_data: z.boolean().optional(),
     include_bug_resolution: z.boolean().optional().describe("Default false. Include actionable status, verdict, resolution and any canonical duplicate reference for available bugs. Keep this flag unchanged between pages."),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(), max_chars: queuePageBudget }),
@@ -1892,7 +1892,7 @@ if (process.env.LEDGER_ATTACHMENT_DIR !== undefined) {
 }
 
 server.registerTool("list_attachments", {
-  description: "List metadata for one owner. Omit bug_id and item_id for ledger evidence only. Restart without a cursor on CURSOR_STALE. On ITEM_MOVED, retry with current_ledger_id as ledger_id and the same item_id. For removed items use the removed event's ledger_id from list_work_history.",
+  description: "List metadata for one owner in attachment ID order. Use created_at for chronology. Omit bug_id and item_id for ledger evidence only. Restart without a cursor on CURSOR_STALE. On ITEM_MOVED, retry with current_ledger_id as ledger_id and the same item_id. For removed items use the removed event's ledger_id from list_work_history.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank, bug_id: bugId.optional().describe("Select this bug's attachments only; cannot combine with item_id."), item_id: storedWorkId.optional().describe("Select this item's retained attachments, including after removal; cannot combine with bug_id."),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(),
@@ -2166,6 +2166,10 @@ const relatedLinkOutput = z.strictObject({ link_id:z.string(),relation:z.literal
 const bugReferenceEndpointOutput = qualifiedBugOutput.extend({ title: z.string() });
 const directedBugReferenceOutput = z.strictObject({ reference_id: z.string(), source: bugReferenceEndpointOutput,
   target: bugReferenceEndpointOutput, actor_id: z.string(), created_at: z.string() });
+const currentBugEndpoint = bugReferenceEndpointOutput.extend({
+  resolution: outputResolution, verdict: outputVerdict, actionable: z.boolean(), canonical_bug_ref: qualifiedBugOutput.optional(),
+});
+const currentEndpoint = queueItemOutput.shape.reference.unwrap();
 
 server.registerTool("add_bug_reference", {
   description: "Add a directed reference from one bug to another, including a target in a closed ledger. Only the source ledger must be open. Preserves both bugs' states and revisions; source history records the change. References follow moves and do not assert duplication. Use request_id scoped to source.ledger_id to recover an uncertain result without recreating a later removed reference; retry the exact arguments.",
@@ -2175,11 +2179,12 @@ server.registerTool("add_bug_reference", {
 }, args => run(() => addBugReference(db, args)));
 
 server.registerTool("list_bug_references", {
-  description: "Read one bug's directed references, including archived bugs. Defaults outgoing; incoming is derived discovery, not a change to the target archive. Stable identities follow moves. Matching-reference changes stale the cursor; endpoint titles and addresses remain live per page.",
+  description: "Read directed references, including archived bugs. Default outgoing. Incoming lookup leaves the target archive unchanged. Addresses follow moves. Check actionable and canonical_bug_ref on both ends. Endpoint details refresh per page. Matching-reference changes stale the cursor.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId, direction: lenientEnum(["outgoing", "incoming", "all"]).optional(),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(), max_chars: queuePageBudget }),
   outputSchema: z.strictObject({ ledger_id: z.string(), bug_id: z.string(), direction: z.enum(["outgoing", "incoming", "all"]),
-    total: z.number().int().min(0), returned: z.number().int().min(0), references: z.array(directedBugReferenceOutput),
+    total: z.number().int().min(0), returned: z.number().int().min(0),
+    references: z.array(directedBugReferenceOutput.extend({ source: currentBugEndpoint, target: currentBugEndpoint })),
     serialized_chars: z.number().int().min(0), next_cursor: z.string().nullable() }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, args => run(() => listBugReferences(db, args)));
@@ -2199,9 +2204,10 @@ server.registerTool("add_related_link", {
 }, (args) => run(() => addRelatedLink(db, args)));
 
 server.registerTool("list_related_links", {
-  description: "Read links by current bug or item, or by removed item ID and its last owning ledger. Removed endpoints have available=false. For title_truncated, get_list_item returns the full live task. On CURSOR_STALE restart for the same record.",
+  description: "Read links by current bug or item, or by removed item ID and its last owning ledger. Removed endpoints have available=false. Check task_status for tasks and actionable and canonical_bug_ref for bugs. For title_truncated use get_list_item. On CURSOR_STALE restart for the same record.",
   inputSchema: relatedEndpoint.safeExtend({ cursor:cursorInput.optional(),limit:z.number().int().min(1).max(500).optional() }),
-  outputSchema: z.strictObject({ total:z.number().int().min(0),returned:z.number().int().min(0),next_cursor:z.string().nullable(),links:z.array(relatedLinkOutput) }),
+  outputSchema: z.strictObject({ total:z.number().int().min(0),returned:z.number().int().min(0),next_cursor:z.string().nullable(),
+    links:z.array(relatedLinkOutput.extend({ left: currentEndpoint, right: currentEndpoint })) }),
   annotations: { readOnlyHint:true,openWorldHint:false },
 }, (args) => run(() => listRelatedLinks(db, args)));
 
