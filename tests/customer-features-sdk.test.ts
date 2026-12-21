@@ -395,6 +395,23 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     await call("correct_bug", { ...change, ...correction, changes: { duplicate_of: address(replacement) } });
   });
 
+  it("keeps a resolved report in its resolution bucket after correcting its verdict", async () => {
+    const bug = await report("Review after closure"), target = await report("Related report");
+    const who = { ...address(bug), actor_id: "reviewer" };
+    const closed = await call<{ revision: number }>("correct_bug", { ...who, expected_revision: bug.revision,
+      override_reason: "Found earlier repair", changes: { resolution: "already_fixed" } });
+    const current = { ...who, expected_revision: closed.revision };
+    await failure("mark_duplicate", { ...current, canonical_bug_ref: address(target), expected_target_revision: target.revision },
+      "FORCE_REQUIRED", { error: expect.stringMatching(/changes\.duplicate_of.*expected_target_revision.*correct_bug/) });
+    await failure("verify_bug", { ...current, verdict: "refuted", rationale: "By design", counter_evidence: "Reviewed" },
+      "FORCE_REQUIRED", { error: expect.stringMatching(/changes\.verdict.*verdict_rationale.*counter_evidence.*correct_bug/) });
+    await call("correct_bug", { ...current, override_reason: "Rechecked the behavior",
+      changes: { verdict: "refuted", verdict_rationale: "By design", counter_evidence: "Reviewed" } });
+    expect(await call("ledger_summary", { ledger_id: ledger })).toMatchObject({
+      total_bugs: 2, buckets: { already_fixed: 1, refuted: 0 }, resolution_verdict_matrix: { already_fixed: { refuted: 1 } },
+    });
+  });
+
   it("gives canonical and refuted recovery guidance before suggesting verification", async () => {
     const target = await call<{ ledger_id: string }>("create_ledger", { project_key: "customer-sdk", repo_path: repo, name: "canonical target" });
     const canonical = await report("Canonical resolution", { ...initialVerdict, ledger_id: target.ledger_id });

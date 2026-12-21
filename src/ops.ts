@@ -1744,7 +1744,7 @@ function applyDuplicateEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, 
   // differ. Keep the original asserted edge and its attribution unchanged.
   if (oldRoot === requestedRoot.uid) return false;
   if (bug.resolution !== "open") {
-    guard(`Cannot duplicate-mark a bug whose resolution is "${bug.resolution}" without an audited correction.`, args);
+    guard(`Resolution is "${bug.resolution}". Marking this report as a duplicate requires changes.duplicate_of and expected_target_revision.`, args);
   }
   if (bug.duplicate_of_uid != null) {
     guard("duplicate_of is already set. Changing the target requires changes.duplicate_of and expected_target_revision.", args,
@@ -1834,7 +1834,7 @@ function applyVerdictEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, ar
     );
   }
   if (verdict === "refuted" && bug.resolution !== "open") {
-    guard(`Cannot refute a bug whose resolution is "${bug.resolution}"; refuting closed work hides it from counts.`, args);
+    guard(`Resolution is "${bug.resolution}". To refute this report, set changes.verdict to refuted and include verdict_rationale and counter_evidence in changes.`, args);
   }
   const unchanged = verdict === bug.verdict
     && args.verdict_rationale === bug.verdict_rationale
@@ -4372,8 +4372,6 @@ export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: nu
   }
     const bugOwner = subject.kind === "bug" ? getBugRow(db, args.ledger_id, parseBugId(subject.id)) : undefined;
     const publicOwnerId = bugOwner ? bugOwner.public_id ?? formatBugId(bugOwner.seq) : subject.id;
-    // Item existence is deliberately unchecked: its evidence remains available
-    // after removal. Bugs cannot be removed, so missing bug owners are errors.
     const ownerWhere = bugOwner
       ? "ledger_id=? AND subject_kind=? AND ledger_attachment_bug_seq(subject_id)=?"
       : "ledger_id=? AND subject_kind=? AND subject_id=?";
@@ -4390,6 +4388,21 @@ export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: nu
       throw new LedgerError("Invalid list_attachments cursor position. Restart without a cursor.", {
         code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
       });
+    }
+    // Keep retained evidence readable even when the item no longer exists.
+    // Only check live ownership when the requested address has no evidence.
+    if (total === 0) {
+      if (subject.kind === "item") {
+        const owner = db.prepare("SELECT i.list_id,l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE i.id=?")
+          .get(subject.id) as { list_id: string; ledger_id: string } | undefined;
+        if (owner && owner.ledger_id !== args.ledger_id) {
+          throw new LedgerError("This item belongs to another ledger. Retry list_attachments with current_ledger_id as ledger_id and the same item_id, without a cursor.", {
+            code: "ITEM_MOVED", field: "ledger_id", retry: "after_refresh",
+            extra: { current_ledger_id: owner.ledger_id, current_list_id: owner.list_id, suggested_tools: ["list_attachments", "get_list_item"] },
+          });
+        }
+      }
+      return { total, returned: 0, next_cursor: null, attachments: [] };
     }
     const rows = db.prepare(`SELECT ${ATTACHMENT_METADATA_COLUMNS} FROM attachments
       WHERE ${ownerWhere}${afterId === undefined ? "" : " AND id>?"}

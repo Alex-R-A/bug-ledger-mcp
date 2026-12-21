@@ -386,7 +386,7 @@ function settle(db: Db, args: ReservationArgs, release: boolean) {
       return { queue_id: owner.id, item: itemView(db, current), claim: claimView(claim), changed: false };
     }
     requireOpenLedger(db, owner.ledger_id, {});
-    if (claim.state === "released") fail("This reservation was released. Take the item with a new request ID before finishing it.", "CLAIM_RELEASED", "reservation_token");
+    if (claim.state === "released") fail("This reservation was released. Check get_queue_item. A new take_queue_item may select a different entry. Only finish this work if claim.state=reserved and item.item_id matches.", "CLAIM_RELEASED", "reservation_token");
     if (claim.state === "done") fail("This reservation is finished and cannot be released.", "CLAIM_FINISHED", "reservation_token");
     if (current.state !== "reserved" || current.active_claim_id !== claim.id) fail("This reservation is no longer current. Read list_queue_items before deciding again.", "CLAIM_STALE", "reservation_token");
     if (!release && args.expected_note_count !== undefined) requireNoteCount(recordNoteCount(db, "queue", current.id).note_count, args.expected_note_count);

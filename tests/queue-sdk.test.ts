@@ -489,6 +489,7 @@ describe("append-only follow-ups across two MCP sessions", () => {
     const target_list_id = createList(db, { ledger_id: target, name: "Target", actor_id }).list_id;
     const { item_id } = addListItem(db, { list_id, content: "Test move", actor_id });
     const owner = { ledger_id: ledger, item_id }, args = { ...owner, ...note };
+    expect(await call(reader, "list_attachments", owner)).toEqual({ total: 0, returned: 0, next_cursor: null, attachments: [] });
     const saved = await call<Receipt>(writer, "append_task_note", args);
     for (let i = 0; i < 9; i++) await call(writer, "append_task_note", { ...args, request_id: "more-" + i });
     const long = await call<{ attachment_id: string }>(writer, "add_attachment", {
@@ -498,8 +499,16 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(page.notes).toHaveLength(10);
     expect(page.notes).toContainEqual(expect.objectContaining({ note_id: long.attachment_id, next_offset: 4096 }));
     expect(await call(reader, "read_attachment", { attachment_id: long.attachment_id, offset: 4096 })).toMatchObject({ value: "tail" });
+    const first = await call<{ next_cursor: string }>(reader, "list_attachments", { ...owner, limit: 1 });
+    expect(first.next_cursor).toBeTruthy();
     await call(writer, "move_item_across_ledgers", { item_id, source_list_id: list_id, target_list_id,
       expected_source_revision: 2, expected_target_revision: 1, actor_id });
+    expect(error(await reader.callTool({ name: "list_attachments", arguments: { ...owner, cursor: first.next_cursor } })))
+      .toMatchObject({ code: "CURSOR_STALE" });
+    const moved = error(await reader.callTool({ name: "list_attachments", arguments: owner }));
+    expect(moved).toMatchObject({ code: "ITEM_MOVED", current_ledger_id: target, current_list_id: target_list_id, retry: "after_refresh" });
+    expect(await call(reader, "list_attachments", { ledger_id: moved.current_ledger_id, item_id }))
+      .toMatchObject({ total: 11, attachments: expect.arrayContaining([expect.objectContaining({ attachment_id: saved.note_id })]) });
     const last = await call<Page>(reader, "get_list_item", { item_id, before_note_id: page.next_before_note_id });
     expect(last).toMatchObject({ ledger_id: target, next_before_note_id: null, item: { note_count: 11 } });
     const ids = [...page.notes, ...last.notes].map(n => n.note_id);
@@ -708,6 +717,22 @@ describe("compiled queue MCP tools", () => {
     const second = await call<Taken>(clients[0], "take_queue_item", { ...args, request_id: "take-again" });
     expect(await call(clients[0], "finish_queue_item", reservation(second))).toMatchObject({ changed: true, item: { state: "done" } });
   });
+  it("warns a released worker that a fresh take can select a different entry", async () => {
+    const queue_id = createQueue(db, { ledger_id: ledger, name: "Redispatch", mode: "lifo", actor_id: "manager" }).queue.queue_id;
+    const original = enqueueQueueItem(db, { queue_id, request_id: "first", actor_id: "manager", content: "First" }).item;
+    const args = { queue_id, actor_id: "worker", request_id: "review" };
+    const first = await call<Taken>(clients[0], "take_queue_item", args);
+    expect(first.item?.item_id).toBe(original.item_id);
+    await call(clients[1], "release_queue_item", { ...reservation(first), actor_id: "manager" });
+    const newer = enqueueQueueItem(db, { queue_id, request_id: "next", actor_id: "manager", content: "Next" }).item;
+    expect(error(await clients[0].callTool({ name: "finish_queue_item", arguments: reservation(first) })))
+      .toMatchObject({ code: "CLAIM_RELEASED", error: expect.stringMatching(/different entry.*claim\.state=reserved.*item\.item_id/) });
+    expect(await call(clients[0], "take_queue_item", { ...args, request_id: "fresh" }))
+      .toMatchObject({ claim: { state: "reserved" }, item: { item_id: newer.item_id } });
+    expect(await call(clients[0], "take_queue_item", args))
+      .toMatchObject({ replayed: true, claim: { state: "released" }, item: { item_id: original.item_id, state: "waiting" } });
+  });
+
   it("advertises and executes every queue tool through the SDK without changing a linked task", async () => {
     const listed = await clients[0].listTools();
     for (const name of ["create_queue", "list_queues", "enqueue_queue_item", "take_queue_item", "finish_queue_item", "release_queue_item", "list_queue_items"]) {

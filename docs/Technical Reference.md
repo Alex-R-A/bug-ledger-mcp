@@ -174,6 +174,11 @@ outcome, so polling again requires a new ID. Use the reservation token to
 receipts are retained. References follow moved records, and removed list items
 remain visible as unavailable.
 
+Retrying a take returns the same claim with its current state. After a
+release, another worker can reserve that item, so `item.state` may be
+`reserved` while your `claim.state` is `released`. A new take follows queue
+order. Check `item.item_id` before applying earlier work to the result.
+
 Queue references and related links skip leading whitespace and show up to
 240 UTF-16 code units of the first nonblank line. When `title_truncated` is
 true, pass the reference's `record_id` as `item_id` to `get_list_item` for the
@@ -538,6 +543,11 @@ can miss new files. After Git additions or renames, repeat `add_files` with
 `rejected_total`. New paths start pending. Old paths keep their history
 even if they no longer exist.
 
+If a path disappears before review, leave it pending. Use `append_ledger_note`
+to record the rename or deletion before closing the ledger. Pending paths
+count toward `remaining` but allow closure. Without hash checks,
+`mark_files_done` accepts a missing path for work reviewed before it disappeared.
+
 Page through `list_files` with `status:"done"` and `check_files:true`.
 Compare `scanned_file_sha256` with `current_file_sha256`, or use `file_changed`.
 True means the bytes differ. Null means the original or current hash is
@@ -688,6 +698,10 @@ show `attachment_count` when positive and `note_count` for the subset with
 role. Use `list_attachments` for other evidence. For a long existing note,
 continue with `read_attachment` using `note_id` as `attachment_id` and
 `next_offset` as `offset`.
+
+If `list_attachments` returns `ITEM_MOVED`, repeat the read with
+`current_ledger_id` as `ledger_id`, the same `item_id` and no cursor.
+Keep the original ledger ID when retrying a keyed write.
 
 `search_tasks` and `search_prior_work` skip removed tasks and their notes.
 To recover a note, page through `list_work_history` with `item_id` and any

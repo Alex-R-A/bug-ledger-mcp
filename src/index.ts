@@ -1564,7 +1564,7 @@ server.registerTool("enqueue_queue_item", {
   : enqueueQueueItems(db, { queue_id: args.queue_id, request_id: args.request_id, actor_id: args.actor_id, items })));
 
 server.registerTool("take_queue_item", {
-  description: "Atomically reserve the next waiting entry in FIFO/LIFO order. Only claim.state=reserved grants work; item=null/state=empty means none available. Same request_id recovers its historical outcome even after release/completion or ledger closure. To check again for work, use a new request_id; the ledger must be open.",
+  description: "Atomically reserve the next waiting entry in FIFO/LIFO order. Only claim.state=reserved grants work. Reuse request_id to read the same claim and its current state, even after release, completion or ledger closure. An empty take stays empty. A new request_id requires an open ledger and may select a different item. Check item.item_id.",
   inputSchema: z.strictObject({ queue_id: nonBlank, request_id: queueRequestId, actor_id: actor }),
   outputSchema: z.strictObject({ queue_id: z.string(), item: queueItemOutput.nullable(), claim: queueClaimOutput, replayed: z.boolean() }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -1888,7 +1888,7 @@ if (process.env.LEDGER_ATTACHMENT_DIR !== undefined) {
 }
 
 server.registerTool("list_attachments", {
-  description: "Find attachment metadata for one exact owner. Omit bug_id and item_id for ledger-owned evidence only. Contents are omitted; item-owned evidence survives removal. CURSOR_STALE requires restarting with the same owner.",
+  description: "List metadata for one owner. Omit bug_id and item_id for ledger evidence only. Restart without a cursor on CURSOR_STALE. On ITEM_MOVED, retry with current_ledger_id as ledger_id and the same item_id. For removed items use the removed event's ledger_id from list_work_history.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank, bug_id: bugId.optional().describe("Select this bug's attachments only; cannot combine with item_id."), item_id: storedWorkId.optional().describe("Select this item's retained attachments, including after removal; cannot combine with bug_id."),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(),
