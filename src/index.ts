@@ -1767,11 +1767,15 @@ server.registerTool("remove_list", {
 },(args)=>run(()=>removeList(db,args)));
 
 server.registerTool("mark_list_items_done", {
-  description: "Complete task leaves, storing your findings in the optional JSON resolution. Only the tasks you name are completed, never the list that holds them. Already-completed tasks are no-ops. Pass expected_items to guard every task's owner and list revision. Optional counts guard against new evidence.",
+  description: "Complete named task leaves. The optional JSON resolution applies only to pending tasks. For skipped tasks, read get_list_item and use append_task_note for additional findings. Pass expected_items to guard every task's owner and list revision. Optional counts guard against new evidence.",
   inputSchema: z.strictObject({ item_ids:z.array(storedWorkId).min(1).max(1000),actor_id:actor,resolution:boundedJson.optional(),
     expected_items:z.array(reviewedItemOwner.extend({ item_id:storedWorkId })).min(1).max(1000).optional()
       .describe("One entry per distinct task. Copy list_id, list_revision and optional counts from get_list_item. Use zero for absent counts. attachment_count includes notes. Any conflict cancels the batch.") }),
-  outputSchema: z.strictObject({ marked_done: z.number().int().min(0), already_done: z.number().int().min(0) }),
+  outputSchema: z.strictObject({
+    marked_done: z.number().int().min(0), already_done: z.number().int().min(0),
+    resolution_skipped_indices: z.array(z.number().int().nonnegative()).optional()
+      .describe("Zero-based item_ids positions skipped because the task was already done. Includes every occurrence of a repeated ID. Counts use distinct tasks."),
+  }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => setListItemsDone(db, args)));
 

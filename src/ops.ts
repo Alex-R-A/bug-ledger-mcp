@@ -3848,12 +3848,14 @@ export function removeList(db: Db,args:{list_id:string;actor_id:string;expected_
 export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: string; resolution?: unknown; expected_items?: (ItemExpectation & ItemEvidenceExpectation)[] }) {
   requireWorkActor(args.actor_id);const ids=uniqueWorkIds(args.item_ids,"item_ids");
   const expectations = expectedItems(ids, args.expected_items);
-  const resolution = jsonText(args.resolution, "resolution"); let marked = 0; let already = 0;
+  const resolution = jsonText(args.resolution, "resolution");
+  let marked = 0;
+  const already = new Set<string>();
   const changedLists=new Set<string>();
   immediateTx(db, () => { for (const id of ids) {
     const item=getWorkItem(db,id); requireItemOwner(db,item,expectations?.get(id),"expected_items"); requireOpenLedger(db,item.ledger_id,{});
     if (item.kind !== "task") throw new LedgerError("Only task items can be completed.", { code:"ITEM_NOT_TASK",field:"item_ids" });
-    if (item.status === "done") { already++; continue; }
+    if (item.status === "done") { already.add(id); continue; }
     requireItemEvidence(db, item, expectations?.get(id), "expected_items");
     requireWorkHistory(db, "list_items", id, ["status","resolution_json","completed_by","completed_at"]);
     const at = nowIso();
@@ -3863,7 +3865,12 @@ export function setListItemsDone(db: Db, args: { item_ids: string[]; actor_id: s
     changedLists.add(item.list_id);
     marked++;
   } bumpListsAndAncestors(db,changedLists); });
-  return { marked_done: marked, already_done: already };
+  return {
+    marked_done: marked, already_done: already.size,
+    ...(resolution !== null && already.size > 0 && {
+      resolution_skipped_indices: args.item_ids.flatMap((id, index) => already.has(id) ? [index] : []),
+    }),
+  };
 }
 
 export function reopenListItems(db: Db, args: { item_ids: string[]; actor_id: string; expected_items?: ItemExpectation[] }) {

@@ -374,6 +374,28 @@ describe("retry receipts and task owner guards", () => {
     expect((await item(created.item_id)).item.assigned_to).toBe("first");
   });
 
+  it("identifies every input whose resolution was skipped after another agent completed the task", async () => {
+    const owner = await list(await ledger("task-handoff"), "tasks");
+    const a = await task(owner, "already completed"), b = await task(owner, "pending");
+    const earlier = await item(a.item_id);
+    expect(await call(second, "mark_list_items_done", {
+      item_ids: [a.item_id], actor_id: "second", resolution: { outcome: "first decision" },
+    })).toEqual({ marked_done: 1, already_done: 0 });
+    expect(await error(first, "mark_list_items_done", {
+      item_ids: [a.item_id], actor_id: "first", resolution: false,
+      expected_items: [{ item_id: a.item_id, list_id: owner, list_revision: earlier.list_revision }],
+    })).toMatchObject({ code: "REVISION_CONFLICT" });
+    const item_ids = [b.item_id, a.item_id, b.item_id, a.item_id];
+    expect(await call(first, "mark_list_items_done", { item_ids, actor_id: "first", resolution: false }))
+      .toEqual({ marked_done: 1, already_done: 1, resolution_skipped_indices: [1, 3] });
+    expect(await item(a.item_id)).toMatchObject({ item: { completed_by: "second", resolution: { outcome: "first decision" } } });
+    expect(await item(b.item_id)).toMatchObject({ item: { completed_by: "first", resolution: false } });
+    expect(await call(first, "mark_list_items_done", { item_ids, actor_id: "first", resolution: null }))
+      .toEqual({ marked_done: 0, already_done: 2, resolution_skipped_indices: [0, 1, 2, 3] });
+    expect(await call(first, "mark_list_items_done", { item_ids, actor_id: "first" }))
+      .toEqual({ marked_done: 0, already_done: 2 });
+  });
+
   it("rejects delayed guarded completion and reopening after opposite decisions", async () => {
     const ledger_id = await ledger("task-transitions"), owner = await list(ledger_id, "tasks");
     const created = await task(owner, "work");

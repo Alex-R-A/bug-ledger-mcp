@@ -534,6 +534,11 @@ from the first `get_list_item` page, using zero for absent counts. Attachments
 include notes. A mismatch on a pending task cancels the batch with
 `EVIDENCE_CHANGED`. Review the evidence before retrying.
 
+`mark_list_items_done` preserves earlier completions. If a supplied resolution
+was skipped, `resolution_skipped_indices` lists every affected position in
+`item_ids`, starting at zero. Counts use distinct tasks. Check `get_list_item`
+before adding any new findings with `append_task_note`.
+
 For `remove_list_item`, pass `expected_owner` with the `item.list_id` and
 `list_revision` from one `get_list_item` read. To detect new evidence, include
 `note_count` and `attachment_count` in the same object. Copy both from
