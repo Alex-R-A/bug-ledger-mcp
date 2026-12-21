@@ -421,7 +421,10 @@ positions and never read current files. Compact file and directory searches
 still resolve filesystem aliases, without reading or hashing file contents.
 Use an absolute path or file URL for `file` and `dir` across ledgers.
 With one entry in `ledger_ids`, you can also use a path relative to that
-ledger's repository root.
+ledger's repository root. Each ledger checks its own recorded paths before
+following a symlink. The `file` filter in `list_bugs` and the `dir` filters
+in `hotspots` and `list_files` also accept local `file://` URLs.
+
 Use `actionable_only:true` in searches to exclude refuted and duplicate reports.
 Text searches match literal substrings and their Unicode NFC equivalents.
 For example, an accented letter matches the same letter typed with a separate
@@ -591,6 +594,10 @@ can miss new files. After Git additions or renames, repeat `add_files` with
 resolve inside the repository. Check `rejected` and
 `rejected_total`. New paths start pending. Old paths keep their history
 even if they no longer exist.
+
+For `list_files`, a tracked directory keeps its original paths if replaced
+by a symlink. To inspect the target, pass the target directory directly.
+Use filesystem paths for scan writes.
 
 If a path disappears before review, leave it pending. Use `append_ledger_note`
 to record the rename or deletion before closing the ledger. Pending paths

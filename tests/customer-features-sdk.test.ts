@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { openDb, type Db } from "../src/db.js";
@@ -449,6 +450,55 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(await call("hotspots", history)).toMatchObject({ top: [{ file: "nested/added.ts" }] });
     symlinkSync(other, nested);
     expect(await call("hotspots", history)).toMatchObject({ total_entries: 1, top: [{ file: "nested/added.ts" }] });
+  });
+
+  it("uses the recorded directory in each ledger before a redirected target", async () => {
+    const from = join(repo, "original"), to = join(repo, "nested");
+    mkdirSync(from);
+    writeFileSync(join(from, "old.ts"), "original\n");
+    const old = await report("Original", { location: { path: "original/old.ts", start_line: 1 } });
+    const target = { location: { path: "nested/added.ts", start_line: 1 } };
+    await report("Current", target);
+    const sibling = await call<{ ledger_id: string }>("create_ledger", { project_key: "customer-sdk", repo_path: repo, name: "sibling" });
+    const only = await report("Sibling", { ...target, ledger_id: sibling.ledger_id });
+    await call("add_files", { ledger_id: ledger, paths: ["original/old.ts", "nested/added.ts"], actor_id: actor });
+    renameSync(from, join(repo, "former"));
+    symlinkSync(to, from);
+    symlinkSync(to, join(repo, "shortcut"));
+    const ledger_ids = [ledger, sibling.ledger_id];
+    for (const view of ["summary", "compact"]) {
+      const page = await call<Search>("search_bugs", { ledger_ids, dir: from, view });
+      expect(page.bugs).toHaveLength(2);
+      expect(page.bugs.map(address)).toEqual(expect.arrayContaining([address(old), address(only)]));
+      expect((await call<Search>("search_bugs", { ledger_ids, dir: from, view, file: join(to, "added.ts") })).bugs.map(address))
+        .toEqual([address(only)]);
+      const { next_cursor } = await call<Search>("search_bugs", { ledger_ids, dir: from, view, limit: 1 });
+      expect(next_cursor).toBeTruthy();
+      await failure("search_bugs", { ledger_ids, dir: to, view, limit: 1, cursor: next_cursor }, "CURSOR_MISMATCH");
+    }
+    for (const dir of ["original", from, pathToFileURL(from).href]) {
+      expect(await call("list_files", { ledger_id: ledger, dir })).toMatchObject({ files: [{ path: "original/old.ts" }] });
+    }
+    expect(await call("list_files", { ledger_id: ledger, dir: "shortcut" })).toMatchObject({ files: [{ path: "nested/added.ts" }] });
+    await call("mark_files_done", { ledger_id: ledger, paths: ["original/old.ts"], actor_id: actor });
+    expect(await call("list_files", { ledger_id: ledger, dir: from })).toMatchObject({ total: 0, files: [] });
+  });
+
+  it("decodes local file URLs in read filters and identifies malformed ones", async () => {
+    const folder = "source #1", path = folder + "/unit.ts";
+    mkdirSync(join(repo, folder));
+    writeFileSync(join(repo, path), "test\n");
+    const original = await report("Encoded path", { location: { path, start_line: 1 } });
+    await call("add_files", { ledger_id: ledger, paths: [path], actor_id: actor });
+    const dir = pathToFileURL(join(repo, folder)).href.replace("file:", "FILE:");
+    const owner = { ledger_id: ledger };
+    expect(await call("hotspots", { project_key: "customer-sdk", dir, group_by: "file" })).toMatchObject({ top: [{ file: join(repo, path) }] });
+    expect(await call("list_files", { ...owner, dir })).toMatchObject({ files: [{ path }] });
+    expect(await call("list_bugs", { ...owner, file: dir + "/unit.ts" })).toMatchObject({ bugs: [{ bug_id: original.bug_id }] });
+    const bad = "file:///bad%zz";
+    await failure("hotspots", { ...owner, dir: bad, group_by: "file" }, "INVALID_PATH", { field: "dir" });
+    await failure("list_files", { ...owner, dir: bad }, "INVALID_PATH", { field: "dir" });
+    await failure("list_bugs", { ...owner, file: bad }, "INVALID_PATH", { field: "file" });
   });
 
   it("keeps recorded file identities after a symlink replacement or missing aliased leaf", async () => {

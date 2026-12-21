@@ -1211,8 +1211,9 @@ export function listBugs(db: Db, args: ListBugsArgs) {
   // Existing file aliases require filesystem canonicalization. Resolve them
   // before opening the read transaction so filesystem I/O never pins a WAL read.
   const repoPath = args.file === undefined ? undefined : getLedger(db, args.ledger_id).repo_path;
-  const fileFallback = args.file === undefined ? undefined : normalizeFilterPath(repoPath!, args.file);
-  const fileExact = args.file === undefined ? undefined : exactProjectPath(repoPath!, args.file);
+  const input = args.file === undefined ? undefined : readFilterPath(args.file, "file");
+  const fileFallback = input === undefined ? undefined : normalizeFilterPath(repoPath!, input);
+  const fileExact = input === undefined ? undefined : exactProjectPath(repoPath!, input);
   if (args.file !== undefined) registerLocationPath(db);
   return readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
@@ -2237,9 +2238,10 @@ export function hotspots(db: Db, args: HotspotArgs) {
   }
   // Resolve an existing alias before opening the database snapshot. A recorded
   // directory can still be useful after it disappears or becomes inaccessible.
+  const inputDir = args.dir === undefined ? undefined : readFilterPath(args.dir, "dir");
   let physicalDir: string | undefined;
-  if (args.dir !== undefined) {
-    let path = args.dir;
+  if (inputDir !== undefined) {
+    let path = inputDir;
     if (!isAbsolute(path)) {
       if (args.ledger_id === undefined) {
         throw new LedgerError("dir must be an absolute path when project_key is used, because a project can span several repositories.", { code: "INVALID_PATH", field: "dir" });
@@ -2261,12 +2263,12 @@ export function hotspots(db: Db, args: HotspotArgs) {
     const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
     const ledgers = ledger ? [ledger] : db.prepare("SELECT id, repo_path FROM ledgers WHERE project_key COLLATE BINARY=? ORDER BY id").all(project) as Pick<LedgerRow, "id" | "repo_path">[];
     if (ledgers.length === 0) throw noLedgersForKey(project!);
-    let scopeDir = args.dir === undefined ? undefined : resolve(ledger?.repo_path ?? "/", args.dir);
+    let scopeDir = inputDir === undefined ? undefined : resolve(ledger?.repo_path ?? "/", inputDir);
     if (scopeDir !== undefined && physicalDir !== undefined && physicalDir !== scopeDir) {
       // Prefer recorded paths if the original directory is now a symlink.
       const recorded = db.prepare(`SELECT 1 FROM bug_locations loc JOIN ledgers l ON l.id=loc.ledger_id
         WHERE ${ledger ? "l.id=?" : "l.project_key COLLATE BINARY=?"} AND instr(${ABSOLUTE_LOCATION_SQL},?)=1 LIMIT 1`);
-      if (args.dir!.split(sep).includes("..") || !recorded.get(ledger?.id ?? project, `${scopeDir}/`)) scopeDir = physicalDir;
+      if (inputDir!.split(sep).includes("..") || !recorded.get(ledger?.id ?? project, `${scopeDir}/`)) scopeDir = physicalDir;
     }
     const scope = createHash("sha256").update(JSON.stringify(["hotspots", ledger?.id, project, scopeDir,
       args.depth, groupBy, rankBy, actionableOnly, !!args.include_additional])).digest("hex");
@@ -2622,8 +2624,11 @@ function resolveRememberedFile(projectPath: string, input: string): string {
   return path;
 }
 
-function normalizeDirFilter(projectPath: string, dir: string): string {
-  return normalizeFilterPath(projectPath, dir, true);
+function readFilterPath(input: string, field: "file" | "dir"): string {
+  // Bare "file:" may be a literal repository-relative name.
+  if (!/^file:\/\//i.test(input)) return input;
+  try { return fileURLToPath(input); }
+  catch { throw new LedgerError(`${field} must be a path or a valid local file:// URL.`, { code: "INVALID_PATH", field }); }
 }
 
 function requireNonEmptyPaths(paths: string[] | undefined): void {
@@ -2932,13 +2937,20 @@ export function listScanTargets(db: Db, args: {
   const status = args.status ? parseEnum(args.status, ["pending", "done", "all"], "status") : "pending";
   // Existing directory aliases require filesystem canonicalization. Resolve them
   // before opening the read transaction so filesystem I/O never pins a WAL read.
-  const dir = args.dir === undefined
-    ? undefined
-    : normalizeDirFilter(getLedger(db, args.ledger_id).repo_path, args.dir);
+  const repoPath = args.dir === undefined ? undefined : getLedger(db, args.ledger_id).repo_path;
+  const input = args.dir === undefined ? undefined : readFilterPath(args.dir, "dir");
+  const fallback = input === undefined ? undefined : normalizeFilterPath(repoPath!, input, true);
+  const exact = input === undefined ? undefined : exactProjectPath(repoPath!, input);
 
   const { repo, ...result } = readSnapshot(db, () => {
     const ledger = getLedger(db, args.ledger_id);
 
+    // Use the same indexed directory range for identity and page selection.
+    // A completed file still anchors its directory on a pending-only read.
+    const underDir = "path >= ? AND path < ? AND instr(path, ?) = 1";
+    const bounds = (path: string) => [path + "/", path + "0", path + "/"];
+    const dir = exact !== undefined && exact !== fallback && db.prepare(`SELECT 1 FROM scan_targets
+      WHERE ledger_id=? AND ${underDir} LIMIT 1`).get(ledger.id, ...bounds(exact)) ? exact : fallback;
     // Global coverage summary, independent of the status/dir/assigned_to filter.
     const counts = db.prepare(
       "SELECT COUNT(*) AS total, COUNT(done_at) AS done FROM scan_targets WHERE ledger_id = ?",
@@ -2952,8 +2964,8 @@ export function listScanTargets(db: Db, args: {
     // where '0' follows '/'. The literal prefix also excludes siblings whose
     // first extra UTF-16LE code unit sorts into the indexed byte range.
     if (dir !== undefined && dir !== "") {
-      where.push("path >= ? AND path < ? AND instr(path, ?) = 1");
-      params.push(dir + "/", dir + "0", dir + "/");
+      where.push(underDir);
+      params.push(...bounds(dir));
     }
     if (args.assigned_to === null) where.push("assigned_to IS NULL");
     else if (args.assigned_to !== undefined) {
@@ -4881,12 +4893,14 @@ export function queryTimestamp(value: string, field: string): string {
   });
 }
 
-function absoluteQueryPath(input: string, field: "file" | "dir"): string {
+function absoluteQueryPath(input: string | undefined, field: "file" | "dir") {
+  if (input === undefined) return {};
   try {
     const path = /^file:/i.test(input) ? fileURLToPath(input) : input;
     if (!isAbsolute(path)) throw new Error("not absolute");
-    return resolve("/", field === "file" && path !== "/"
+    const resolved = resolve("/", field === "file" && path !== "/"
       ? resolveRememberedFile("/", path) : toProjectRelative("/", path, { allowProjectRoot: true }));
+    return { resolved, exact: path.split(sep).includes("..") ? undefined : resolve(path) };
   } catch {
     throw new LedgerError(`${field} must be an absolute filesystem path or a valid file:// URL.`, { code: "INVALID_PATH", field });
   }
@@ -5219,11 +5233,8 @@ export function normalizeBugSearch(args: BugSearchArgs, db?: Db) {
     toProjectRelative(root, input, { allowProjectRoot: field === "dir" });
     return `${root}${sep}${input}`;
   }
-  const inputFile = scopedPath(args.file, "file"), inputDir = scopedPath(args.dir, "dir");
-  const file = inputFile === undefined ? undefined : absoluteQueryPath(inputFile, "file");
-  const rawFile = inputFile === undefined ? undefined : /^file:/i.test(inputFile) ? fileURLToPath(inputFile) : inputFile;
-  const fileExact = rawFile === undefined || rawFile.split(sep).includes("..") ? undefined : resolve(rawFile);
-  const dir = inputDir === undefined ? undefined : absoluteQueryPath(inputDir, "dir");
+  const { resolved: file, exact: fileExact } = absoluteQueryPath(scopedPath(args.file, "file"), "file");
+  const { resolved: dir, exact: dirExact } = absoluteQueryPath(scopedPath(args.dir, "dir"), "dir");
   const createdSince = args.created_since === undefined ? undefined : queryTimestamp(args.created_since, "created_since");
   const resolvedSince = args.resolved_since === undefined ? undefined : queryTimestamp(args.resolved_since, "resolved_since");
   const changedSince = args.changed_since === undefined ? undefined : queryTimestamp(args.changed_since, "changed_since");
@@ -5242,11 +5253,11 @@ export function normalizeBugSearch(args: BugSearchArgs, db?: Db) {
   if (args.actionable_only !== undefined && typeof args.actionable_only !== "boolean") {
     throw new LedgerError("actionable_only must be a boolean.", { code: "INVALID_FILTER", field: "actionable_only" });
   }
-  return { args, changedSince, confidence, category, queries, limit, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
+  return { args, changedSince, confidence, category, queries, limit, status, query, exactId, tags, file, fileExact, dir, dirExact, createdSince, resolvedSince, assignedTo, workState, severity, verdict };
 }
 
 export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalizeBugSearch>, compactKeys = false) {
-  const { args, changedSince, confidence, category, queries, status, query, exactId, tags, file, fileExact, dir, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
+  const { args, changedSince, confidence, category, queries, status, query, exactId, tags, file, fileExact, dir, dirExact, createdSince, resolvedSince, assignedTo, workState, severity, verdict } = normalized;
   if (file !== undefined || dir !== undefined) registerLocationPath(db);
   const selected = changeFeedSelection(db, args.ledger_ids);
   const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
@@ -5255,6 +5266,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
   }
   const scope = JSON.stringify({ ledger_ids: selected, query: query ?? null, status, tags, file: file ?? null, dir: dir ?? null,
     ...(fileExact !== undefined && fileExact !== file ? { file_exact: fileExact } : {}),
+    ...(dirExact !== undefined && dirExact !== dir ? { dir_exact: dirExact } : {}),
     created_since: createdSince ?? null, resolved_since: resolvedSince ?? null,
     ...(assignedTo === undefined ? {} : { assigned_to: assignedTo }), work_state: workState ?? null, has_blocker: args.has_blocker ?? null,
     ...(severity === undefined ? {} : { severity }), ...(verdict === undefined ? {} : { verdict }),
@@ -5323,28 +5335,27 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     }
     if (workState !== undefined) { where.push("b.work_state=?"); params.push(workState); }
     if (args.has_blocker !== undefined) where.push(args.has_blocker ? "b.blocking_reason IS NOT NULL" : "b.blocking_reason IS NULL");
-    if (file !== undefined) {
-      if (fileExact !== undefined && fileExact !== file) {
+    for (const [path, exact, directory] of [[file, fileExact, false], [dir, dirExact, true]] as const) {
+      if (path === undefined) continue;
+      // Append a separator to match an exact path or its descendants with
+      // one location resolution. "src/" must never match "src-old/".
+      const matches = (column: string, target: string) => directory ? `instr(${column} || '/',${target})=1` : `${column}=${target}`;
+      const value = (p: string) => directory && p !== "/" ? p + "/" : p;
+      let target = "?";
+      if (exact !== undefined && exact !== path) {
         // A ledger with the literal path keeps its historical identity. Build
         // that set once, independent of the outer bug and its other filters.
         const owners: string[] = [];
         if (selected !== null) { owners.push(`owner.id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
         if (project !== undefined) { owners.push("owner.project_key COLLATE BINARY=?"); params.push(project); }
         owners.push(`EXISTS (SELECT 1 FROM bug_locations original WHERE original.ledger_id=owner.id
-          AND ledger_absolute_location(owner.repo_path,original.path)=?)`);
-        where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq AND
-          ${ABSOLUTE_LOCATION_SQL}=CASE WHEN b.ledger_id IN (SELECT owner.id FROM ledgers owner
-            WHERE ${owners.join(" AND ")}) THEN ? ELSE ? END)`);
-        params.push(fileExact, fileExact, file);
-      } else {
-        where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq AND ${ABSOLUTE_LOCATION_SQL}=?)`);
-        params.push(file);
+          AND ${matches("ledger_absolute_location(owner.repo_path,original.path)", "?")})`);
+        target = `CASE WHEN b.ledger_id IN (SELECT owner.id FROM ledgers owner WHERE ${owners.join(" AND ")}) THEN ? ELSE ? END`;
+        params.push(value(exact), value(exact));
       }
-    }
-    if (dir !== undefined) {
       where.push(`EXISTS (SELECT 1 FROM bug_locations loc WHERE loc.ledger_id=b.ledger_id AND loc.bug_seq=b.seq
-        AND (${ABSOLUTE_LOCATION_SQL}=? OR instr(${ABSOLUTE_LOCATION_SQL},?)=1))`);
-      params.push(dir, dir === "/" ? "/" : `${dir}/`);
+        AND ${matches(ABSOLUTE_LOCATION_SQL, target)})`);
+      params.push(value(path));
     }
     if (tags.length > 0) {
       for (const row of db.prepare(`SELECT b.ledger_id,b.seq,b.public_id,b.tags FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length ? ` WHERE ${where.join(" AND ")}` : ""}`)
