@@ -568,7 +568,7 @@ function updateClients(all, targets, server) {
       stop(item.harness + ": aliased client settings cannot be safely updated.");
     }
   }
-  const plans = targets.map(item => ({ item, before: item.saved, source: updatedSource(item, server) }))
+  const plans = targets.map(item => ({ item, before: item.saved, source: updatedSource(item, server ?? registeredCommand(item).server) }))
     .filter(plan => plan.before.source !== plan.source);
   const applied = [];
   try {
@@ -677,6 +677,15 @@ async function verifyLedger(database, backup, deep = false) {
   }
 }
 
+// A probe uses a temporary database, so it cannot spot a real database in
+// the selected release's replaceable output directory.
+function checkDatabaseLocation(server, database) {
+  const output = dirname(server);
+  if (basename(output) === "dist" && database.startsWith(output + sep)) {
+    stop("The database is inside the selected server's dist directory. Use a release in a separate directory. Settings unchanged.");
+  }
+}
+
 function build(server) {
   if (basename(server) !== "index.js" || basename(dirname(server)) !== "dist" ||
       JSON.parse(readFileSync(join(dirname(server), "../package.json"), "utf8")).name !== "bug-ledger-mcp") {
@@ -722,6 +731,7 @@ async function maintenance(action, args, all, registered, shared) {
       else if (args[i] === "--running-commit" && !running && args[i + 1] && !args[i + 1].startsWith("-")) running = args[++i];
       else stop("Expected doctor [--probe] [--running-commit COMMIT].");
     }
+    checkDatabaseLocation(shared.server, shared.database);
     const { schema, ledgers } = await verifyLedger(shared.database, false);
     const info = build(shared.server);
     const nodes = Object.fromEntries(registered.map(item => [item.harness, registeredCommand(item).node]));
@@ -752,6 +762,7 @@ async function maintenance(action, args, all, registered, shared) {
   const target = existingFile(args[1] ?? join(here, "../dist/index.js"), "Release");
   if (target.split(/[\\/]/).includes("_npx")) stop("Choose a lasting release outside the npx cache.");
   const info = build(target);
+  checkDatabaseLocation(target, shared.database);
   if (disabled.length) console.error("Ledger will stay disabled in " + disabled.join(", ") + ".");
   const enabled = registered.filter(item => !item.disabled).map(item => item.harness);
   const restart = enabled.length ? " Restart " + enabled.join(", ") + " and check server_info." : "";
@@ -760,7 +771,7 @@ async function maintenance(action, args, all, registered, shared) {
     const missing = registered.filter(item => !guarded(item));
     if (!missing.length) console.log("Already configured for this release. No settings changed.");
     else {
-      updateClients(all, missing, target);
+      updateClients(all, missing);
       console.log("Repaired the existing database guard." + restart);
     }
     return;
@@ -805,11 +816,21 @@ async function main() {
   const registered = all.filter(item => own(item, "entry"));
   if (manage) return maintenance(action, process.argv.slice(3), all, registered, shared);
   const selected = all.find(item => item.harness === request.harness);
+  request.server ??= process.env.LEDGER_MCP_SERVER;
+  request.database ??= process.env.LEDGER_DB;
   if (shared && request.server !== undefined && existingFile(request.server, "--server") !== shared.server) {
     stop(shared.harness + " uses server " + shared.server + ". This copy is " + request.server +
       ". Use bug-ledger-mcp upgrade --server " + JSON.stringify(request.server) +
       " to switch all registered clients (" + registered.map(item => item.harness).join(", ") + ") together." +
       (query ? " No database was opened." : " Settings unchanged."));
+  }
+  // The setup query supplies a tentative default until it learns the saved path.
+  if (shared) {
+    checkDatabaseLocation(shared.server, shared.database);
+    if (!query && own(selected, "entry") && (action === "--setup" || request.database !== undefined) &&
+        existingFile(request.database, "--database", "database") !== shared.database) {
+      stop("The requested database must match the registered database at " + shared.database + ". Settings unchanged.");
+    }
   }
   if (selected.disabled) {
     const message = `Ledger is disabled in ${selected.saved.path}. Enable it there if intended, then rerun setup. Settings unchanged.`;
@@ -851,17 +872,17 @@ async function main() {
     return;
   }
   if (own(selected, "entry")) {
-    if (action === "--setup" && existingFile(request.database, "Setup database", "database") !== shared.database) stop("Registered database changed during setup. No settings changed.");
     if (action === "--setup" && !guarded(selected)) {
-      updateClients(all, [selected], registeredCommand(selected).server);
+      updateClients(all, [selected]);
       console.log(request.harness + ": repaired the existing database safeguard.");
     } else {
       process.stdout.write(`${request.harness}: Ledger is already installed; existing registration unchanged.\n`);
     }
     return;
   }
-  const server = existingFile(request.server ?? process.env.LEDGER_MCP_SERVER ?? shared?.server, "--server or LEDGER_MCP_SERVER");
-  const database = existingFile(request.database ?? process.env.LEDGER_DB ?? shared?.database, "--database or LEDGER_DB", "database");
+  const server = existingFile(request.server ?? shared?.server, "--server or LEDGER_MCP_SERVER");
+  const database = existingFile(request.database ?? shared?.database, "--database or LEDGER_DB", "database");
+  checkDatabaseLocation(server, database);
   if (shared && (database !== shared.database || server !== shared.server)) stop(`The requested database and server must match existing global Ledger registrations; nothing was changed.\n${shared.harness} uses server ${shared.server}\nand database ${shared.database}`);
   for (const path of [server, database]) {
     const stat = statSync(path);

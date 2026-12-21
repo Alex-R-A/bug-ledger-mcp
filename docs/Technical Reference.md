@@ -726,8 +726,13 @@ Without an explicit path, Ledger uses a versioned file under `~/.ledger`.
 Another versioned default requires explicit selection. If the default is
 missing and a `.db` file or its SQLite sidecars are present, even a one-shot
 call refuses to create a new database. Set `LEDGER_DB` to the verified file.
-Keep databases outside this package's `dist/`. A build stops before swapping
+Keep databases outside every release's `dist/`. A build stops before swapping
 output if it finds a SQLite database there, including in a subdirectory.
+Ledger reserves `~/.ledger/` and `~/.ledger/backups/` as directories. You can
+open a backup file inside the latter. New databases cannot occupy the
+`logs/` or `inode-guards/` trees under `.ledger/`. These restrictions include
+case variants and empty files. The identity guard uses the OS account home
+even when `HOME` differs. Existing databases remain accessible for recovery.
 
 Startup leaves existing records and the schema version intact. It can add
 indexes for global and list-scoped task reads, queue references and incoming
@@ -761,6 +766,9 @@ package's `dist/`, and a helper in `dist/` is used in preference to the prebuilt
 one. Setup stops if either helper is missing. It reuses the database and
 requires the same server path as other registered clients. On first setup it uses
 `--database`, then `LEDGER_DB`, then the versioned default under `~/.ledger`.
+Setup resolves relative paths from the working directory, following existing
+symlinks before `..`. It saves an absolute path. An explicit selection must
+match the database already shared by registered clients.
 Before creating a database, setup checks the settings location and stages
 the proposed JSON or JSONC edit in memory. Give OpenCode an object such as
 `{}` if its settings file is empty or contains only comments. Setup rejects
@@ -870,6 +878,9 @@ npm run mcp:install -- claude --server "/absolute/path/to/ledger/dist/index.js" 
 ```
 
 Use the actual compiled server file from that built copy. Both files must exist.
+The source installer requires absolute paths. Flags take precedence over
+`LEDGER_MCP_SERVER` and `LEDGER_DB`. An omitted path defaults to the one
+shared by registered clients. Conflicting paths fail even on a repeat install.
 New registrations require the configured database to exist when the server starts.
 Installation checks file access and the database's Ledger header, but does not
 verify database integrity, server compatibility or connectivity. Connect the
@@ -918,6 +929,12 @@ supports `doctor`, `doctor --running-commit COMMIT`, `backup`, `upgrade` and
 `rollback`. The 0.6.0 source also supports `--commit`, `doctor --probe` and
 `backup --deep`. Check `"$ledger" --help` for development builds that still
 report 0.5.0.
+
+The 0.6.0 CLI checks the actual database location separately from its startup
+probe. Doctor, upgrade and rollback reject a target whose `dist/` contains
+the database. If a saved release has this problem, make a backup and use
+`rollback --server` with a separate, compatible release. Repairing only the
+database guard keeps each client's saved server path, including symlinks.
 
 1. Check the database path, schema, ledger count and registered clients in
    the doctor output. Record the old `server` path for rollback. Doctor reads
@@ -1034,8 +1051,10 @@ unfinished calls is recorded, but does not prove whether a write committed.
 Full request bodies, attachments and evidence are omitted, although error text
 can contain user input. Keep these files private when inspecting or sharing them.
 
-Logging is best effort, not a complete audit of every failure. Early startup
-failures, sudden process termination or a failed log write may leave no entry.
+If a monthly file matches the requested database path, is an open Ledger
+database or has a SQLite header, Ledger skips the append and reports
+`UNSAFE_LOG_TARGET` on stderr. Logging is best effort. Early startup failures,
+sudden process termination or a failed log write may leave no entry.
 Files have no automatic retention policy or total disk ceiling, so manage their
 storage. A missing log entry does not establish what happened.
 
@@ -1082,6 +1101,14 @@ and x64 in `node:22-bullseye` containers (glibc 2.31, with the database file
 helper linked statically), and the SQLite module for older Linux in UBI 8
 (`scripts/build-sqlite.sh`). It must be repeated after every `better-sqlite3`
 update. The build writes `prebuilds/SHA256SUMS`. Keep `prebuilds/` out of Git.
+
+The helper build shares the checkout's build lock. It stages the entire set
+and computes checksums before replacing `prebuilds/`. Each successful
+replacement keeps the previous set under
+`.ledger-build/prebuilds-*/previous-prebuilds/` and prints its path. Allow
+space for these copies. After an interruption, check this directory and
+`prebuilds/` before clearing a stale lock. Restore the previous directory if
+the replacement never reached `prebuilds/`.
 
 The prepack check for `npm pack` and `npm publish` verifies the helpers,
 checksums and SQLite versions. It refuses unexpected files in `prebuilds/`

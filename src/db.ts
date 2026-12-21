@@ -1,8 +1,8 @@
 import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
-import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { homedir, userInfo } from "node:os";
 import { randomBytes } from "node:crypto";
 import { assertWellFormedText, normalizeEnum, normalizeTag, openLedgerDatabasePaths, parseBugId, sqliteLockKind } from "./util.js";
 import { registerTimestampSortKey, storedTimestampMillis } from "./timestamps.js";
@@ -27,15 +27,28 @@ export function unshadowedRowid(db: Db, table: "bugs" | "edit_log"): "rowid" | "
   return (["rowid", "_rowid_", "oid"] as const).find(name => !columns.has(name));
 }
 
-function pathEntryExists(path: string): boolean {
+function pathEntry(path: string) {
   try {
-    lstatSync(path);
-    return true;
+    return lstatSync(path);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw error;
   }
+}
+
+function resolveExistingPrefix(path: string): string {
+  let existing = path;
+  const missing: string[] = [];
+  // Stop at dangling symlinks so native realpath reports the broken target.
+  while (!pathEntry(existing)) {
+    const parent = dirname(existing);
+    if (parent === existing) throw new Error(`Ledger database path cannot be resolved: "${path}".`);
+    missing.unshift(basename(existing));
+    existing = parent;
+  }
+  if (missing.includes("..")) throw new Error(`Ledger database path traverses an unresolved directory: "${path}".`);
+  return join(realpathSync.native(existing), ...missing);
 }
 
 export function canonicalDbPath(path: string): string {
@@ -43,19 +56,19 @@ export function canonicalDbPath(path: string): string {
   if (path !== path.trim()) throw new Error("Ledger database path must not start or end with whitespace.");
   if (!isAbsolute(path)) throw new Error(`Ledger database path must be absolute; received "${path}".`);
 
-  let existing = path;
-  const missing: string[] = [];
-  while (!existsSync(existing)) {
-    // A dangling symlink is not a missing path component. Native realpath gives a
-    // useful failure instead of reporting a canonical path SQLite will not use.
-    if (pathEntryExists(existing)) break;
-    const parent = dirname(existing);
-    if (parent === existing) throw new Error(`Ledger database path cannot be resolved: "${path}".`);
-    missing.unshift(basename(existing));
-    existing = parent;
+  const canonical = resolveExistingPrefix(path);
+  // A zero-byte file can also be initialized. Preserve access to databases
+  // created by older versions, including files inside the backup directory.
+  if (!pathEntry(canonical)?.size) {
+    for (const home of new Set([homedir(), userInfo().homedir])) {
+      const root = resolveExistingPrefix(join(home, ".ledger"));
+      // Missing components have no on-disk spelling on case-insensitive volumes.
+      const name = relative(root.toLowerCase(), canonical.toLowerCase());
+      if (!name || /^(?:backups$|(?:logs|inode-guards)(?:\/|$))/.test(name)) {
+        throw new Error("That path is reserved by Ledger. Choose a file outside logs and inode-guards, leaving .ledger and backups as directories.");
+      }
+    }
   }
-  if (missing.includes("..")) throw new Error(`Ledger database path traverses an unresolved directory: "${path}".`);
-  const canonical = join(realpathSync.native(existing), ...missing);
   const output = join(import.meta.dirname, "..", "dist");
   if (canonical === output || canonical.startsWith(output + "/")) {
     throw new Error("Keep the Ledger database outside this package's dist directory. Builds replace the entire directory.");
@@ -96,12 +109,12 @@ export function assertSafeDefaultSelection(
     }
     const current = `ledger-v${SCHEMA_VERSION}.db`;
     // A differently cased directory entry can be the implicit path itself.
-    const currentAlias = !names.includes(current) && pathEntryExists(join(directory, current));
+    const currentAlias = !names.includes(current) && pathEntry(join(directory, current));
     legacyPaths = names.filter(name => /^ledger-v[0-9]+\.db$/i.test(name)
       && name !== current && !(currentAlias && name.toLowerCase() === current))
       .sort().map(name => join(directory, name));
   }
-  const existingLegacy = legacyPaths.find(pathEntryExists);
+  const existingLegacy = legacyPaths.find(pathEntry);
   const legacyExists = existingLegacy !== undefined;
   if (!explicitDb && legacyExists) {
     throw new Error(
@@ -1399,7 +1412,7 @@ function readHeaderIdentity(path: string): HeaderIdentity {
 }
 
 function existingSidecar(path: string): string | undefined {
-  return SQLITE_SIDECAR_SUFFIXES.map(suffix => `${path}${suffix}`).find(pathEntryExists);
+  return SQLITE_SIDECAR_SUFFIXES.map(suffix => `${path}${suffix}`).find(pathEntry);
 }
 
 function orphanedSidecar(path: string, sidecar: string): Error {

@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
@@ -86,7 +86,8 @@ async function setup(args) {
   database ??= process.env.LEDGER_DB;
   if (database !== undefined) {
     if (!database || database !== database.trim() || database.startsWith("-")) fail("Use a database path without surrounding whitespace or a leading dash.");
-    if (!isAbsolute(database)) database = resolve(database);
+    // Preserve symlink/.. until the filesystem resolves the existing prefix.
+    if (!isAbsolute(database)) database = process.cwd() + sep + database;
   }
   const { SCHEMA_VERSION, assertSafeDefaultSelection, canonicalDbPath } = await import("../dist/db.js");
   const defaultPath = join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
@@ -95,8 +96,7 @@ async function setup(args) {
     "--server", server, "--database", database ?? defaultPath], { encoding: "utf8" });
   if (registered.status !== 0) fail(registered.error?.message ?? (registered.stderr?.trim().replace(/^install-mcp: /, "") || "Could not check saved settings."));
   if (registered.stdout) {
-    const real = path => { try { return realpathSync.native(path); } catch { return resolve(path); } };
-    if (database !== undefined && real(database) !== real(registered.stdout)) {
+    if (database !== undefined && canonicalDbPath(database) !== registered.stdout) {
       fail(`other clients already use the database at ${registered.stdout}, and every client must share one. `
         + `Nothing was changed. Leave out --database${process.env.LEDGER_DB === undefined ? "" : " and unset LEDGER_DB"} to use it.`);
     }

@@ -1,11 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs, { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { openDb } from "../src/db.js";
 import { createDiagnostics } from "../src/diagnostics.js";
+import * as nativeCapture from "../src/native-capture.js";
 
 let work: string;
 let directory: string;
@@ -20,6 +22,39 @@ beforeEach(() => {
 afterEach(() => { rmSync(work, { recursive: true, force: true }); });
 
 describe("monthly JSONL diagnostics", () => {
+  it("does not create a log at the requested database path on startup failure", () => {
+    const errors: string[] = [];
+    for (const context of [{ requested_db_path: filename() }, { db_path: filename().toUpperCase() }]) {
+      createDiagnostics(context, { directory, now: fixed, stderr: line => errors.push(line) })
+        .record({ event: "uncaught_exception", stage: "startup" });
+    }
+    expect(errors).toEqual(Array(2).fill("ledger diagnostics: UNSAFE_LOG_TARGET; entry not recorded.\n"));
+    expect(existsSync(directory)).toBe(false);
+  });
+
+  it("leaves an active or closed Ledger database at a monthly log path untouched", () => {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const errors: string[] = [];
+    const log = createDiagnostics({}, { directory, now: fixed, stderr: line => errors.push(line) });
+    const open = vi.spyOn(nativeCapture, "openPrivateLog");
+    try {
+      const db = openDb(filename());
+      try {
+        log.record({ event: "tool_error" });
+        expect(errors).toHaveLength(1);
+        // Even opening and closing another descriptor can drop SQLite's locks.
+        expect(open).not.toHaveBeenCalled();
+        expect(db.pragma("quick_check", { simple: true })).toBe("ok");
+      } finally { db.close(); }
+      const before = readFileSync(filename());
+      expect(before.subarray(0, 16).toString()).toBe("SQLite format 3\0");
+      log.record({ event: "tool_error" });
+      expect(open).toHaveBeenCalledOnce();
+      expect(errors).toEqual(Array(2).fill("ledger diagnostics: UNSAFE_LOG_TARGET; entry not recorded.\n"));
+      expect(readFileSync(filename())).toEqual(before);
+    } finally { open.mockRestore(); }
+  });
+
   it("appends private attributed records without retaining arguments or arbitrary payloads", () => {
     const context = { schema_version: 15, build: { version: "test", commit: "fixture", built_at: "then" }, db_path: "/fixture/shared.db" };
     const log = createDiagnostics(context, { directory, now: fixed });

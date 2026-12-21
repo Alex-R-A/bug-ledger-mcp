@@ -64,6 +64,75 @@ describe("bug-ledger-mcp setup", () => {
     expect(readdirSync(home)).toEqual(["first"]);
   });
 
+  it("resolves relative database arguments through existing symlinks before parent traversal", () => {
+    const directory = join(home, "actual", "nested");
+    mkdirSync(directory, { recursive: true });
+    symlinkSync(directory, join(home, "link"));
+    const relative = "link/../selected.db";
+    ok(run(["setup", "claude", "--database", relative]));
+    ok(run(["setup", "opencode"], { env: { LEDGER_DB: relative } }));
+    const actual = join(home, "actual", "selected.db");
+    expect(claude().env.LEDGER_DB).toBe(actual);
+    expect(opencode().environment.LEDGER_DB).toBe(actual);
+    expect(existsSync(actual)).toBe(true);
+    expect(existsSync(join(home, "selected.db"))).toBe(false);
+  });
+
+  it("keeps new databases out of reserved paths without blocking a backup copy", () => {
+    const account = join(home, "account");
+    const env = { VITEST_ACCOUNT_HOME: account };
+    for (const path of [".ledger", ".ledger/backups", ".LEDGER/BACKUPS", ".ledger/logs", ".ledger/logs/ledger-2039-07.jsonl",
+      "account/.ledger/inode-guards", "account/.ledger/inode-guards/gate-0"]) {
+      const result = run(["setup", "claude", "--database", path], { env });
+      expect(refused(result)).toContain("reserved");
+      expect(readdirSync(home)).toEqual(["first"]);
+    }
+    const copy = join(home, ".ledger/backups/copy.db");
+    ok(run(["setup", "claude", "--database", copy], { env }));
+    expect(claude().env.LEDGER_DB).toBe(copy);
+    expect(ok(run(["backup"], { env }))).toContain("Verified Ledger backup");
+  });
+
+  it("refuses direct startup on an empty monthly log before SQLite initializes it", () => {
+    const file = join(home, ".ledger/logs/ledger-2039-07.jsonl");
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, "", { mode: 0o600 });
+    const result = run([], { env: { LEDGER_DB: file } });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("reserved");
+    expect(statSync(file).size).toBe(0);
+  });
+
+  it("allows recovery of an existing database in a reserved log directory", () => {
+    const original = join(home, "source.db"), saved = join(home, ".ledger/logs/ledger-2039-07.jsonl");
+    openDb(original).close();
+    mkdirSync(dirname(saved), { recursive: true, mode: 0o700 });
+    copyFileSync(original, saved);
+    ok(run(["setup", "claude", "--database", saved]));
+    expect(claude().env.LEDGER_DB).toBe(saved);
+    expect(ok(run(["backup", "--deep"]))).toContain("Verified Ledger backup");
+  });
+
+  it("refuses a release containing the real database even if a temporary probe would succeed", () => {
+    const other = copyPackage("second"), target = join(other, "dist/index.js");
+    const database = join(other, "dist/active.db"), alias = join(home, "candidate.js");
+    symlinkSync(target, alias);
+    ok(run(["setup", "claude", "--database", database]));
+    const config = join(home, ".claude.json"), original = readFileSync(config, "utf8");
+    for (const command of ["upgrade", "rollback"]) {
+      expect(refused(run([command, "--server", alias]))).toContain("dist directory");
+      expect(readFileSync(config, "utf8")).toBe(original);
+      expect(existsSync(join(home, ".ledger/backups"))).toBe(false);
+    }
+    const broken = original.replace(claude().args[0], alias);
+    writeFileSync(config, broken);
+    expect(refused(run(["doctor", "--probe"]))).toContain("dist directory");
+    expect(readFileSync(config, "utf8")).toBe(broken);
+    expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
+    ok(run(["rollback", "--server", join(pkg, "dist/index.js")]));
+    expect(JSON.parse(ok(run(["doctor", "--probe"])))).toMatchObject({ database, startup_probe: "passed" });
+  });
+
   it("refuses uneditable or ambiguous settings before initializing the database", () => {
     const config = join(home, ".config/opencode/opencode.jsonc");
     mkdirSync(dirname(config), { recursive: true });
@@ -140,6 +209,23 @@ describe("bug-ledger-mcp setup", () => {
     const output = ok(run(["upgrade"], { from: next }));
     expect(output).toContain("Restart claude and check server_info");
     expect(readFileSync(config, "utf8")).toBe(before.replace(pkg, next));
+  });
+
+  it("preserves each client's server alias during a guard-only upgrade", () => {
+    ok(run(["setup", "claude"]));
+    ok(run(["setup", "opencode"]));
+    const server = claude().args[0];
+    for (const name of [".claude.json", ".config/opencode/opencode.jsonc"]) {
+      const path = join(home, name), alias = path + ".server";
+      symlinkSync(server, alias);
+      writeFileSync(path, readFileSync(path, "utf8").replace(server, alias).replace("LEDGER_REQUIRE_EXISTING_DB", "PRESERVE_ME"));
+    }
+    expect(ok(run(["upgrade", "--server", server]))).toContain("Repaired");
+    expect(claude().args[0]).toBe(join(home, ".claude.json.server"));
+    expect(opencode().command[1]).toBe(join(home, ".config/opencode/opencode.jsonc.server"));
+    for (const env of [claude().env, opencode().environment]) {
+      expect(env).toMatchObject({ PRESERVE_ME: "1", LEDGER_REQUIRE_EXISTING_DB: "1" });
+    }
   });
 
   it("detects and repairs only the missing guard, then refuses a missing database", () => {

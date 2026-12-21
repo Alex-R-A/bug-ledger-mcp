@@ -10,6 +10,74 @@ let work = "";
 afterEach(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
 describe("build publication and source identity", () => {
+  it("preserves previous prebuilds on compile, checksum and publication failures", () => {
+    work = mkdtempSync(join(tmpdir(), "ledger-prebuilds-"));
+    const out = join(work, "prebuilds"), area = join(work, ".ledger-build");
+    for (const path of ["prebuilds/darwin-arm64", "scripts", "node_modules/better-sqlite3"]) mkdirSync(join(work, path), { recursive: true });
+    copyFileSync("scripts/build-prebuilds.mjs", join(work, "scripts/build-prebuilds.mjs"));
+    writeFileSync(join(work, "node_modules/better-sqlite3/package.json"), '{"version":"1.2.3"}');
+    const helper = "darwin-arm64/db-file-helper";
+    writeFileSync(join(out, helper), "previous");
+    // Substitute compiler and container outputs only. The build script performs
+    // the real directory checks, hashing, publication and recovery on disk.
+    writeFileSync(join(work, "fixture.mjs"), `
+      import fs from "node:fs";
+      import child from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      import { dirname, join } from "node:path";
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      Object.defineProperty(process, "arch", { value: "arm64" });
+      const fail = process.env.FAULT;
+      child.spawnSync = (command, args) => {
+        if (fail === "compile") return { status: 17 };
+        const directory = command === "docker" ? args.find(arg => arg.endsWith(":/out"))?.slice(0, -5)
+          : dirname(args[args.indexOf("--output") + 1]);
+        if (directory && args.includes("/build.sh")) {
+          if (fail !== "missing") fs.writeFileSync(join(directory, "better_sqlite3.node"), "binding");
+        } else if (directory) {
+          for (const file of ["native-capture.node", "db-file-helper"]) fs.writeFileSync(join(directory, file), "new");
+        }
+        return { status: 0 };
+      };
+      const rename = fs.renameSync;
+      fs.renameSync = (source, dest) => {
+        if (source.endsWith("/output") && fail === "publish") throw new Error("publication failed");
+        rename(source, dest);
+      };
+      syncBuiltinESMExports();
+    `);
+    const build = (fault = "") => spawnSync(process.execPath, ["--import", "./fixture.mjs", "scripts/build-prebuilds.mjs"], {
+      cwd: work, env: { ...process.env, FAULT: fault }, encoding: "utf8", timeout: 15000,
+    });
+    const unrelated = join(out, "local.txt");
+    writeFileSync(unrelated, "preserve");
+    expect(build().stderr).toContain("Unexpected release file: prebuilds/local.txt");
+    expect(readFileSync(unrelated, "utf8")).toBe("preserve");
+    rmSync(unrelated);
+    mkdirSync(join(area, "lock"));
+    expect(build().stderr).toContain("EEXIST");
+    expect(existsSync(join(area, "lock"))).toBe(true);
+    rmSync(join(area, "lock"), { recursive: true });
+    for (const [fault, message] of [["compile", "failed: 17"], ["missing", "better_sqlite3.node"], ["publish", "publication failed"]]) {
+      const result = build(fault);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(message);
+      expect(readFileSync(join(out, helper), "utf8")).toBe("previous");
+      expect(readdirSync(area)).toEqual([]);
+    }
+    const result = build();
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(out, helper), "utf8")).toBe("new");
+    const manifest = readFileSync(join(out, "SHA256SUMS"), "utf8").trim().split("\n");
+    expect(manifest).toHaveLength(12);
+    for (const line of manifest) {
+      const [hash, file] = line.split("  ");
+      expect(createHash("sha256").update(readFileSync(join(out, file))).digest("hex")).toBe(hash);
+    }
+    const [stage] = readdirSync(area);
+    expect(readFileSync(join(area, stage, "previous-prebuilds", helper), "utf8")).toBe("previous");
+  });
+
   it("keeps npm pack output valid JSON and still checks bundled files", () => {
     work = mkdtempSync(join(tmpdir(), "ledger-pack-json-"));
     const dep = join(work, "node_modules/better-sqlite3");

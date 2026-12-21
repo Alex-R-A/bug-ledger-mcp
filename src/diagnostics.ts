@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, writeSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { openPrivateLog } from "./native-capture.js";
+import { openLedgerDatabasePaths } from "./util.js";
 
 export interface DiagnosticsContext {
   build?: { version?: string; commit?: string; built_at?: string };
@@ -179,6 +180,15 @@ function appendPrivate(file: string, line: Buffer): void {
     inspected = lstatSync(directory, { bigint: true });
   }
   requirePrivate(inspected, true);
+  // Older releases allowed a database to occupy a monthly log path. Even
+  // closing a second descriptor for an active database releases SQLite locks.
+  const prior = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (prior) {
+    requirePrivate(prior, false);
+    if (openLedgerDatabasePaths.has(realpathSync.native(file))) {
+      throw Object.assign(new Error("Diagnostic target is an open database."), { code: "UNSAFE_LOG_TARGET" });
+    }
+  }
   const directoryFd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const opened = fstatSync(directoryFd, { bigint: true });
@@ -188,7 +198,20 @@ function appendPrivate(file: string, line: Buffer): void {
     }
     const fd = openPrivateLog(directoryFd, basename(file));
     try {
-      requirePrivate(fstatSync(fd, { bigint: true }), false);
+      const target = fstatSync(fd, { bigint: true });
+      requirePrivate(target, false);
+      if (target.size >= 16n) {
+        // The private append handle is write-only. Inspect the same file before appending.
+        const reader = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const current = fstatSync(reader, { bigint: true });
+          const header = Buffer.alloc(16);
+          if (current.dev !== target.dev || current.ino !== target.ino ||
+              readSync(reader, header, 0, 16, 0) !== 16 || header.toString("latin1") === "SQLite format 3\0") {
+            throw Object.assign(new Error("Cannot verify diagnostic target."), { code: "UNSAFE_LOG_TARGET" });
+          }
+        } finally { closeSync(reader); }
+      }
       // One bounded Node write minimizes interleaving. libuv can internally retry
       // short writes; intact JSON records are not guaranteed after I/O failures.
       if (writeSync(fd, line) !== line.length) {
@@ -234,15 +257,24 @@ export function createDiagnostics(context: DiagnosticsContext, options: Diagnost
           if (typeof value === "number" && Number.isFinite(value) && value >= 0 &&
               (key !== "tracked_pending_count" || Number.isSafeInteger(value))) record[key] = value;
         }
-        for (const key of ["db_path", "requested_db_path"]) text(record, key, read(context, key), 2048, state);
+        const directory = options.directory ?? join(homedir(), ".ledger", "logs");
+        const file = join(directory, `ledger-${timestamp.slice(0, 7)}.jsonl`);
+        for (const key of ["db_path", "requested_db_path"]) {
+          // Startup can fail before the requested database exists. Do not
+          // create a diagnostic log in its place while reporting that failure.
+          const path = read(context, key);
+          if (typeof path === "string" && path.length === file.length && path.toLowerCase() === file.toLowerCase()) {
+            throw Object.assign(new Error("Diagnostic path matches the requested database."), { code: "UNSAFE_LOG_TARGET" });
+          }
+          text(record, key, path, 2048, state);
+        }
         const build: JsonRecord = {};
         for (const key of ["version", "commit", "built_at"]) text(build, key, read(read(context, "build"), key), 256, state);
         if (Object.keys(build).length !== 0) record.build = build;
         const error = read(event, "error");
         if (error !== undefined) record.error = errorRecord(error, state);
         if (state.truncated) record.truncated = true;
-        const directory = options.directory ?? join(homedir(), ".ledger", "logs");
-        (options.append ?? appendPrivate)(join(directory, `ledger-${timestamp.slice(0, 7)}.jsonl`), lineBuffer(record));
+        (options.append ?? appendPrivate)(file, lineBuffer(record));
       } catch (error) {
         try {
           const code = read(error, "code");

@@ -672,6 +672,31 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
     expect(databaseSnapshot(other)).toEqual(otherBefore);
   });
 
+  it("checks explicit and environment paths even for a repeat installation", () => {
+    setEntry("claude");
+    const other = join(work, "other.db"), alternate = join(work, "other.js");
+    openDb(other).close();
+    write(alternate, "fixture");
+    const before = configSnapshots(), databases = [databaseSnapshot(), databaseSnapshot(other)];
+    expect(install(["claude", "--database", other]).status).toBe(2);
+    expect(install(["claude"], { LEDGER_DB: other }).status).toBe(2);
+    expect(install(["claude"], { LEDGER_MCP_SERVER: alternate }).status).toBe(2);
+    expect(install(["claude", "--database", database, "--server", server],
+      { LEDGER_DB: other, LEDGER_MCP_SERVER: alternate }).status).toBe(0);
+    expect(configSnapshots()).toEqual(before);
+    expect([databaseSnapshot(), databaseSnapshot(other)]).toEqual(databases);
+  });
+
+  it("refuses a new registration with its database inside the selected build", () => {
+    const path = join(dirname(server), "active.db");
+    openDb(path).close();
+    const before = configSnapshots();
+    const result = newInstall("claude", path);
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain("dist directory");
+    expect(configSnapshots()).toEqual(before);
+  });
+
   it("refuses pre-existing disagreement even when the selected harness is already installed", () => {
     setEntry("claude");
     const other = join(work, "other.db");
