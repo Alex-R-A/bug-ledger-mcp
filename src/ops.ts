@@ -1407,7 +1407,6 @@ interface BugRecordDraft {
 }
 
 type DriftReader = (location: BugRelated["locs"][number]) => ReturnType<typeof detectDrift>;
-type MovedReader = (location: BugRelated["locs"][number]) => number[];
 
 function storedBugRevision(value: number, ledger_id: string, bug_id: string): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new LedgerError("Invalid stored bug revision.", {
@@ -1426,8 +1425,7 @@ function storedLineCoordinate(value: unknown, field: "start_line" | "end_line", 
   return value;
 }
 
-function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (location: BugRelated["locs"][number]) => string | null = () => null,
-  movedFor: MovedReader = () => []): Record<string, unknown> {
+function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, cache?: DriftCache): Record<string, unknown> {
   const { ledger, bug: b, related, includeExcerpts } = draft;
   const record: Record<string, unknown> = {
     bug_id: draft.bugId,
@@ -1444,8 +1442,9 @@ function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (
       }
       const metadataOnly = l.metadata_only === 1;
       const drift = metadataOnly ? "unavailable" : driftFor(l);
-      const currentHash = metadataOnly ? null : hashFor(l);
-      const movedStarts = drift === "drifted" ? movedFor(l) : [];
+      const currentHash = metadataOnly || !cache ? null : getCurrentFileHash(ledger.repo_path, l.path, cache);
+      const movedStarts = drift === "drifted" && cache
+        ? findMovedRange(ledger.repo_path, { ...l, anchor: l.anchor ?? "" }, cache) : [];
       return {
       primary: l.idx === 0,
       path: l.path,
@@ -1462,6 +1461,7 @@ function buildBugRecord(draft: BugRecordDraft, driftFor: DriftReader, hashFor: (
       ...(movedStarts.length > 1 ? { possible_start_lines: movedStarts } : {}),
       reported_file_sha256: l.file_hash,
       current_file_sha256: currentHash,
+      ...(!metadataOnly && cache?.nonUtf8Paths?.has(l.path) && { current_file_non_utf8: true }),
       file_changed: l.file_hash !== null && currentHash !== null ? l.file_hash !== currentHash : null,
     }; }),
     evidence: b.evidence,
@@ -1551,9 +1551,7 @@ function prepareBugDraftReader(
 
 function renderBugRecord(draft: BugRecordDraft, cache: DriftCache, checkFiles: boolean): Record<string, unknown> {
   if (!checkFiles) return buildBugRecord(draft, () => "unavailable");
-  return buildBugRecord(draft, (location) => detectDrift(draft.ledger.repo_path, location, cache),
-    (location) => getCurrentFileHash(draft.ledger.repo_path, location.path, cache),
-    (location) => findMovedRange(draft.ledger.repo_path, { ...location, anchor: location.anchor ?? "" }, cache));
+  return buildBugRecord(draft, (location) => detectDrift(draft.ledger.repo_path, location, cache), cache);
 }
 
 function minimumBugRecordSize(draft: BugRecordDraft): number {

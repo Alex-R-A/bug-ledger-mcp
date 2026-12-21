@@ -166,7 +166,7 @@ const cursorInput = z.string().max(MAX_CURSOR_CHARS, `Must not exceed ${MAX_CURS
   .describe("Copy the returned cursor unchanged.");
 const storedWorkId = inputText.describe("Copy exactly, even empty or spaces. Never trim.");
 const nullableNonBlank = nonBlank.nullable();
-const actor = nonBlank.describe("Stable caller-chosen agent identity. Case-sensitive, unauthenticated. Independent reviewers use distinct labels.");
+const actor = nonBlank.describe("Stable caller-chosen agent identity. Case and spaces matter. Unauthenticated. Independent reviewers use distinct labels.");
 const writeRequestId = nonBlank.max(128).describe("New key per write, up to 128 UTF-16 units. Lost reply? Repeat the same tool with the original ledger, request_id, actor_id and arguments even after a move or closure. Switching ledgers starts a new write. Changed arguments cause REQUEST_ID_CONFLICT. Without a key, check state first.");
 const boundedJson = z.unknown().refine((value) => {
   try {
@@ -277,6 +277,7 @@ const locationRecord = z.strictObject({
     .describe("Only with drift=drifted: the captured text appears at several places, at most 10 listed. Ledger cannot tell which one is meant."),
   reported_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("SHA-256 of the complete raw file captured with this location; null for historical locations without a recorded whole-file hash."),
   current_file_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().describe("SHA-256 of the current complete file; null when unavailable or check_files=false (not checked)."),
+  current_file_non_utf8: z.literal(true).optional().describe("The checked file contains invalid UTF-8. Range drift is unavailable. Use file_changed for the whole file. Excerpts may contain replacement characters."),
   file_changed: z.boolean().nullable().describe("Whole-file comparison, independent of captured-range drift. Null when either hash is unknown or check_files=false (not checked)."),
 });
 const attributedAt = z.strictObject({ actor_id: z.string().nullable(), at: z.string().nullable() })
@@ -401,7 +402,7 @@ IDENTITY AND SETUP
 - Reuse a ledger when it already exists. project_key groups related repositories; create_ledger names must be unique within that project and repository. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.
 - bug_prefix identifies the audit, not a bug category: REVIEW-OCT25, not an API-only or GUI-only restriction. A ledger can hold every bug type; use tags for topics. Omission generates AUDIT-... .
 - Copy complete server-returned ledger, bug, list and item IDs. New bugs use B-<prefix>-<number>; legacy B-001-style IDs remain ledger-scoped. Do not invent or shorten IDs, predict the next bug number, or reuse a bug number with another ledger_id.
-- actor_id is a stable caller-chosen agent label. Independent reviewers should use distinct labels. self_verified compares actor strings literally; neither actor nor model labels authenticate identity or prove review independence.
+- Reuse actor_id exactly, including case and surrounding spaces. Independent reviewers use distinct labels. self_verified compares labels literally. Actor and model labels cannot prove identity or independent review.
 - A list is a container identified by list_id. A kind=list item has its own item_id and owns a child_list_id; these IDs are not interchangeable.
 - Existing list/item IDs are opaque. Preserve them exactly, including empty or whitespace-only legacy IDs; omission is different from an empty ID.
 
@@ -470,7 +471,7 @@ READ SIZE AND SOURCE CHECKS
 - For a sanitized report, set location.metadata_only=true with a path and positive line range. The path must resolve to a file inside the repository. The source file is not opened or hashed, and the line range is unverified. Use one capture mode per resolved file and range. Get the metadata_only flag in full bug records from get_bugs or get_bugs_across_ledgers. Search location summaries show coordinates only.
 - read_bug_fields limits paths to 16 segments and total max_bytes to 1..1048576, default 16384. Its strict UTF-8 budget includes identities, hashes, continuation and error markers. A successful read can fit only empty field markers: if non-null next_offset equals offset, increase max_bytes or request fewer selections instead of repeating unchanged. If one selection still cannot progress or fit at the maximum budget, use read_bug_field. max_chars_per_field bounds displayed UTF-16 text, not full-value hashing work. Malformed roots/selections and storage corruption fail the call; missing fields, changed hashes and invalid offsets become ordered field_error outcomes.
 - read_attachment integrity checks may reuse validated content/hash state while the stored representation remains unchanged; a hash is not freshly recomputed for every chunk.
-- Ordinary text and list JSON fields have a 40000-unit limit. Attachments allow 16 MiB of valid UTF-8 text and keep evidence separate from work items. Source capture accepts files up to 16 MiB.
+- Ordinary text and list JSON fields have a 40000-unit limit. Attachments allow 16 MiB of valid UTF-8 text. Source capture accepts files up to 16 MiB and replaces invalid UTF-8 bytes in excerpts. If current_file_non_utf8 is true, use file_changed for the whole file. Range drift is unavailable.
 - If listed, add_attachment_from_file accepts a path relative to LEDGER_ATTACHMENT_DIR. Supply expected_sha256 and a stable request_id. Check byte_length and hash after upload. For shell uploads up to 16 MiB of UTF-8, see "Upload evidence from a file" in docs/Technical Reference.md for scripts/mcp-call.mjs add_attachment --content-file.
 - limit/top bound result counts, not total characters or all comparison work. Use narrow filters and small pages rather than assuming a row limit is a byte/token cap.
 

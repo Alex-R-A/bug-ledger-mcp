@@ -744,6 +744,13 @@ and unverified coordinates without opening the source, hashing it or storing an
 excerpt. Use `search_bugs` with `bug_id` to find exact current addresses across
 ledgers, including every match for a repeated legacy ID.
 
+Source capture decodes text as UTF-8. Invalid bytes can appear as replacement
+characters in excerpts. If a checked file contains invalid UTF-8 anywhere,
+full bug reads report `current_file_non_utf8:true` and `drift:unavailable`.
+Use `file_changed` to compare the complete raw files. A changed file cannot
+establish the encoding of the original. Unchecked and metadata-only locations
+omit the flag.
+
 `list_bug_notes` returns up to 20 notes by default, newest first, within
 the 16 KiB default response budget. Use `limit:1` for only the latest
 note or `include_text:false`
@@ -1407,7 +1414,9 @@ validation field paths. Group repeated input errors by `process_instance`, `tool
 `sdk_validation` marks a field path recovered from SDK error text. Unsupported
 `server/discover` calls with code -32601 are logged as `discovery_probe`.
 Unexpected handler errors retain a bounded stack.
-Client and actor labels are self-reported, not authenticated identities.
+Client and actor labels are self-reported. Reuse `actor_id` exactly, including
+case and surrounding spaces. A different spelling changes attribution and
+cannot establish independent review.
 Normal successful calls and idle exits are not logged. A disconnect with
 unfinished calls is recorded, but does not prove whether a write committed.
 Full request bodies, attachments and evidence are omitted, although error text

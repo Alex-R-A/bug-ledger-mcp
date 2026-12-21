@@ -692,6 +692,7 @@ export interface DriftCache {
   realRoot?: string;
   files: Map<string, readonly string[] | "file_missing" | "unavailable">;
   hashes?: Map<string, string | null>;
+  nonUtf8Paths?: Set<string>;
 }
 export function makeDriftCache(): DriftCache {
   return { files: new Map(), hashes: new Map() };
@@ -758,6 +759,7 @@ function resolveFileLines(
           if (firstHash !== undefined && firstHash !== currentHash) {
             result = "unavailable";
           } else if (!isUtf8(bytes)) {
+            if (cache) (cache.nonUtf8Paths ??= new Set()).add(relPath);
             result = "unavailable";
           } else {
             result = splitContent(bytes.toString("utf8"), canonicalRel).lines;

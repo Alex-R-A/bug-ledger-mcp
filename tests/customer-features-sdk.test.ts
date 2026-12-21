@@ -1146,13 +1146,15 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     writeFileSync(file, valid);
     const bug = await report("Historical source encoding");
     const read = () => call<{ bugs: Array<{ locations: Record<string, unknown>[] }> }>("get_bugs", { ledger_id: ledger, bug_ids: [bug.bug_id] });
-    expect((await read()).bugs[0].locations[0]).toMatchObject({ drift: "unchanged", file_changed: false });
+    const literal = (await read()).bugs[0].locations[0];
+    expect(literal).toMatchObject({ drift: "unchanged", file_changed: false });
+    expect(literal).not.toHaveProperty("current_file_non_utf8");
 
     // Recreate an old lossy capture: its range hash matches the decoded valid
     // replacement character, but its original whole-file hash used invalid bytes.
     db.prepare("UPDATE bug_locations SET file_hash=? WHERE ledger_id=?").run(createHash("sha256").update(oldBytes).digest("hex"), ledger);
     writeFileSync(file, differentBytes);
-    expect((await read()).bugs[0].locations[0]).toMatchObject({ drift: "unavailable", file_changed: true,
+    expect((await read()).bugs[0].locations[0]).toMatchObject({ drift: "unavailable", file_changed: true, current_file_non_utf8: true,
       current_file_sha256: createHash("sha256").update(differentBytes).digest("hex") });
     writeFileSync(file, valid);
     expect((await read()).bugs[0].locations[0]).toMatchObject({ drift: "unavailable", file_changed: true });
@@ -1162,11 +1164,18 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     writeFileSync(file, oldBytes);
     const lossy = await report("Capture lossy source");
     const captured = await call<{ bugs: Array<{ locations: Record<string, unknown>[] }> }>("get_bugs", { ledger_id: ledger, bug_ids: [lossy.bug_id] });
-    expect(captured.bugs[0].locations[0]).toMatchObject({ excerpt: "A\ufffdB", drift: "unavailable", file_changed: false,
+    expect(captured.bugs[0].locations[0]).toMatchObject({ excerpt: "A\ufffdB", drift: "unavailable", file_changed: false, current_file_non_utf8: true,
       reported_file_sha256: createHash("sha256").update(oldBytes).digest("hex") });
     expect(db.prepare("SELECT count(*) AS n FROM bugs WHERE ledger_id=?").get(ledger)).toEqual({ n: 2 });
     const metadata = await report("Record without source capture", { location: { path: "app.ts", start_line: 1, metadata_only: true } });
     expect(metadata).toMatchObject({ locations: [{ path: "app.ts", metadata_only: true }] });
+    const batch = (check_files: boolean) => call<typeof captured>("get_bugs", {
+      ledger_id: ledger, bug_ids: [lossy.bug_id, metadata.bug_id], check_files, include_excerpts: false,
+    });
+    const checked = await batch(true);
+    expect(checked.bugs[0].locations[0]).toMatchObject({ current_file_non_utf8: true, file_changed: false });
+    expect(checked.bugs[1].locations[0]).not.toHaveProperty("current_file_non_utf8");
+    expect((await batch(false)).bugs[0].locations[0]).not.toHaveProperty("current_file_non_utf8");
   });
 
   it("rejects mixed capture modes for aliased ranges before attempting source capture", async () => {
