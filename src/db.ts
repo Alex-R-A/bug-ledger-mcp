@@ -59,6 +59,9 @@ export function canonicalDbPath(path: string): string {
   if (/\/(?:\.{1,2})?$/.test(path)) throw new Error("The database path must end with a filename, not a directory.");
 
   const canonical = resolveExistingPrefix(path);
+  if (/\/\.ledger-upgrade-[a-z0-9]{6}\/ledger\.partial$/i.test(canonical)) {
+    throw new Error("This is a private upgrade file. Keep it with its sidecars. Only use the verified destination after a successful upgrade.");
+  }
   // A zero-byte file can also be initialized. Preserve access to databases
   // created by older versions, including files inside the backup directory.
   if (!pathEntry(canonical)?.size) {

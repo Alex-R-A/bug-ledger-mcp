@@ -1350,6 +1350,31 @@ all settings copies until the result is verified. Each recovery copy can contain
 the complete client settings, including other servers' credentials. Keep
 these copies private.
 
+### Switch every registered client to a verified database copy
+
+Stop writers. Keep the original and its backup. Use a separate destination
+outside `node_modules` and `~/.ledger/backups`. From the compatible release,
+preview `bug-ledger-mcp switch-database --from OLD --database NEW` using
+absolute file paths. Both files must already exist. For a schema upgrade,
+include `--server /new/release/dist/index.js` and `--copy-sha256 HASH`
+using `copy_sha256` from the successful upgrade. Keep the upgraded file
+unopened until the switch so its checksum still matches.
+
+Compare the listed active profiles with the apps you use. Disabled entries
+stay disabled. Check inactive profiles, custom launches and other accounts
+separately. The command only edits the listed registrations. Close every
+client and repeat the preview command with `--confirm-writers-paused`.
+Ledger verifies a backup, probes the selected release on a temporary copy
+and compares the original rows again while holding writer locks. Large
+databases take extra time and space. For upgrades, it backs up both files.
+A changed row or an open guarded client prevents the switch.
+
+If interrupted between settings files, keep both databases and all backups.
+With writers still stopped, repeat the preview with the same two paths and
+an explicit `--server`. The command can finish a partial switch if the copies
+still match. If they diverged, preserve both for reconciliation. Run `doctor`
+and compare each restarted client's `server_info` path before resuming writes.
+
 Do not rename or hard-link an open database. Updated Ledger processes for the
 same operating-system account coordinate by file identity and refuse an active
 or unverified alternate name, because SQLite WAL files follow the name. If this
@@ -1387,10 +1412,17 @@ Once new writes have reached an upgraded or restored copy, the original
 can be out of date. Keep only one copy active. If both accept writes,
 different reports can receive the same ledger and bug IDs.
 
-If the command stops before reporting success, keep the destination and
-its SQLite sidecars together. Do not activate the copy. It can already show
-schema 20 before Ledger finishes comparing the records. If the original
-is still current, keep writers paused and retry with a new destination.
+Ledger builds the copy in a private `.ledger-upgrade-*` directory next
+to the destination. Only after comparing the original records, closing
+SQLite and syncing the verified file does Ledger create the requested
+name. This requires a filesystem that supports hard links. Ledger never
+overwrites an existing destination.
+
+If the command stops before reporting success, keep the staging directory,
+destination and SQLite sidecars together. Never use `ledger.partial` as
+a database. An interruption during publication can leave two names for
+one file. Ledger refuses to open it. If the original is still current,
+keep writers paused and retry with a new destination.
 If any client wrote to the copy, pause all writers and reconcile the two
 databases before switching clients.
 

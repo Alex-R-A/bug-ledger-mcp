@@ -4,8 +4,10 @@ In a fresh checkout, run npm ci and npm run build. Stop all writers.
 Make and verify a backup with a compatible Ledger release or SQLite's
 .backup to a new file. Copying just the .db can miss committed writes.
 Keep the original and backup. Choose a separate new destination for the
-upgrade. Use it only after the command reports success.
-If interrupted, keep the files and sidecars. Check that the original is
+upgrade. Use it only after the command reports success. Save copy_sha256
+for switch-database --copy-sha256 and keep the new copy closed until then.
+If interrupted, keep the private .ledger-upgrade-* directory, files and
+sidecars. Never activate ledger.partial. Check that the original is
 still current before retrying with a new destination.`;
 const [confirmation, source, destination, ...extra] = process.argv.slice(2);
 if (confirmation === "--help" || confirmation === "-h") {

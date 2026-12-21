@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -281,6 +281,45 @@ describe("schema-13 copy upgrade", () => {
       expect(upgraded.prepare("SELECT COUNT(*) AS count FROM bug_events").get()).toEqual({ count: count + 1 });
       expect(upgraded.prepare("SELECT * FROM bug_events ORDER BY id DESC LIMIT 1").get()).toMatchObject({ event_type: "resolved", actor_id: "closer", old_resolution: "open", new_resolution: "fixed" });
     } finally { upgraded.close(); }
+  });
+
+  it("never exposes a committed but unverified copy at the requested path after a hard stop", () => {
+    makeLegacy().close();
+    legacy = undefined;
+    const before = readFileSync(sourcePath);
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import Database from "better-sqlite3";
+      import { copyUpgradeDb } from "./dist/upgrade.js";
+      const pragma = Database.prototype.pragma;
+      Database.prototype.pragma = function (query, options) {
+        if (query === "integrity_check" && !this.inTransaction) process.kill(process.pid, "SIGKILL");
+        return pragma.call(this, query, options);
+      };
+      await copyUpgradeDb({ source: process.argv[1], destination: process.argv[2], writers_paused: true });
+    `, sourcePath, destinationPath], { encoding: "utf8", timeout: 10000 });
+    expect(result.signal, result.stderr).toBe("SIGKILL");
+    expect(existsSync(destinationPath)).toBe(false);
+    const dir = readdirSync(work).find(name => name.startsWith(".ledger-upgrade-"));
+    const partial = join(work, dir!, "ledger.partial");
+    expect(statSync(join(work, dir!)).mode & 0o077).toBe(0);
+    const copy = new Database(partial, { readonly: true });
+    try { expect(copy.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION); }
+    finally { copy.close(); }
+    expect(() => openDb(partial)).toThrow("private upgrade file");
+    expect(readFileSync(sourcePath)).toEqual(before);
+  });
+
+  it.each(["", "-wal"])("keeps a competing destination%s created during verification", async suffix => {
+    makeLegacy();
+    const pragma = Database.prototype.pragma;
+    vi.spyOn(Database.prototype, "pragma").mockImplementation(function(this: Db, sql, options) {
+      if (sql === "integrity_check") writeFileSync(destinationPath + suffix, "retain", { flag: "wx" });
+      return pragma.call(this, sql, options);
+    });
+    await expect(copyUpgradeDb({ source: sourcePath, destination: destinationPath, writers_paused: true }))
+      .rejects.toThrow(/EEXIST|sidecars/);
+    expect(readFileSync(destinationPath + suffix, "utf8")).toBe("retain");
+    if (suffix) expect(existsSync(destinationPath)).toBe(false);
   });
 
   it("refuses an existing destination, orphan sidecar, same path, and symlink without changing them", async () => {

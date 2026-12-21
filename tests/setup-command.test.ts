@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import Database from "better-sqlite3";
 import { openDb } from "../src/db.js";
+import { copyUpgradeDb } from "../src/upgrade.js";
 import { createLedger, addAttachment } from "../src/ops.js";
 
 // Runs the published command against a private home, as after npm install -g.
@@ -26,6 +27,88 @@ const opencode = () => (JSON.parse(readFileSync(join(home, ".config/opencode/ope
 const ok = (result: ReturnType<typeof run>) => { expect(result.status, result.stderr).toBe(0); return result.stdout; };
 const refused = (result: ReturnType<typeof run>) => { expect(result.status, result.stdout).toBe(2); expect(result.stderr).not.toMatch(/\n\s+at /); return result.stderr; };
 const defaultDatabase = () => join(home, ".ledger", "ledger-v20.db");
+
+describe("switch-database", () => {
+  const paths = () => [claude().env.LEDGER_DB, opencode().environment.LEDGER_DB];
+  function pair() {
+    const from = join(home, "current.db"), to = join(home, "verified copy.db");
+    ok(run(["setup", "claude", "--database", from]));
+    ok(run(["setup", "opencode"]));
+    const db = openDb(from);
+    try { createLedger(db, { name: "original", project_key: "sample", repo_path: home }); }
+    finally { db.close(); }
+    copyFileSync(from, to);
+    return { from, to, args: ["switch-database", "--from", from, "--database", to] };
+  }
+
+  it("previews, requires closed clients and changes both profiles only after backup and probe", () => {
+    const { from, to, args } = pair();
+    const before = readFileSync(from);
+    expect(ok(run(args))).toContain("Preview only");
+    expect(paths()).toEqual([from, from]);
+    expect(existsSync(join(home, ".ledger/backups"))).toBe(false);
+    const copy = join(home, ".ledger/backups/snapshot.db");
+    mkdirSync(dirname(copy), { recursive: true });
+    copyFileSync(from, copy);
+    expect(refused(run([...args.slice(0, -1), copy]))).toContain("Keep backup files untouched");
+    const apply = [...args, "--confirm-writers-paused"];
+    const held = openDb(from);
+    try { expect(refused(run(apply))).toMatch(/busy|Close clients/); }
+    finally { held.close(); }
+    expect(paths()).toEqual([from, from]);
+    expect(ok(run(apply))).toContain("Verified Ledger backup:");
+    expect(paths()).toEqual([to, to]);
+    expect(JSON.parse(ok(run(["doctor"]))).database).toBe(to);
+    expect(readFileSync(from)).toEqual(before);
+    expect(readFileSync(to)).toEqual(before);
+  }, 30000);
+
+  it.each(["from", "to"] as const)("rejects equal counts with a changed row in %s, including the WAL", side => {
+    const data = pair();
+    const db = new Database(data[side]);
+    try {
+      db.pragma("journal_mode = WAL");
+      db.prepare("UPDATE ledgers SET name='divergent'").run();
+      expect(refused(run([...data.args, "--confirm-writers-paused"]))).toMatch(/row changed/);
+      expect(paths()).toEqual([data.from, data.from]);
+      expect(db.prepare("SELECT name FROM ledgers").pluck().get()).toBe("divergent");
+    } finally { db.close(); }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("undoes a failed second settings edit and can finish a verified partial switch", () => {
+    const { from, to, args } = pair(), second = join(home, ".config/opencode");
+    const apply = [...args, "--confirm-writers-paused"];
+    chmodSync(second, 0o500);
+    try { expect(refused(run(apply))).toContain("Restored prior settings for claude"); }
+    finally { chmodSync(second, 0o700); }
+    expect(paths()).toEqual([from, from]);
+    const file = join(home, ".claude.json");
+    writeFileSync(file, readFileSync(file, "utf8").replace(from, to));
+    expect(paths()).toEqual([to, from]);
+    ok(run(apply));
+    expect(paths()).toEqual([to, to]);
+  }, 30000);
+
+  it("requires the verified checksum for a schema upgrade and preserves the original", async () => {
+    const source = join(home, "legacy.db"), destination = join(home, "current.db");
+    const db = new Database(source);
+    db.exec(readFileSync(new URL("./fixtures/ledger-v13.sql", import.meta.url), "utf8"));
+    db.close();
+    const before = readFileSync(source);
+    const server = join(pkg, "dist/index.js");
+    writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { ledger: {
+      command: node, args: [server], env: { LEDGER_DB: source, OTHER: "preserved" },
+    } } }));
+    const { copy_sha256 } = await copyUpgradeDb({ source, destination, writers_paused: true });
+    const args = ["switch-database", "--from", source, "--database", destination, "--server", server, "--confirm-writers-paused"];
+    expect(refused(run(args))).toContain("--copy-sha256");
+    expect(refused(run([...args, "--copy-sha256", "0".repeat(64)]))).toContain("copy changed");
+    expect(claude().env.LEDGER_DB).toBe(source);
+    expect(ok(run([...args, "--copy-sha256", copy_sha256]))).toContain("Switched 1");
+    expect(claude().env).toEqual({ LEDGER_DB: destination, OTHER: "preserved", LEDGER_REQUIRE_EXISTING_DB: "1" });
+    expect(readFileSync(source)).toEqual(before);
+  }, 30000);
+});
 
 describe("bug-ledger-mcp setup", () => {
   it("reports the selected installation's commit independently of its version and any database", () => {

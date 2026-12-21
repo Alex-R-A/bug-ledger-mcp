@@ -554,9 +554,9 @@ function stagedCodex(command, source) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-// Edit only the server argument and the existing-only flag. Refuse layouts we
+// Edit the selected settings and the existing-only flag. Refuse layouts we
 // cannot round-trip through the client's own parser without changing anything else.
-function updatedSource(item, server) {
+function updatedSource(item, server, { database } = {}) {
   const { harness, saved } = item;
   const expected = structuredClone(item.entry);
   const local = harness === "opencode";
@@ -564,6 +564,8 @@ function updatedSource(item, server) {
   const original = registeredCommand(item).server;
   if (local) expected.command[1] = server;
   else expected.args[0] = server;
+  const changeDb = database !== undefined && database !== expected[envName].LEDGER_DB;
+  if (changeDb) expected[envName].LEDGER_DB = database;
   expected[envName][guardKey] = "1";
   if (isDeepStrictEqual(expected, item.entry)) return saved.source;
   let source = saved.source;
@@ -581,6 +583,10 @@ function updatedSource(item, server) {
       if (matches.length !== 1 || source.split(matches[0]).length !== 2) stop("codex: cannot isolate the registered Ledger path.");
       source = source.replace(matches[0], () => JSON.stringify(server));
     }
+    if (changeDb) {
+      replaceLine(/^([ \t]*LEDGER_DB[ \t]*=[ \t]*)(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')(?=[ \t]*(?:#.*)?\r?$)/gm,
+        (_, prefix) => prefix + JSON.stringify(database));
+    }
     if (!guarded(item)) {
       if (own(item.entry.env, guardKey)) {
         replaceLine(/^([ \t]*LEDGER_REQUIRE_EXISTING_DB[ \t]*=[ \t]*)"[^"\r\n]*"/gm, (_, prefix) => prefix + '"1"');
@@ -597,6 +603,7 @@ function updatedSource(item, server) {
     const get = (...keys) => findNodeAtLocation(tree, [item.namespace, "ledger", ...keys]);
     const edits = [];
     if (original !== server) edits.push([local ? get("command", 1) : get("args", 0), JSON.stringify(server)]);
+    if (changeDb) edits.push([get(envName, "LEDGER_DB"), JSON.stringify(database)]);
     if (!guarded(item)) {
       const flag = get(envName, guardKey);
       if (flag) edits.push([flag, '"1"']);
@@ -614,17 +621,19 @@ function updatedSource(item, server) {
   return source;
 }
 
-function updateClients(all, targets, server) {
+function updateClients(all, targets, server, options = {}) {
   for (const item of targets) {
     if (item.saved.stat.nlink !== 1 || all.some(other => other !== item && other.saved.path === item.saved.path)) {
       stop(item.harness + ": aliased client settings cannot be safely updated.");
     }
   }
-  const plans = targets.map(item => ({ item, before: item.saved, source: updatedSource(item, server ?? registeredCommand(item).server) }))
+  const plans = targets.map(item => ({ item, before: item.saved, source: updatedSource(item, server ?? registeredCommand(item).server, options) }))
     .filter(plan => plan.before.source !== plan.source);
+  if (options.preview) return plans.length;
   const applied = [];
   try {
     for (const plan of plans) {
+      options.checkPaths?.();
       const { item, source } = plan;
       let backup;
       try { backup = writeConfig(item, source, all); }
@@ -642,6 +651,7 @@ function updateClients(all, targets, server) {
       if (item.saved.source !== source) stop(item.harness + ": settings changed after publication.");
     }
     for (const item of all) assertUnchanged(item.saved);
+    options.checkPaths?.();
   } catch (error) {
     const failures = [];
     for (const { item, before, source } of applied.reverse()) {
@@ -654,7 +664,9 @@ function updateClients(all, targets, server) {
       }
     }
     if (failures.length) {
-      stop(error.message + " Recovery was incomplete. Clients may point to different releases. Inspect retained settings for " +
+      stop(error.message + " Recovery was incomplete. " +
+        (options.database ? "Keep writers stopped. Clients may use different databases. " : "Clients may point to different releases. ") +
+        "Inspect retained settings for " +
         failures.map(f => f.client).join(", ") + ". Run doctor before restarting.\n" + failures.map(f => f.message).join("\n"));
     }
     if (applied.length) stop(error.message.replace("; it was not rolled back", "") + " Restored prior settings for " +
@@ -664,7 +676,7 @@ function updateClients(all, targets, server) {
   return plans.length;
 }
 
-async function verifyLedger(database, backup, deep = false) {
+async function verifyLedger(database, backup, deep = false, checkLegacy) {
   if (!optionalStat(join(here, "../dist/db.js"))) {
     stop("Missing dist/db.js. Run npm ci and npm run build in a source checkout, or select a complete installed release.");
   }
@@ -678,7 +690,8 @@ async function verifyLedger(database, backup, deep = false) {
     db = connectSqlite(database, { fileMustExist: true, readonly: true });
     guard.assertPath();
     db.exec("BEGIN");
-    assertCurrentSchema(db, database);
+    const schema = checkLegacy ? checkLegacy(db, database) : SCHEMA_VERSION;
+    if (!checkLegacy) assertCurrentSchema(db, database);
     const count = db.prepare("SELECT count(*) AS count FROM ledgers").get().count;
     if (!backup) return { schema: SCHEMA_VERSION, ledgers: count };
     const base = join(homedir(), ".ledger", "backups");
@@ -700,7 +713,9 @@ async function verifyLedger(database, backup, deep = false) {
     const copy = connectSqlite(file, { fileMustExist: true });
     try {
       copy.pragma("journal_mode = DELETE");
-      assertCurrentSchema(copy, file);
+      if (checkLegacy) {
+        if (checkLegacy(copy, file) !== schema) stop("Backup changed schema.");
+      } else assertCurrentSchema(copy, file);
       if (copy.pragma("integrity_check", { simple: true }) !== "ok" ||
           copy.prepare("PRAGMA foreign_key_check").get() ||
           copy.prepare("SELECT count(*) AS count FROM ledgers").get().count !== count) {
@@ -740,9 +755,9 @@ async function verifyLedger(database, backup, deep = false) {
     } catch (error) {
       stop(`Backup retained at ${verified}. Directory synchronization failed. Durability is unconfirmed. ${error.message}`);
     }
-    console.error(`Backed up ${database} (schema ${SCHEMA_VERSION}, ${count} ${count === 1 ? "ledger" : "ledgers"}).${size} Earlier backups are retained.`);
+    console.error(`Backed up ${database} (schema ${schema}, ${count} ${count === 1 ? "ledger" : "ledgers"}).${size} Earlier backups are retained.`);
     console.log("Verified Ledger backup: " + verified);
-    return { file: verified, schema: SCHEMA_VERSION, ledgers: count };
+    return { file: verified, schema, ledgers: count };
   } finally {
     try { db?.close(); } finally { guard.release(); }
   }
@@ -915,6 +930,72 @@ async function maintenance(action, args, all, registered, shared) {
   if (previous?.info) console.log("To switch back, run rollback --server " + shellQuote(shared.server));
 }
 
+async function switchDatabase(args, all, registered) {
+  const flags = {};
+  for (let i = 0; i < args.length; i++) {
+    const name = args[i];
+    if (own(flags, name)) stop("Repeated option " + name);
+    if (name === "--confirm-writers-paused") flags[name] = true;
+    else if (["--from", "--database", "--server", "--copy-sha256"].includes(name) && args[i + 1] && !args[i + 1].startsWith("-")) {
+      flags[name] = args[++i];
+    } else stop("Expected switch-database --from OLD --database NEW [--server PATH] [--copy-sha256 HASH] [--confirm-writers-paused].");
+  }
+  if (!registered.length) stop("No registered Ledger clients in active profiles.");
+  const source = existingFile(flags["--from"], "--from", "database");
+  const destination = existingFile(flags["--database"], "--database", "database");
+  if (destination.split(sep).some(part => part.toLowerCase() === "node_modules")) stop("Keep the new database outside node_modules.");
+  const backups = join(homedir(), ".ledger", "backups");
+  if (optionalStat(backups) && destination.startsWith(realpathSync.native(backups) + sep)) {
+    stop("Keep backup files untouched. Use a separate verified copy outside ~/.ledger/backups.");
+  }
+  const copy_sha256 = flags["--copy-sha256"];
+  if (copy_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(copy_sha256)) stop("Use the copy_sha256 from the upgrade.");
+  const registrations = registered.map(item => savedPaths(item, registered, "switch-database"));
+  if (!registrations.some(p => p.database === source) ||
+      registrations.some(p => p.database !== source && p.database !== destination)) {
+    stop("Active registrations must use --from or the verified destination, with at least one on --from. Stop writers and check every LEDGER_DB.");
+  }
+  const server = existingFile(flags["--server"] ?? registrations[0].server, "--server");
+  if (server.split(sep).includes("_npx")) stop("Choose a lasting release outside the npx cache.");
+  if (!flags["--server"] && registrations.some(p => p.server !== server)) stop("Registrations disagree. Specify --server for the entire switch.");
+  const info = build(server);
+  checkDatabaseLocation(server, destination);
+  const { assertUpgradeSource, withVerifiedSwitch } = await import("../dist/upgrade.js");
+  const { SCHEMA_VERSION } = await import("../dist/db.js");
+  const apply = flags["--confirm-writers-paused"] === true;
+  console.log(JSON.stringify({ source, destination, server, active_profiles: registered.map(item => ({
+    client: item.harness, file: item.saved.path, database: savedEnvironment(item).LEDGER_DB, disabled: !!item.disabled,
+  })) }));
+  console.error("Only the listed active profiles are covered. Check inactive profiles and manual registrations separately. Keep all writers stopped through verification.");
+  const originals = [source, destination, server].map(path => ({ path, stat: statSync(path, { bigint: true }) }));
+  const selection = { source, destination, copy_sha256 };
+  const planned = withVerifiedSwitch({ ...selection, apply: false },
+    () => updateClients(all, registered, server, { database: destination, preview: true }));
+  if (!apply) {
+    console.log("Preview only. " + planned + " settings files would change. Close clients and repeat with --confirm-writers-paused to back up, probe and switch.");
+    return;
+  }
+  const legacy = databaseHeader(source) !== SCHEMA_VERSION;
+  const original = await verifyLedger(source, true, !legacy, legacy ? assertUpgradeSource : undefined);
+  const probe = legacy ? await verifyLedger(destination, true, true) : original;
+  await probeRelease(registered, server, info, probe.schema, probe.file);
+  const changed = withVerifiedSwitch({ ...selection, apply: true }, assertIdentity => {
+    const checkPaths = () => {
+      assertIdentity();
+      for (const { path, stat } of originals) {
+        const current = statSync(path, { bigint: true });
+        if (stat.dev !== current.dev || stat.ino !== current.ino) stop("Database or server replaced during verification. Keep clients stopped.");
+      }
+      if (realpathSync.native(flags["--from"]) !== source || realpathSync.native(flags["--database"]) !== destination ||
+          registrations.some((p, i) => realpathSync.native(savedEnvironment(registered[i]).LEDGER_DB) !== p.database)) {
+        stop("Database path changed during verification. Keep all clients stopped.");
+      }
+    };
+    return updateClients(all, registered, server, { database: destination, checkPaths });
+  });
+  console.log("Switched " + changed + " settings files. Keep the original and backups. Run doctor, then restart and check server_info for every client before writing.");
+}
+
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
     process.stdout.write("Usage: npm run mcp:install -- <codex|claude|gemini|antigravity|opencode> [--server ABS] [--database ABS]\n");
@@ -923,11 +1004,12 @@ async function main() {
   // Used by "bug-ledger-mcp setup" to default to the database other clients already share.
   const action = process.argv[2];
   const query = action === "--registered-database";
-  const manage = ["doctor", "backup", "upgrade", "rollback"].includes(action);
+  const manage = ["doctor", "backup", "upgrade", "rollback", "switch-database"].includes(action);
   const request = manage ? {} : requestFrom(process.argv.slice(query || action === "--setup" ? 3 : 2));
   if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node.js 22.14 or newer is required (23.6 or newer on Node 23).");
   const all = await inventory();
   const registered = all.filter(item => own(item, "entry"));
+  if (action === "switch-database") return switchDatabase(process.argv.slice(3), all, registered);
   let shared;
   for (const item of registered) {
     const paths = savedPaths(item, all, action);

@@ -85,7 +85,7 @@ function cleanlyClosed(path: string, identity: BigIntStats): boolean {
 // Keep a shared OS lock for each connection's lifetime. The first holder writes
 // the canonical filename; later holders of the same inode must use that name.
 // A gate serializes opening and removal of per-inode lock files.
-export function acquireDatabaseGuard(path: string): DatabaseGuard {
+export function acquireDatabaseGuard(path: string, exclusive = false): DatabaseGuard {
   const identity = databaseIdentity(path), directory = guardDirectory();
   const lockPath = join(directory, `${identity.dev.toString(16)}-${identity.ino.toString(16)}`);
   // Unrelated database files do not all serialize through one global gate.
@@ -113,8 +113,10 @@ export function acquireDatabaseGuard(path: string): DatabaseGuard {
         syncDirectory(dirname(directory));
         fsyncSync(descriptor);
         syncDirectory(directory);
-        if (!tryFileLock(descriptor, false)) throw new Error("Cannot retain the Ledger database identity guard.");
-      } else if (!tryFileLock(descriptor, false)) throw new Error("The Ledger database identity guard is busy.");
+        if (!exclusive && !tryFileLock(descriptor, false)) throw new Error("Cannot retain the Ledger database identity guard.");
+      } else if (exclusive || !tryFileLock(descriptor, false)) {
+        throw new Error("The Ledger database identity guard is busy. Close clients and stop writers before switching databases.");
+      }
       const previous = markerText(descriptor);
       if (previous !== path)
         throw new Error(`This database is already open under a different path. Stop all writers and inspect ${JSON.stringify(previous)}, ${JSON.stringify(path)} and their SQLite sidecars.`);

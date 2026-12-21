@@ -329,6 +329,18 @@ describe("schema 16 copy migration", () => {
 });
 
 describe("schema 16 copy failure cleanup", () => {
+  // Faults before publication now target the private file, not the final name.
+  let stagingPath: string;
+  beforeEach(() => {
+    const create = fs.mkdtempSync;
+    vi.spyOn(fs, "mkdtempSync").mockImplementation((...args) => {
+      const dir = Reflect.apply(create, fs, args);
+      if (args[0] === join(work, ".ledger-upgrade-")) stagingPath = join(String(dir), "ledger.partial");
+      return dir;
+    });
+    syncBuiltinESMExports();
+  });
+
   function errorsIn(error: unknown): unknown[] {
     return error instanceof AggregateError ? [error, ...error.errors.flatMap(errorsIn)] : [error];
   }
@@ -339,7 +351,7 @@ describe("schema 16 copy failure cleanup", () => {
     let descriptor: number | undefined, failed = false, sourceCloseAttempts = 0;
     vi.spyOn(fs, "openSync").mockImplementation((...args) => {
       const fd = Reflect.apply(originalOpen, fs, args);
-      if (args[0] === destinationPath && args[1] === "wx") descriptor = fd;
+      if (args[0] === stagingPath && args[1] === "wx") descriptor = fd;
       return fd;
     });
     vi.spyOn(fs, "closeSync").mockImplementation(fd => {
@@ -365,7 +377,7 @@ describe("schema 16 copy failure cleanup", () => {
     let descriptor: number | undefined, closeFailed = false, sourceCloseAttempts = 0;
     vi.spyOn(fs, "openSync").mockImplementation((...args) => {
       const fd = Reflect.apply(originalOpen, fs, args);
-      if (args[0] === destinationPath && args[1] === "wx") descriptor = fd;
+      if (args[0] === stagingPath && args[1] === "wx") descriptor = fd;
       return fd;
     });
     vi.spyOn(fs, "fstatSync").mockImplementation((...args) => {
@@ -386,7 +398,8 @@ describe("schema 16 copy failure cleanup", () => {
     expect(errorsIn(error)).toEqual(expect.arrayContaining([primary, closing]));
     expect(error.message).toContain(destinationPath);
     expect(error.message).toMatch(/retained.*Do not activate/);
-    expect(existsSync(destinationPath)).toBe(true);
+    expect(existsSync(destinationPath)).toBe(false);
+    expect(existsSync(stagingPath)).toBe(true);
     expect(sourceCloseAttempts).toBe(1);
     expect(() => originalStat(descriptor!)).toThrowError(expect.objectContaining({ code: "EBADF" }));
     expect(snapshot(db)).toEqual(before);
@@ -420,7 +433,7 @@ describe("schema 16 copy failure cleanup", () => {
       });
     }
     vi.spyOn(Database.prototype, "close").mockImplementation(function(this: Db) {
-      if (this.name === destinationPath) { held.add(this); destinationCloseAttempts += 1; throw destinationClose; }
+      if (this.name === stagingPath) { held.add(this); destinationCloseAttempts += 1; throw destinationClose; }
       if (this !== db && this.name === sourcePath) { held.add(this); sourceCloseAttempts += 1; throw sourceClose; }
       return closeDatabase.call(this);
     });
@@ -432,7 +445,7 @@ describe("schema 16 copy failure cleanup", () => {
       expect(sourceCloseAttempts).toBe(1);
       expect(destinationCloseAttempts).toBe(stage === "verification" ? 1 : 2);
       expect(error.message).toContain(destinationPath);
-      if (existsSync(destinationPath)) expect(error.message).toMatch(/retained/);
+      if (existsSync(stagingPath)) expect(error.message).toMatch(/retained/);
       expect(snapshot(db)).toEqual(before);
     } finally {
       // Injected permanent close failures cannot promise handle cleanup. Release
@@ -452,7 +465,7 @@ describe("schema 16 copy failure cleanup", () => {
     });
     const original = fs[operation];
     vi.spyOn(fs, operation).mockImplementation((...args: unknown[]) => {
-      if (failed && args[0] === destinationPath) throw cleanup;
+      if (failed && args[0] === stagingPath) throw cleanup;
       return Reflect.apply(original, fs, args);
     });
     syncBuiltinESMExports();
@@ -461,7 +474,8 @@ describe("schema 16 copy failure cleanup", () => {
     expect(errorsIn(error)).toEqual(expect.arrayContaining([primary, cleanup]));
     expect(error.message).toContain(destinationPath);
     expect(error.message).toMatch(/retained.*Do not activate/);
-    expect(existsSync(destinationPath)).toBe(true);
+    expect(existsSync(destinationPath)).toBe(false);
+    expect(existsSync(stagingPath)).toBe(true);
     expect(snapshot(db)).toEqual(before);
   });
 
@@ -478,8 +492,9 @@ describe("schema 16 copy failure cleanup", () => {
     expect(errorsIn(error)).toContain(primary);
     expect(error.message).toContain(destinationPath);
     expect(error.message).toMatch(/retained.*Do not activate/);
-    expect(readFileSync(kind === "replacement" ? destinationPath : `${destinationPath}-wal`, "utf8")).toBe("retain these unrelated bytes");
-    expect(existsSync(destinationPath)).toBe(true);
+    expect(readFileSync(kind === "replacement" ? stagingPath : `${stagingPath}-wal`, "utf8")).toBe("retain these unrelated bytes");
+    expect(existsSync(destinationPath)).toBe(false);
+    expect(existsSync(stagingPath)).toBe(true);
     expect(snapshot(db)).toEqual(before);
   });
 
@@ -488,12 +503,12 @@ describe("schema 16 copy failure cleanup", () => {
     const replacement = "unverified replacement must survive";
     let replaced = false, descriptor: number | undefined;
     const replace = () => {
-      fs.renameSync(destinationPath, `${destinationPath}.verified`);
-      fs.writeFileSync(destinationPath, replacement);
+      fs.renameSync(stagingPath, `${stagingPath}.verified`);
+      fs.writeFileSync(stagingPath, replacement);
       replaced = true;
     };
     vi.spyOn(fs, "openSync").mockImplementation((...args) => {
-      if (args[0] !== destinationPath || args[1] !== "r") return Reflect.apply(originalOpen, fs, args);
+      if (args[0] !== stagingPath || args[1] !== "r") return Reflect.apply(originalOpen, fs, args);
       if (stage === "before") replace();
       const fd = Reflect.apply(originalOpen, fs, args);
       descriptor = fd;
@@ -505,8 +520,8 @@ describe("schema 16 copy failure cleanup", () => {
     expect(replaced).toBe(true);
     expect(error).toBeInstanceOf(AggregateError);
     expect(error.message).toMatch(/retained.*Do not activate/);
-    expect(readFileSync(destinationPath, "utf8")).toBe(replacement);
-    expect(existsSync(`${destinationPath}.verified`)).toBe(true);
+    expect(readFileSync(stagingPath, "utf8")).toBe(replacement);
+    expect(existsSync(`${stagingPath}.verified`)).toBe(true);
     expect(() => fs.fstatSync(descriptor!)).toThrowError(expect.objectContaining({ code: "EBADF" }));
     expect(snapshot(db)).toEqual(before);
   });
@@ -517,9 +532,10 @@ describe("schema 16 copy failure cleanup", () => {
     const originalOpen = fs.openSync, originalSync = fs.fsyncSync;
     const replacement = "retain the replacement without activating it";
     let replaced = false, directoryDescriptor: number | undefined;
+    const affected = () => stage === "after directory sync" ? destinationPath : stagingPath;
     const replace = () => {
-      fs.renameSync(destinationPath, `${destinationPath}.verified`);
-      fs.writeFileSync(destinationPath, replacement);
+      fs.renameSync(affected(), `${affected()}.verified`);
+      fs.writeFileSync(affected(), replacement);
       replaced = true;
     };
     if (stage === "after backup") {
@@ -531,7 +547,7 @@ describe("schema 16 copy failure cleanup", () => {
     } else if (stage === "after verification") {
       vi.spyOn(Database.prototype, "pragma").mockImplementation(function(this: Db, sql, options) {
         const result = originalPragma.call(this, sql, options);
-        if (this.name === destinationPath && sql === "foreign_key_check") replace();
+        if (this.name === stagingPath && sql === "foreign_key_check") replace();
         return result;
       });
     } else {
@@ -550,8 +566,8 @@ describe("schema 16 copy failure cleanup", () => {
     expect(replaced).toBe(true);
     expect(error).toBeInstanceOf(AggregateError);
     expect(error.message).toMatch(/retained.*Do not activate/);
-    expect(readFileSync(destinationPath, "utf8")).toBe(replacement);
-    expect(existsSync(`${destinationPath}.verified`)).toBe(true);
+    expect(readFileSync(affected(), "utf8")).toBe(replacement);
+    expect(existsSync(`${affected()}.verified`)).toBe(true);
     expect(snapshot(db)).toEqual(before);
   });
 });

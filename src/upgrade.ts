@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
-import { closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, statSync, unlinkSync } from "node:fs";
-import { dirname } from "node:path";
+import { createHash } from "node:crypto";
+import { closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmdirSync, statSync, unlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { ADDITIONS_13_TO_14, ADDITIONS_14_TO_15, ADDITIONS_16_TO_17, ADDITIONS_17_TO_18, ADDITIONS_18_TO_19, ADDITIONS_19_TO_20, APPLICATION_ID, SCHEMA_VERSION, SQLITE_SIDECAR_SUFFIXES, assertCurrentSchema, assertSchema13, assertSchema14, assertSchema15, assertSchema16, assertSchema17, assertSchema18, assertSchema19, assertUpgradeBackfillsSafe, backfillLegacyProjects, canonicalDbPath, connectSqlite, migrateDuplicateEdgesToUid, migrateQueueItemsToParking, unshadowedRowid, type Db } from "./db.js";
 import { BUG_NOTE_ID_PATTERN } from "./identity.js";
@@ -232,13 +233,95 @@ function backfillBugEvents(db: Db): number {
   return result.changes;
 }
 
-// A destination is verified only when this function returns successfully.
-// Interruption can leave a committed schema header before verification ends;
-// such a destination must not be activated based on that header alone.
+export function assertUpgradeSource(source: Db, sourcePath: string): number {
+  const sourceVersion = source.pragma("user_version", { simple: true }) as number;
+  if (sourceVersion === 13) assertSchema13(source, sourcePath);
+  else if (sourceVersion === 14) assertSchema14(source, sourcePath);
+  else if (sourceVersion === 15) assertSchema15(source, sourcePath);
+  else if (sourceVersion === 16) assertSchema16(source, sourcePath);
+  else if (sourceVersion === 17) assertSchema17(source, sourcePath);
+  else if (sourceVersion === 18) assertSchema18(source, sourcePath);
+  else if (sourceVersion === 19) assertSchema19(source, sourcePath);
+  else throw new Error(`The upgrade source has unsupported schema version ${sourceVersion}; only identified Ledger schemas 13 through 19 can be upgraded to ${SCHEMA_VERSION}.`);
+  return sourceVersion;
+}
+
+function fileDigest(fd: number): string {
+  const hash = createHash("sha256"), bytes = Buffer.allocUnsafe(1024 * 1024);
+  for (;;) {
+    const size = readSync(fd, bytes);
+    if (!size) return hash.digest("hex");
+    hash.update(bytes.subarray(0, size));
+  }
+}
+
+// The callback must be synchronous. Keep both writer reservations and file
+// identity guards until the settings have either been verified or rolled back.
+export function withVerifiedSwitch(args: {
+  source: string; destination: string; copy_sha256?: string; apply: boolean;
+}, update: (checkPaths: () => void) => number): number {
+  const from = canonicalDbPath(args.source), to = canonicalDbPath(args.destination);
+  if (from === to) throw new Error("Choose a separate verified copy.");
+  const guarded = (path: string, use: (db: Db, guard: DatabaseGuard) => number) => {
+    const guard = acquireDatabaseGuard(path, args.apply);
+    let db: Db | undefined;
+    try {
+      guard.assertPath();
+      db = connectSqlite(path, { fileMustExist: true, readonly: !args.apply });
+      guard.assertPath();
+      db.exec(args.apply ? "BEGIN IMMEDIATE" : "BEGIN");
+      return use(db, guard);
+    } finally {
+      try { db?.close(); } finally { guard.release(); }
+    }
+  };
+  // Closing any descriptor for an open SQLite file can release process-wide
+  // locks. Keep this descriptor until both SQLite connections have closed.
+  const fd = args.copy_sha256 ? openSync(to, "r") : undefined;
+  try {
+    return guarded(from, (source, sourceGuard) => guarded(to, (destination, destinationGuard) => {
+      const version = source.pragma("user_version", { simple: true });
+      assertCurrentSchema(destination, to);
+      if (version === SCHEMA_VERSION) {
+        assertCurrentSchema(source, from);
+        const schema = "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name";
+        if (!isDeepStrictEqual(source.prepare(schema).all(), destination.prepare(schema).all())) {
+          throw new Error("Schema objects differ. Use a fresh identical database copy.");
+        }
+      } else {
+        assertUpgradeSource(source, from);
+        if (fd === undefined) throw new Error("Pass --copy-sha256 with copy_sha256 from the successful copy upgrade.");
+        compareOriginalSchema(source, destination, version as number);
+      }
+      if (fd !== undefined) {
+        const opened = fstatSync(fd, { bigint: true }), current = statSync(to, { bigint: true });
+        if (opened.dev !== current.dev || opened.ino !== current.ino ||
+            SQLITE_SIDECAR_SUFFIXES.some(suffix => entryExists(to + suffix)) || fileDigest(fd) !== args.copy_sha256) {
+          throw new Error("The upgraded copy changed or has SQLite sidecars. Preserve both databases and inspect them before retrying.");
+        }
+      }
+      compareOriginalRows(source, destination);
+      for (const db of [source, destination]) {
+        if (db.pragma("integrity_check", { simple: true }) !== "ok" || db.prepare("PRAGMA foreign_key_check").get()) {
+          throw new Error("Database integrity or foreign key check failed.");
+        }
+      }
+      const checkPaths = () => { sourceGuard.assertPath(); destinationGuard.assertPath(); };
+      checkPaths();
+      return update(checkPaths);
+    }));
+  } finally { if (fd !== undefined) closeSync(fd); }
+}
+
+// Work in a private directory on the destination filesystem. Only a closed,
+// verified database can become visible at the requested path.
 export async function copyUpgradeDb(args: { source: string; destination: string; writers_paused: boolean }) {
   if (args.writers_paused !== true) throw new Error("Confirm that every Ledger writer is paused before upgrading a copy.");
   const sourcePath = canonicalDbPath(args.source);
-  const destinationPath = canonicalDbPath(args.destination);
+  const finalPath = canonicalDbPath(args.destination);
+  let destinationPath = finalPath;
+  let staging: string | undefined;
+  let published = false;
   if (sourcePath === destinationPath) throw new Error("The upgrade destination must differ from the source.");
   const sourceIdentity = statSync(sourcePath);
   if (!sourceIdentity.isFile()) throw new Error("The upgrade source must be an existing database file.");
@@ -260,10 +343,10 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
   let terminalError: unknown;
   let caught = false;
   let result: { source: string; destination: string; source_version: number; schema_version: number;
-    verified_tables: number; verified_rows: number; backfilled_events: number } | undefined;
+    verified_tables: number; verified_rows: number; backfilled_events: number; copy_sha256: string } | undefined;
   const secondaryErrors: unknown[] = [];
-  const assertDestinationIdentity = (actual = lstatSync(destinationPath)): void => {
-    if (!createdIdentity || !actual.isFile() || actual.nlink !== 1 || actual.dev !== createdIdentity.dev || actual.ino !== createdIdentity.ino) {
+  const assertDestinationIdentity = (actual = lstatSync(destinationPath), links = 1): void => {
+    if (!createdIdentity || !actual.isFile() || actual.nlink !== links || actual.dev !== createdIdentity.dev || actual.ino !== createdIdentity.ino) {
       throw new Error("The upgrade destination's creation identity cannot be verified; it may have been replaced. Do not activate it.");
     }
   };
@@ -288,18 +371,12 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
     sourceGuard.assertPath();
     const dataVersion = source.pragma("data_version", { simple: true });
     source.exec("BEGIN");
-    sourceVersion = source.pragma("user_version", { simple: true }) as number;
-    if (sourceVersion === 13) assertSchema13(source, sourcePath);
-    else if (sourceVersion === 14) assertSchema14(source, sourcePath);
-    else if (sourceVersion === 15) assertSchema15(source, sourcePath);
-    else if (sourceVersion === 16) assertSchema16(source, sourcePath);
-    else if (sourceVersion === 17) assertSchema17(source, sourcePath);
-    else if (sourceVersion === 18) assertSchema18(source, sourcePath);
-    else if (sourceVersion === 19) assertSchema19(source, sourcePath);
-    else throw new Error(`The upgrade source has unsupported schema version ${sourceVersion}; only identified Ledger schemas 13 through 19 can be upgraded to ${SCHEMA_VERSION}.`);
+    sourceVersion = assertUpgradeSource(source, sourcePath);
     if (!unshadowedRowid(source, "edit_log")) throw new Error("Cannot upgrade: edit_log has no accessible physical rowid for bug history.");
     assertUpgradeBackfillsSafe(source, sourceVersion);
     mkdirSync(dirname(destinationPath), { recursive: true, mode: 0o700 });
+    staging = mkdtempSync(join(dirname(finalPath), ".ledger-upgrade-"));
+    destinationPath = join(staging, "ledger.partial");
     descriptor = openSync(destinationPath, "wx", 0o600);
     createdDestination = true;
     finishFile(() => { createdIdentity = fstatSync(descriptor!); });
@@ -357,12 +434,34 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
     destination = undefined;
     source.close();
     source = undefined;
+    let copyHash = "";
     descriptor = openSync(destinationPath, "r");
     finishFile(() => {
       assertDestinationIdentity(fstatSync(descriptor!));
       assertDestinationIdentity();
       fsyncSync(descriptor!);
+      copyHash = fileDigest(descriptor!);
     });
+    destinationGuard.release();
+    destinationGuard = undefined;
+    if (SQLITE_SIDECAR_SUFFIXES.some(suffix => entryExists(destinationPath + suffix) || entryExists(finalPath + suffix))) {
+      throw new Error("SQLite sidecars appeared during the upgrade. Keep the files and inspect both paths.");
+    }
+    // link provides exclusive creation, unlike rename. An interruption before
+    // unlink leaves two names and the normal database guard rejects both.
+    assertDestinationIdentity();
+    linkSync(destinationPath, finalPath);
+    published = true;
+    assertDestinationIdentity(lstatSync(finalPath), 2);
+    assertDestinationIdentity(lstatSync(destinationPath), 2);
+    if (SQLITE_SIDECAR_SUFFIXES.some(suffix => entryExists(finalPath + suffix))) {
+      throw new Error("SQLite sidecars appeared during publication.");
+    }
+    unlinkSync(destinationPath);
+    createdDestination = false;
+    destinationPath = finalPath;
+    rmdirSync(staging);
+    staging = undefined;
     // Sync the directory entry as well as the file. This relies on the host
     // filesystem honoring fsync; it is not a cross-platform crash guarantee.
     descriptor = openSync(dirname(destinationPath), "r");
@@ -372,7 +471,7 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
     assertDestinationIdentity();
     result = {
       source: sourcePath, destination: destinationPath, source_version: sourceVersion, schema_version: SCHEMA_VERSION,
-      verified_tables: verified.tables, verified_rows: verified.rows, backfilled_events: eventCount,
+      verified_tables: verified.tables, verified_rows: verified.rows, backfilled_events: eventCount, copy_sha256: copyHash,
     };
   } catch (error) {
     if (descriptor !== undefined) {
@@ -383,7 +482,7 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
       try { connection?.close(); }
       catch (cleanupError) { secondaryErrors.push(cleanupError); }
     }
-    let retained = false;
+    let retained = published;
     // The guard can remove its marker only while the closed destination still
     // exists at the guarded identity. Release it before deleting a failed copy.
     if (destinationGuard && !destination?.open) {
@@ -408,10 +507,14 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
         }
       }
     }
+    if (staging && !retained) {
+      try { rmdirSync(staging); }
+      catch (cleanupError) { retained = true; secondaryErrors.push(cleanupError); }
+    }
     caught = true;
-    terminalError = secondaryErrors.length > 0
+    terminalError = retained || secondaryErrors.length > 0
       ? new AggregateError([error, ...secondaryErrors], retained
-        ? `Upgrade failed; destination retained or could not be verified for cleanup: "${destinationPath}". Do not activate it.`
+        ? `Upgrade failed; destination retained or could not be verified for cleanup: "${finalPath}". Inspect "${staging ?? finalPath}". Do not activate it.`
         : `Upgrade failed; additional resource cleanup errors occurred for "${destinationPath}".`)
       : error;
   }
@@ -422,7 +525,7 @@ export async function copyUpgradeDb(args: { source: string; destination: string;
     try { guard.release(); } catch (error) { failures.push(error); }
   }
   if (failures.length) throw new AggregateError(caught ? [terminalError, ...failures] : failures,
-    `Database upgrade identity-guard cleanup failed; the destination may be retained at "${destinationPath}". Do not activate it without review.`);
+    `Database upgrade identity-guard cleanup failed for "${finalPath}". A file may be retained at "${destinationPath}". Do not activate it without review.`);
   if (caught) throw terminalError;
   return result!;
 }
