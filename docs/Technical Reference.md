@@ -302,6 +302,11 @@ stream. A bug filed as refuted appears there as a refutation. A move is reported
 to monitors of both ledgers.
 
 To catch evidence and corrections, use `search_bugs` with `changed_since`.
+Changing a duplicate target or directed reference counts on the source bug
+only. Adding a related link leaves both bugs out of the feed unless they
+change separately. For current relationships, check `list_related_links`
+and `list_bug_references` with `direction:"incoming"` on the latter.
+
 The ledger and project filters use each bug's current owner, including for
 events before a move. An unreadable note or attachment timestamp on a bug
 in that scope raises `INVALID_STORED_TIMESTAMP`.
@@ -387,8 +392,14 @@ With one entry in `ledger_ids`, you can also use a path relative to that
 ledger's repository root.
 Use `actionable_only:true` in searches to exclude refuted and duplicate reports.
 Whole-word search distinguishes currency from concurrency but does not stem
-words or judge meaning. Location-based similarity compares physical paths;
-matching relative names in different repositories do not establish a shared file.
+words or judge meaning.
+
+Location checks compare physical paths. Separate Git worktrees count as
+different locations even at the same commit. To compare reports across
+worktrees, try `find_cross_ledger_duplicates` with `mode:"title"`.
+Its `min_similarity` defaults to 0.6. Set it to 0.5 to match the default
+`threshold` of `find_similar_to_bug`. Both compare title tokens and can
+miss differently worded reports.
 
 Before reviewing a bug, request `fields=["evidence_counts"]` in either compact
 reader. Save the returned `revision` and `evidence_counts` (notes and attachments)
@@ -504,6 +515,12 @@ can differ from what the worker saw earlier. If a pending file cannot be read
 or exceeds 16 MiB, the whole batch fails. Already completed files retain
 their original attribution and baseline. A retry with the same `request_id`
 and arguments returns the saved result without reading the files again.
+
+Scan counts cover the paths already added to the ledger. Zero remaining
+can miss new files. After Git additions or renames, repeat `add_files` with
+`all_tracked:true` and the same directory scope. Check `rejected` and
+`rejected_total`. New paths start pending. Old paths keep their history
+even if they no longer exist.
 
 Page through `list_files` with `status:"done"` and `check_files:true`.
 Compare `scanned_file_sha256` with `current_file_sha256`, or use `file_changed`.
@@ -716,7 +733,9 @@ A linked record has its own separate `record_id`. The reply includes any
 recorded result. Set `include_data` to true for the original data. Both
 `get_queue_item` and `list_queue_items` accept `include_bug_resolution:true`
 to show a linked bug's resolution, verdict, actionable status and any
-canonical duplicate reference.
+canonical duplicate reference. For a linked task, `available:true` means
+it still exists. Pass `reference.record_id` as `item_id` to `get_list_item`
+and check `item.status`. Queue work can remain after task completion.
 
 Use `list_id` in `search_tasks` for direct tasks in one list, excluding nested
 lists. Use `queue_id` in `find_queue_items` for one queue. Both filters apply
@@ -730,8 +749,11 @@ retained reference. The ledger is the task's last known owner, falling back
 to the saved address if work history is missing. Matches show
 `available:false`. New queue entries still require a live target.
 Use `reserved_by` for an exact active worker label or `state` for a queue state.
-`unfinished_with_resolved_bug:true` finds outstanding work linked to closed
-bugs. Follow-up checks may still be necessary. Nothing is finished automatically.
+`unfinished_with_resolved_bug:true` checks the directly linked report. An open
+duplicate stays out of those results even when its canonical bug is fixed.
+To review duplicates, omit that filter and pass the returned
+`reference.canonical_bug_ref` values to `get_compact_bugs` in `references`
+with `fields=["resolution","actionable"]`. Nothing is finished automatically.
 Use the returned `queue_id` and `item_id` with `get_queue_item` for details.
 Results follow queue owner, queue ID and enqueue sequence. Restart without a
 cursor on `CURSOR_STALE`.

@@ -472,7 +472,7 @@ WORK LISTS AND COVERAGE
 - To guard remove_list, read get_list_tree and pass expected_owner with its ledger_id, parent_list_id and list.revision from the same read.
 - mark_list_items_done stores your findings in its optional resolution argument (JSON). It completes only the tasks you name, never the list that holds them. Repeated completion is a no-op; reopening clears current completion/resolution while prior values remain in history.
 - To remove a list that still has entries, remove each entry first with remove_list_item, including completed tasks, then call remove_list. Nothing is removed recursively; list_work_history keeps a snapshot.
-- add_files tracks existing source paths, absolute or repository-relative. Pass all_tracked=true, optionally with dir, to add every file Git tracks without listing them. Invalid paths are rejected individually; repeated known paths are ignored.
+- add_files tracks existing paths, absolute or repository-relative. For a Git inventory, run with all_tracked=true and optional dir. Repeat after additions or renames. Check rejected. Existing paths and completion history remain.
 - list_files(assigned_to=null) finds unassigned scans. assign_files sets the new worker in assigned_to (null clears it). To guard all selected pending files, set expected_assigned_to to the current worker or null for unassigned. Reuse request_id only for exact retries.
 - mark_files_done preserves assigned_to unless overridden. Guard pending files with expected_assigned_to and expected_hashes from list_files(check_files=true) before review. reset_files clears completion and assignee. Copy path, done_at, done_by and any completion_id from list_files(status=done) into expected_completions. Use a new request_id for the next scan.
 - list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Use mark_files_done(capture_hashes=true) to save file hashes at completion. Later use list_files(status=done,check_files=true) for file_changed. Null means unknown. Coverage is advisory, not an exclusive reservation and not bug/task completion.
@@ -483,8 +483,9 @@ QUEUES
 - Supply your own unique request_id for each new enqueue or take. Retry uncertain calls with the SAME request_id, actor and values. JSON object-key order is ignored for enqueue retries; array order and values matter, and original stored data is unchanged. A new ID means new work; repeated entries referencing the same bug are allowed. To add many entries, pass items, up to 200 per request_id: all are added in order, or none.
 - take_queue_item reserves one waiting entry atomically. Only claim.state=reserved grants work. A retry returns the same claim with its current state. An empty take stays empty. Poll with a new request_id.
 - finish_queue_item requires the reservation_token and reserving actor_id. It finishes only the entry. Pass result to save an outcome for list_queue_items. To recover stalled work, confirm the worker stopped, read reservation.reservation_token from list_queue_items(state=reserved), then call release_queue_item. This restores the original position. Use take_queue_item for a new reservation.
-- remaining_work.total counts actionable bugs and pending tasks. Its pending_queue_items counts unfinished queue entries separately. Use list_queue_items(include_bug_resolution=true) to see whether a linked report needs bug work and where duplicates point.
-- find_queue_items accepts a reference with kind, ledger_id and record_id. For removed items, use the last ledger_id shown in the reference. Use queue_id for one queue. ledger_ids filters queue owners. Use reserved_by for active reservations or unfinished_with_resolved_bug=true after bug closure. Search notes with note_query. Use get_queue_item(queue_id,item_id) for results and notes. Use read_follow_up_note with note_id=matching_note_id and queue_id plus item_id, or feedback_id for a ticket.
+- remaining_work.total counts actionable bugs and pending tasks. pending_queue_items counts unfinished queue entries separately. For linked tasks, available=true means the task exists. Check item.status with get_list_item(item_id=reference.record_id).
+- find_queue_items accepts a reference with kind, ledger_id and record_id. For removed items, use the last ledger_id shown in the reference. Use queue_id for one queue, ledger_ids for queue owners and reserved_by for active reservations. Search notes with note_query. Use get_queue_item(queue_id,item_id) for results and notes. Use read_follow_up_note with note_id=matching_note_id and queue_id plus item_id, or feedback_id for a ticket.
+- unfinished_with_resolved_bug=true checks the directly linked bug. To review duplicates, omit that filter or use list_queue_items(include_bug_resolution=true). Pass each reference.canonical_bug_ref to get_compact_bugs in references with fields=["resolution","actionable"].
 - park_queue_item moves waiting work to parked with a required reason and expected_queue_revision (queue.revision from list_queue_items); reserved/done items cannot be parked. Set include_data=false to park without reading optional payload data, including when its stored JSON is invalid. resume_queue_item returns it to its original enqueue position under the current queue revision, retaining last parking metadata. Parked work blocks ledger closure and is never taken until explicitly resumed.
 - Reservations do not expire automatically. Actor labels and tokens coordinate cooperative clients, not authenticated access. Explicit release must be coordinated with the original worker; a token cannot stop external code edits already underway. FIFO/LIFO defines acquisition order, not completion order across workers.
 - Existing enqueue/take/finish/release outcomes remain recoverable after the queue's ledger closes. A new entry, reservation, completion or release still requires its owning ledger open.
@@ -1366,7 +1367,7 @@ server.registerTool("find_similar_titles", {
 }, (args) => run(() => findSimilarBugs(db, args)));
 
 server.registerTool("add_files", {
-  description: "Add existing source files to one ledger's scan inventory. Pass all_tracked=true to add every file Git tracks, or paths to choose files yourself. Re-adding a tracked path is harmless. Valid paths are added even if others in the call are invalid; the invalid ones are returned in rejected; this tracks coverage, not bugs or task completion.",
+  description: "Add existing files to one ledger's scan inventory. Choose paths or pass all_tracked=true for Git files. Repeat after additions or renames. Existing paths keep their completion status, including old names. Check rejected for skipped files. Valid paths are added independently.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000).optional().describe("Source files, absolute or relative to this ledger's repo_path. Omit when all_tracked=true."),
@@ -1440,7 +1441,7 @@ server.registerTool("reset_files", {
 }, (args) => run(() => resetScanFiles(db, args)));
 
 server.registerTool("list_files", {
-  description: "Find tracked scan files by completion, directory or assignee. Use status=done and check_files=true to see which files changed after scanning. Returns filtered results alongside whole-ledger coverage counts. CURSOR_STALE means matching metadata changed; restart without a cursor.",
+  description: "Filter scans by completion, directory or assignee. Counts cover the ledger's saved paths. New Git paths require add_files. For completed paths use status=done and check_files=true to compare hashes. file_changed=null means unknown, including missing files. Restart without a cursor on CURSOR_STALE.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     status: lenientEnum(["pending", "done", "all"]).optional().describe("Default pending."),
@@ -1606,7 +1607,7 @@ server.registerTool("append_queue_item_note", {
 }, args => run(() => appendQueueItemNote(db, args)));
 
 server.registerTool("get_queue_item", {
-  description: "Read one queue entry, its saved result and recent notes. Pass queue_id and exactly one of item_id (the queue entry ID) or sequence (its original enqueue number). Use get_list_item for the linked task.",
+  description: "Read one queue entry, its saved result and recent notes. Pass queue_id and exactly one of item_id (the queue entry ID) or sequence (its original enqueue number). For an available linked task, check item.status with get_list_item(item_id=reference.record_id).",
   inputSchema: z.strictObject({ queue_id: nonBlank, before_note_id: beforeNote, expected_note_count: expectedNoteCount, item_id: storedWorkId.optional(), sequence: z.number().int().positive().optional(),
     include_data: z.boolean().optional().describe("Default false. Include optional entry data."),
     include_bug_resolution: z.boolean().optional().describe("Default false. Include the linked bug's verdict, resolution, actionable status and any canonical duplicate reference.") }),
@@ -1638,7 +1639,7 @@ server.registerTool("find_queue_items", {
     ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Restrict queue owners only. Omit to search all ledgers."),
     state: lenientEnum(["waiting", "reserved", "parked", "done", "all"]).optional(),
     reserved_by: nonBlank.optional().describe("Exact actor label on a current reservation. Omit state or use reserved."),
-    unfinished_with_resolved_bug: z.boolean().optional().describe("Only waiting, reserved or parked entries linked to a currently resolved bug. Check whether follow-up work remains."),
+    unfinished_with_resolved_bug: z.boolean().optional().describe("Only waiting, reserved or parked entries whose directly linked bug is resolved. To check open duplicates, omit this filter and read reference.canonical_bug_ref with get_compact_bugs."),
     limit: z.number().int().min(1).max(500).optional(), cursor: cursorInput.optional(), max_chars: queuePageBudget,
   }),
   outputSchema: z.strictObject({
@@ -1926,7 +1927,7 @@ server.registerTool("set_bug_work", {
 }, (args) => run(() => setBugWork(db, args)));
 
 server.registerTool("list_bug_changes", {
-  description: "Poll for new events with a saved cursor: filing, resolution and reopening in changes, plus duplicate, refutation and move edits in triage_changes. Notes, confirmed verdicts and assignments are not reported here; to catch up on everything since a time, use search_bugs with changed_since. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection.",
+  description: "Poll changes for filing, resolution and reopening, and triage_changes for duplicate, refutation and move edits. Start from summarize_ledgers.change_cursor for new activity. Save next_cursor after every poll and keep the same ledger selection. For notes, confirmed verdicts and assignments, use search_bugs with changed_since. Check related links and incoming references separately.",
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection, cursor: cursorInput.optional().describe("Omit for history, or use summarize_ledgers.change_cursor for future activity. A cursor saved by an older server version also returns the whole triage history once. Use the same ledger selection. Discard after restoring, replacing or compacting the database."),
     limit: z.number().int().min(1).max(500).optional().describe("Maximum records in each stream, applied separately to changes and triage_changes."),
@@ -2000,7 +2001,7 @@ server.registerTool("search_bugs", {
     reporter_actor: nonBlank.optional().describe("Exact literal reporter actor label, including case and surrounding spaces. Omit for all reporters; this filters both summary and compact views."),
     status: lenientEnum(["open", "closed", "all"]).optional().describe("Default all. open means not yet resolved, so it includes refuted bugs and duplicates; for bugs that still need work, use actionable_only=true."), tags: z.array(storedTag).optional().describe("All normalized requested tags must match."),
     file: nonBlank.optional().describe("File path or file URL. Relative paths require one ledger in ledger_ids. Matches primary or additional recorded locations. Within each ledger, a recorded path takes precedence over its current symlink target."), dir: nonBlank.optional().describe("Directory path or file URL. Relative paths require one ledger in ledger_ids. Includes recorded files in descendant directories."),
-    changed_since: zonedTimestamp.optional().describe("Only bugs filed, judged, noted, reassigned, resolved, reopened, edited or given a new attachment at or after this time. Each bug then has changes, naming what happened since, and last_changed_at. ISO 8601 with seconds and timezone."),
+    changed_since: zonedTimestamp.optional().describe("Bugs filed, judged, noted, reassigned, resolved, reopened, edited or given attachments since this instant, inclusive. Returns changes and last_changed_at. References and duplicate edits count on the source only. Check list_related_links separately. For incoming references use list_bug_references with direction=incoming. ISO 8601 with seconds and timezone."),
     created_since: zonedTimestamp.optional().describe("Inclusive bug-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."), resolved_since: zonedTimestamp.optional().describe("Inclusive latest actual closure bound for bugs closed now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened bugs and conflicts with status=open."),
     assigned_to: nullableNonBlank.optional().describe("Omit for no filter, null for unassigned, or a label matched literally and in trimmed form."), work_state: nonBlank.optional().describe("Exact advisory work-state label after trimming the supplied filter."), has_blocker: z.boolean().optional().describe("True selects non-null blocking_reason; false selects null. This is advisory metadata."),
     severity: severity.optional(), confidence: confidence.optional(), category: category.optional().describe("Only bugs filed under this category."), verdict: verdict.optional(), actionable_only: z.boolean().optional().describe("True requires unresolved, non-refuted bugs without a duplicate classification. Combines with the other filters."),

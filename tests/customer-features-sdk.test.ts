@@ -538,6 +538,11 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(await call("list_queue_items", { queue_id, include_bug_resolution: true })).toMatchObject({ items: [{ state: "waiting", reference: {
       resolution: "open", verdict: "confirmed", actionable: false, canonical_bug_ref: address(canonical),
     } }] });
+    expect(await call("find_queue_items", { queue_id, unfinished_with_resolved_bug: true })).toMatchObject({ total: 0 });
+    const entries = await call<{ items: { reference: { canonical_bug_ref: Address } }[] }>("find_queue_items", { queue_id });
+    const references = entries.items.map(item => item.reference.canonical_bug_ref);
+    expect(await call("get_compact_bugs", { references, fields: ["resolution", "actionable"] }))
+      .toMatchObject({ outcomes: [{ ...address(canonical), resolution: "fixed", actionable: false }] });
     expect(await call("remaining_work", { ledger_id: ledger })).toMatchObject({ total: 0, pending_queue_items: 1, records: [] });
     expect(await call("remaining_work", { project_key: "customer-sdk", kind: "task", assigned_to: "unrelated" }))
       .toMatchObject({ total: 0, pending_queue_items: 1 });
@@ -900,6 +905,11 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(filing).toContain("concurrency");
     expect(tool("search_bugs").description).toContain("fields or max_bytes implies compact output");
     expect(tool("search_bugs").description).toContain("absolute path");
+    expect(tool("list_bug_changes").description).not.toContain("catch up on everything");
+    expect(input("search_bugs").properties!.changed_since.description).toContain("direction=incoming");
+    expect(input("find_queue_items").properties!.unfinished_with_resolved_bug.description).toContain("directly linked");
+    expect(tool("get_queue_item").description).toContain("item_id=reference.record_id");
+    expect(tool("list_files").description).toContain("New Git paths require add_files");
     expect(tool("search_prior_work").description).toContain("exact IDs from find_ledgers");
     expect(tool("get_compact_bugs").description).toContain("fields=[]");
     expect(tool("get_compact_bugs").description).toContain("reporter_actor");
