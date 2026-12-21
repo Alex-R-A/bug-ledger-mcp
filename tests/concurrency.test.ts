@@ -403,9 +403,22 @@ describe("configuration regressions", () => {
 
     expectRejectedUnchanged(
       path,
-      withCanonicalPath(path, `Ledger database at "${path}" has unsupported schema version ${version}; this binary requires ${SCHEMA_VERSION} and does not accept legacy databases.`),
+      `Database at "${path}" has unsupported schema version ${version}. This check requires ${SCHEMA_VERSION}. Check LEDGER_DB`,
     );
   });
+
+  it.each([[13, "older schema"], [19, "older schema"], [SCHEMA_VERSION + 1, "newer schema"]] as const)(
+    "explains the direction of schema mismatch %s without changing the file", (version, direction) => {
+      const path = join(work, `identified-${version}.db`);
+      openDb(path).close();
+      const candidate = new Database(path);
+      candidate.pragma(`user_version = ${version}`);
+      candidate.close();
+      expectRejectedUnchanged(path, new RegExp(`unsupported schema version ${version}.*${direction}`));
+      if (version < SCHEMA_VERSION) expectRejectedUnchanged(path, /back up.*source checkout.*upgrade-db/);
+      else expectRejectedUnchanged(path, /release that supports this newer schema/);
+    },
+  );
 
   it.each(["foreign_data", "sqliteXorders"])("rejects a foreign version-zero database containing %s without mutation", table => {
     const path = join(work, `${table}.db`);
@@ -511,7 +524,7 @@ describe("configuration regressions", () => {
     tampered.close();
 
     expect(() => openDb(path)).toThrow(
-      withCanonicalPath(path, `Ledger database at "${path}" has unsupported schema version 0; this binary requires ${SCHEMA_VERSION} and does not accept legacy databases.`),
+      withCanonicalPath(path, `Ledger database at "${path}" has unsupported schema version 0. This check requires ${SCHEMA_VERSION}. Preserve`),
     );
   });
 

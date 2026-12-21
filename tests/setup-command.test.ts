@@ -987,6 +987,28 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(parsed.stdout).toBe(join(from, "dist/index.js"));
   });
 
+  it("points schema refusals at the registered CLI without switching clients or files", () => {
+    ok(run(["setup", "claude"]));
+    const from = copyPackage("second"), config = join(home, ".claude.json"), file = defaultDatabase();
+    const db = new Database(file);
+    db.pragma("user_version = 19");
+    db.close();
+    const settings = readFileSync(config), original = readFileSync(file);
+    for (const args of [["doctor"], ["upgrade"], ["rollback", "--server", join(pkg, "dist/index.js")]]) {
+      const error = refused(run(args, { from }));
+      expect(error).toContain("older schema");
+      expect(error).toContain(join(pkg, "scripts/cli.mjs"));
+      expect(error).not.toContain(join(from, "scripts/cli.mjs"));
+    }
+    expect(refused(run(["doctor"]))).not.toContain("registered CLI");
+    // Backup reads just the saved database path. The executable may be missing.
+    rmSync(pkg, { recursive: true });
+    expect(refused(run(["backup"], { from }))).toContain("older schema");
+    expect(readFileSync(config)).toEqual(settings);
+    expect(readFileSync(file)).toEqual(original);
+    expect(existsSync(join(home, ".ledger", "backups"))).toBe(false);
+  });
+
   it("says when a client still uses another installed copy instead of calling it installed", () => {
     ok(run(["setup", "opencode"])); const second = copyPackage("second"), message = refused(run(["setup", "opencode"], { from: second }));
     expect(message).toContain(join(pkg, "dist", "index.js")); expect(message).toContain(join(second, "dist", "index.js"));

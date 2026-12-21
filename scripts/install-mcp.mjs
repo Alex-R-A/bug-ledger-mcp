@@ -901,15 +901,30 @@ async function main() {
       registered.map(item => `${item.harness}: ${item.server}`).join("\n") +
       "\nClose clients and stop writers. Run rollback --server /absolute/path/to/dist/index.js to switch all clients to one verified release.");
   }
-  if (manage) return maintenance(action, process.argv.slice(3), all, registered, shared);
+  function registeredCliHint() {
+    // Backup deliberately works without a registered executable.
+    if (!shared?.server || basename(dirname(shared.server)) !== "dist") return "";
+    const cli = join(dirname(shared.server), "../scripts/cli.mjs");
+    try { return lstatSync(cli).isFile() ? " at " + shellQuote(cli) : ""; }
+    catch { return ""; } // A missing or unreadable hint must not hide the original error.
+  }
+  if (manage) {
+    try { return await maintenance(action, process.argv.slice(3), all, registered, shared); }
+    catch (error) {
+      if (error?.code === "LEDGER_SCHEMA_MISMATCH" && shared && shared.server !== join(here, "../dist/index.js")
+        && registered.every(item => item.server === shared.server)) {
+        const hint = registeredCliHint();
+        if (hint) stop(error.message + " Check compatibility with doctor from the registered CLI" + hint + ".");
+      }
+      throw error;
+    }
+  }
   const selected = all.find(item => item.harness === request.harness);
   request.server ??= process.env.LEDGER_MCP_SERVER;
   request.database ??= process.env.LEDGER_DB;
   if (shared && request.server !== undefined && existingFile(request.server, "--server") !== shared.server) {
-    const cli = join(dirname(shared.server), "../scripts/cli.mjs");
-    const hint = basename(dirname(shared.server)) === "dist" && optionalStat(cli)?.isFile() ? " at " + shellQuote(cli) : "";
     stop(shared.harness + " uses server " + shared.server + ". This copy is " + request.server +
-      ". To add a client, run setup from the registered release" + hint +
+      ". To add a client, run setup from the registered release" + registeredCliHint() +
       ". Use upgrade --server only if you intend to switch all active registrations (" +
       registered.map(item => item.harness).join(", ") + ") to this copy, which may be older." +
       (query ? " No database was opened." : " Settings unchanged."));

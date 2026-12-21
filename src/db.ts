@@ -1160,6 +1160,20 @@ const REQUIRED_SCHEMA_OBJECTS = [
 
 type Identity = "empty" | "ledger";
 
+function schemaMismatch(path: string, version: number, applicationId: number, expected = SCHEMA_VERSION): Error {
+  const identified = applicationId === APPLICATION_ID;
+  const label = identified ? "Ledger database" : "Database";
+  let advice = "Preserve the file and its SQLite sidecars. Check the selected database and release.";
+  if (!identified) advice = "Check LEDGER_DB. The application ID does not identify Ledger.";
+  else if (expected === SCHEMA_VERSION && version > expected) {
+    advice = "Keep the file. Use a Ledger release that supports this newer schema.";
+  } else if (expected === SCHEMA_VERSION && version >= 13 && version < expected) {
+    advice = "Use a release matching this older schema to back up first. For a copy upgrade, see the source checkout's scripts/upgrade-db.mjs --help.";
+  }
+  return Object.assign(new Error(`${label} at "${path}" has unsupported schema version ${version}. This check requires ${expected}. ${advice}`),
+    { code: "LEDGER_SCHEMA_MISMATCH" });
+}
+
 function inspectIdentity(
   db: Db,
   path: string,
@@ -1177,9 +1191,7 @@ function inspectIdentity(
     throw new Error(`Database at "${path}" is not empty and has no Ledger identity.`);
   }
   if (version !== expectedVersion) {
-    throw new Error(
-      `Ledger database at "${path}" has unsupported schema version ${version}; this binary requires ${expectedVersion} and does not accept legacy databases.`,
-    );
+    throw schemaMismatch(path, version, applicationId, expectedVersion);
   }
   if (applicationId !== APPLICATION_ID) {
     throw new Error(
@@ -1452,9 +1464,7 @@ function inspectExisting(path: string, allowInitialization: boolean): void {
   }
   if (header !== "empty") {
     if (header.version !== 0 && header.version !== SCHEMA_VERSION) {
-      throw new Error(
-        `Ledger database at "${path}" has unsupported schema version ${header.version}; this binary requires ${SCHEMA_VERSION} and does not accept legacy databases.`,
-      );
+      throw schemaMismatch(path, header.version, header.applicationId);
     }
     if (header.applicationId !== 0 && header.applicationId !== APPLICATION_ID) {
       throw new Error(

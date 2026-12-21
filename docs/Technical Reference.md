@@ -1260,8 +1260,15 @@ directory to be writable. It cannot protect against older Ledger versions,
 other SQLite programs, or removal of its files while Ledger is running. Stop
 all older processes before starting a release with this guard.
 
-A server requires a database of its own schema version. The source checkout
-can copy identified schemas 13 through 19 into a new schema-20 file. Run
+A server and its maintenance commands require their own database schema.
+If the file is newer, keep it and use a compatible release. If the CLI on
+your PATH differs from the registered release, run that release's `doctor`
+to check compatibility before backing up or switching clients. Neither
+`upgrade` nor `rollback` converts a database.
+
+To upgrade an older file, back it up with the matching release. A source
+checkout can copy identified schemas 13 through 19 into a new schema-20
+file. The copy script is only in the source checkout. Run
 `npm run build` and read `node scripts/upgrade-db.mjs --help`. Pause all
 writers before running the copy command. Use a new destination and wait for
 successful verification before switching every app to the new build and
