@@ -156,7 +156,7 @@ export function getLedger(db: Db, ledgerId: string): LedgerRow {
     if (typeof owner === "string") throw new LedgerError("You supplied a list_id. Use current_ledger_id for its owning ledger.", {
       code: "LEDGER_NOT_FOUND", field: "ledger_id", retry: "after_refresh", extra: { current_ledger_id: owner, suggested_tools: ["list_lists"] },
     });
-    throw new LedgerError(`No ledger with id "${ledgerId}". Ledger ids are unguessable tokens returned by create_ledger and find_ledgers.`, {
+    throw new LedgerError(`No ledger with id "${ledgerId}". For a name, use find_ledgers with name_fragment. Check project_key and repo_path, then copy ledger_id.`, {
       code: "LEDGER_NOT_FOUND",
       field: "ledger_id",
       retry: "after_refresh",

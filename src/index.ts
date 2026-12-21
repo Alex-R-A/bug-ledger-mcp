@@ -35,7 +35,7 @@ import { readBugField, readBugFields, readBugNote, listBugNotes, BUG_FIELD_ROOTS
 import { createProject, findProjects, getProject, updateProject, appendProjectNote, listProjectNotes, linkProjectLedger, unlinkProjectLedger, linkChildProject, unlinkChildProject, listProjectLedgers } from "./projects.js";
 import { appendMcpFeedbackNote, reportMcpFeedback, listMcpFeedback, getMcpFeedback, triageMcpFeedback, MCP_FEEDBACK_KINDS, MCP_FEEDBACK_STATUSES } from "./product-feedback.js";
 import { addAttachmentFromFile, resolveAttachmentDirectory } from "./attachment-files.js";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { createDiagnostics, type DiagnosticsContext } from "./diagnostics.js";
 import { installParameterHints } from "./parameter-hints.js";
 import { observeTransport, rememberToolError } from "./diagnostic-transport.js";
@@ -74,7 +74,16 @@ const DB_OPTIONS = existingOnly && process.env.LEDGER_DB !== undefined
 if (existingOnly) DB_OPTIONS.initialize = false;
 const DB_PATH = defaultDbPath();
 diagnosticContext.db_path = DB_PATH;
-const db = openDb(DB_PATH, DB_OPTIONS);
+const db = (() => {
+  try { return openDb(DB_PATH, DB_OPTIONS); }
+  catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "LEDGER_SCHEMA_MISMATCH") throw error;
+    diagnostics.record({ event: "startup_refused", stage: "startup", error });
+    // Setup and release probes read the first Error line from stderr.
+    writeSync(2, "Error: " + error.message + "\n");
+    process.exit(1);
+  }
+})();
 const closeDatabase = (): void => { if (db.open) db.close(); };
 // Stdio EOF does not call Transport.close(). Close synchronously during normal
 // process exit so SQLite checkpoints first and the database identity guard can
@@ -367,7 +376,7 @@ CHOOSE THE SMALLEST READ
 - search_prior_work: compare earlier bugs and tasks before assigning work. Pass ledger_ids and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
 - search_prior_work includes bug and task notes. search_task_notes=false skips only task notes. For nested task strings repeat with data_mode=values and no cursor. To read a match, pass the excerpt's offset and expected_hash to its reader. Start at 0 for full context and follow next_offset. Read task notes with read_attachment(attachment_id=note_id) and bug notes with read_bug_note(note_id). For fields use read_list_item_field with item_id=record_id or read_bug_field with ledger_id and bug_id=record_id. Recheck current ownership.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
-- Use get_bugs for full records in one ledger. Pass ledger_id and a bug_ids array, even for one bug. Use get_bugs_across_ledgers across ledgers with a references array of {ledger_id, bug_id} and per-address lookup errors. Set check_files=false on either tool to skip current-file access.
+- Use get_bugs for known IDs in one ledger. Pass ledger_id and a bug_ids array, even for one bug. If any ID may have moved or be missing, use get_bugs_across_ledgers with a references array of {ledger_id, bug_id} for per-address lookup errors. Set check_files=false on either tool to skip current-file access.
 - read_bug_field: one stored field, such as field_path=["smallest_safe_fix"], or one note, in chunks. read_bug_fields: up to 32 selections of one bug in one snapshot with per-field errors and a total UTF-8 budget. Neither accesses current files.
 - list_bug_notes: newest bug notes and stable note IDs, with optional text chunks. read_bug_note: continue a chunk or open one known note by ID.
 - Use get_compact_bugs for metadata on known addresses, preserving every input position. Use search_bugs with view="compact" to discover bugs within a strict byte budget. On either tool, fields=["resolution","actionable"] selects the current resolution and whether the bug is actionable. Each record already includes ledger_id, bug_id and revision. Use read_bug_fields for report text.
@@ -955,13 +964,13 @@ server.registerTool("list_bugs", {
 }, (args) => run(() => listBugs(db, args)));
 
 server.registerTool("get_bugs", {
-  description: "Read full records for known bugs in one ledger, deduplicated in request order. Pass bug_ids as an array, even for one bug. Set check_files=false to skip current-file checks and include_excerpts=false to omit stored excerpts. The omitted array in the response lists requested bugs left out to keep the response small; call again with those IDs. Use get_bugs_across_ledgers for mixed ledgers.",
+  description: "Read full records in one ledger. Pass bug_ids as an array, even for one bug. A missing or moved ID fails the batch. Use get_bugs_across_ledgers for mixed ledgers or per-ID errors. Set check_files=false to skip file checks and include_excerpts=false to skip excerpts. Request omitted IDs again.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_ids: z.array(bugId).min(1).max(100).describe("Array of 1-100 server-returned IDs from this ledger. For one bug, pass a one-element array. Repeated references to the same bug return one record."),
     include_history: z.boolean().optional().describe("Default false; include the field-edit audit history."),
     include_excerpts: z.boolean().optional().describe("Default true; false omits stored location excerpts. Does not disable current-file checks."),
-    include_notes: z.boolean().optional().describe("Default true. Pass false to omit appended notes."),
+    include_notes: z.boolean().optional().describe('Default true. False omits notes. For counts alone use get_compact_bugs with fields=["evidence_counts"].'),
     check_files: z.boolean().optional().describe("Default true. False skips all current-file I/O: drift=unavailable, current_file_sha256=null and file_changed=null mean not checked. Stored fields and reported hashes remain."),
     max_chars: z.number().int().min(1000).optional().describe("Minimum 1000; default 40000. Soft budget in serialized UTF-16 units summed across records, excluding wrappers, omitted IDs and transport. The first record may exceed it; re-request omitted tail IDs."),
   }),
@@ -1077,7 +1086,7 @@ server.registerTool("get_bugs_across_ledgers", {
     references: z.array(bugReference).min(1).max(100).describe("1-100 exact qualified addresses. Each resolved bug is returned once within its ledger, so repeated input positions do not map one-to-one to returned records."),
     include_history: z.boolean().optional().describe("Default false; include the field-edit audit history."),
     include_excerpts: z.boolean().optional().describe("Default true; controls stored excerpts independently of file checks."),
-    include_notes: z.boolean().optional().describe("Default true; includes appended notes."),
+    include_notes: z.boolean().optional().describe('Default true. False omits notes. For counts alone use get_compact_bugs with fields=["evidence_counts"].'),
     check_files: z.boolean().optional().describe("Default true. False skips all current-file I/O and returns drift=unavailable, current_file_sha256=null and file_changed=null, meaning not checked."),
     max_chars: z.number().int().min(1000).max(Number.MAX_SAFE_INTEGER).optional().describe("Minimum 1000; default 40000. Shared soft budget in serialized UTF-16 units across bug records only. Excludes errors, omitted references, wrappers and transport. The first valid record may exceed it."),
   }),

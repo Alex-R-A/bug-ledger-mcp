@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
+import { openDb, SCHEMA_VERSION } from "../src/db.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -198,6 +199,22 @@ Database.prototype.prepare = function injectedLedgerLookupFailure(sql, ...args) 
     const fixture = new Database(join(work, "ledger.db"), { readonly: true });
     try { expect(fixture.prepare("SELECT COUNT(*) AS count FROM ledgers").get()).toEqual({ count: 0 }); }
     finally { fixture.close(); }
+  });
+
+  it("puts actionable schema advice first on stderr and keeps a single diagnostic", () => {
+    const env = environment();
+    const db = openDb(env.LEDGER_DB);
+    db.pragma("user_version = " + (SCHEMA_VERSION + 1));
+    db.close();
+    const before = readFileSync(env.LEDGER_DB);
+    const result = spawnSync(process.execPath, [resolve("dist/index.js")], { env, encoding: "utf8", timeout: 10000 });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.trim()).toMatch(/^Error: .*unsupported schema version .*newer schema\.$/);
+    expect(records()).toEqual([expect.objectContaining({
+      stage: "startup", error: expect.objectContaining({ code: "LEDGER_SCHEMA_MISMATCH" }),
+    })]);
+    expect(readFileSync(env.LEDGER_DB)).toEqual(before);
   });
 
   it("records a startup refusal without creating a database", () => {

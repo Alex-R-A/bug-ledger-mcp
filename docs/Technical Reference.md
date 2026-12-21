@@ -458,8 +458,12 @@ notes or attachments. Neither tool accepts evidence counts.
 `get_compact_bugs` accepts 1-100 known bug references across one or more ledgers.
 Split larger inputs into batches of at most 100; keep each batch's ordered
 references and fields unchanged when following its cursor. A larger byte budget
-does not increase that input-count limit. Use `get_bugs_across_ledgers` for full
-report bodies from mixed ledgers.
+does not increase that input-count limit.
+
+`get_bugs` rejects the batch if any ID has moved or is missing. Use
+`get_bugs_across_ledgers` for full records with per-address lookup errors,
+even in one ledger. Both full readers omit notes when `include_notes` is
+false. For counts alone, pass `fields=["evidence_counts"]` to `get_compact_bugs`.
 
 For stored-only bug reads, use `get_bugs` with both `include_excerpts:false` and
 `check_files:false`. `get_bugs_across_ledgers` supports the same flags. Omitting

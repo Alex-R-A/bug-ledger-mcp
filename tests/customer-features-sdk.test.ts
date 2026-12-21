@@ -990,6 +990,16 @@ describe("customer workflow features through the compiled MCP SDK", () => {
       .toMatchObject({ total: 1, ledgers: [{ ledger_id: ledger }] });
   });
 
+  it("distinguishes ledger names from IDs even when the name is unique in a project", async () => {
+    await call("create_ledger", { project_key: "other", repo_path: repo, name: "current" });
+    await failure("ledger_summary", { ledger_id: "current" }, "LEDGER_NOT_FOUND", {
+      field: "ledger_id", retry: "after_refresh", error: expect.stringMatching(/find_ledgers.*name_fragment.*project_key.*repo_path.*ledger_id/),
+    });
+    expect(await call("find_ledgers", { name_fragment: "current" })).toMatchObject({ total: 2 });
+    expect(await call("find_ledgers", { name_fragment: "current", project_key: "customer-sdk" }))
+      .toMatchObject({ ledgers: [{ ledger_id: ledger, repo_path: repo }] });
+  });
+
   it("guides recovery when a bug search includes a missing ledger ID", async () => {
     const missing = "L-0000000000000000";
     for (const view of ["summary", "compact"]) {
@@ -1169,6 +1179,10 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(tool("find_similar_to_draft").description).toContain("list_project_ledgers and pass them to search_bugs");
     expect(tool("get_bugs").description).toContain("check_files=false");
     expect(tool("get_bugs").description).toContain("bug_ids as an array, even for one bug");
+    expect(tool("get_bugs").description).toContain("get_bugs_across_ledgers for mixed ledgers or per-ID errors");
+    for (const name of ["get_bugs", "get_bugs_across_ledgers"]) {
+      expect(input(name).properties!.include_notes.description).toContain('get_compact_bugs with fields=["evidence_counts"]');
+    }
     expect(tool("list_items").description).toContain("include_data=false");
     expect(tool("project_summary").description).toContain("list_project_ledgers");
     expect(input("list_items").properties!.list_id.description).toContain("create_list or list_lists");
