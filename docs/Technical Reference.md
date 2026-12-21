@@ -1473,11 +1473,20 @@ stop all clients and check owner access to the database, its directory and
 any `-wal`, `-shm` and `-journal` files before restarting. Changing only
 the main file can leave the database unusable. Keep all these files together.
 
-If a Node installation was removed, close the clients. Restore Node or correct
-the command field that `doctor` identifies in each settings file. Leave `LEDGER_DB`
-unchanged. Run `doctor` again before switching releases. A rollback keeps
-each client's Node command. You can still run `backup` from a working
-installation if the registered database is accessible.
+If a Node installation was removed, close the clients. With the registered
+server still present, preview `bug-ledger-mcp repair-node --node /path/to/node`.
+Use a trusted absolute path. Add `--client NAME` to limit the repair to one
+client. Only missing absolute commands named `node` in active profiles qualify.
+Repeat with `--apply` to create a verified backup, run the server with the
+replacement on a disposable copy and retain each previous settings file
+before changing its command. The server path and environment stay unchanged.
+Run `doctor --probe` before restarting.
+
+If both Node and the registered release disappeared, restore Node or correct
+the command field that `doctor` identifies in each settings file before a
+rollback. Leave `LEDGER_DB` unchanged. A rollback keeps each client's Node
+command. You can still run `backup` from a working installation if the
+registered database is accessible.
 
 If the registered Ledger release is missing but Node still works, close
 clients and stop writers. Use `rollback --server` with the absolute path to

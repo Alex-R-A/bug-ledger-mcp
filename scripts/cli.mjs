@@ -31,6 +31,9 @@ const usage = `Usage:
       --probe starts the saved server on a temporary database with each configured Node.
   bug-ledger-mcp backup [--deep]
       Create and verify a snapshot in ~/.ledger/backups. --deep checks attachment contents.
+  bug-ledger-mcp repair-node --node /absolute/path/to/node [--client NAME] [--apply]
+      Preview replacing missing Node paths in active profiles. Keep server and database.
+      Close clients before --apply. Use only a trusted Node executable.
   bug-ledger-mcp switch-database --from OLD --database NEW [--server PATH]
       [--copy-sha256 HASH] [--confirm-writers-paused]
       Preview switching all active profiles to an identical copy. For an upgraded copy,
@@ -168,7 +171,7 @@ if (command === undefined) {
 }
 else if (command === "help" || process.argv.slice(2).some(arg => arg === "--help" || arg === "-h")) process.stdout.write(usage);
 else if (command === "setup") await setup(rest).catch(error => fail(error.message));
-else if (["doctor", "backup", "upgrade", "rollback", "switch-database"].includes(command)) {
+else if (["doctor", "backup", "upgrade", "rollback", "switch-database", "repair-node"].includes(command)) {
   process.exitCode = run("install-mcp.mjs", [command, ...rest]);
 }
 else if (["build-native", "--version", "-v", "--commit"].includes(command) && rest.length) fail(`${command} takes no arguments.\n${usage}`);

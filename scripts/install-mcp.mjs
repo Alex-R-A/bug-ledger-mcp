@@ -301,7 +301,10 @@ function savedPaths(item, all, action) {
   if (action === "backup") return { database };
   const { node } = registeredCommand(item);
   const missingNode = gone(node), missingServer = gone(server);
-  if (missingNode || missingServer) {
+  if (action === "repair-node" && missingServer) {
+    stop(item.harness + ": the registered server is missing at " + server + ". Restore it before repair-node. If both paths disappeared, restore Node or manually correct the command identified by doctor before rollback.");
+  }
+  if (action !== "repair-node" && (missingNode || missingServer)) {
     // A release switch keeps each client's Node command. Report all missing
     // runtimes before suggesting a rollback that would require them.
     const missing = all.filter(other => other === item ? missingNode : gone(registeredCommand(other).node));
@@ -313,7 +316,7 @@ function savedPaths(item, all, action) {
         return `${other.harness} uses Node at ${registeredCommand(other).node}, which no longer exists. Check ${field} in ${other.saved.path}.` +
           (typeof db === "string" && isAbsolute(db) ? ` LEDGER_DB: ${db}.` : "");
       });
-      stop(details.join("\n") + "\nClose clients. Restore Node or correct each listed command. Leave LEDGER_DB unchanged and rerun doctor.");
+      stop(details.join("\n") + "\nClose clients. Restore Node or correct each listed command. If the server is still installed, preview bug-ledger-mcp repair-node --node /absolute/path/to/node. Leave LEDGER_DB unchanged and rerun doctor.");
     }
   }
   if (action === "--registered-database" || action === "--setup") {
@@ -556,7 +559,7 @@ function stagedCodex(command, source) {
 
 // Edit the selected settings and the existing-only flag. Refuse layouts we
 // cannot round-trip through the client's own parser without changing anything else.
-function updatedSource(item, server, { database } = {}) {
+function updatedSource(item, server, { database, node: replacement } = {}) {
   const { harness, saved } = item;
   const expected = structuredClone(item.entry);
   const local = harness === "opencode";
@@ -566,7 +569,9 @@ function updatedSource(item, server, { database } = {}) {
   else expected.args[0] = server;
   const changeDb = database !== undefined && database !== expected[envName].LEDGER_DB;
   if (changeDb) expected[envName].LEDGER_DB = database;
-  expected[envName][guardKey] = "1";
+  if (replacement === undefined) expected[envName][guardKey] = "1";
+  else if (local) expected.command[0] = replacement;
+  else expected.command = replacement;
   if (isDeepStrictEqual(expected, item.entry)) return saved.source;
   let source = saved.source;
   if (harness === "codex") {
@@ -575,6 +580,18 @@ function updatedSource(item, server, { database } = {}) {
       if (lines.length !== 1) stop("codex: expected a single standard Ledger setting. No automatic edit is safe.");
       source = source.replace(pattern, change);
     };
+    if (replacement !== undefined) {
+      // Other servers often use the same Node path. Change only the command
+      // in the standard Ledger table, then check the staged Codex transport.
+      const headers = [...source.matchAll(/^[ \t]*\[mcp_servers\.ledger\][ \t]*(?:#.*)?\r?$/gm)];
+      if (headers.length !== 1) stop("codex: cannot isolate the Ledger table.");
+      const start = headers[0].index + headers[0][0].length;
+      const rest = source.slice(start), end = rest.search(/^[ \t]*\[/m);
+      const table = rest.slice(0, end < 0 ? undefined : end);
+      const command = /^([ \t]*command[ \t]*=[ \t]*)(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')(?=[ \t]*(?:#.*)?\r?$)/gm;
+      if ([...table.matchAll(command)].length !== 1) stop("codex: cannot isolate the Ledger command.");
+      source = source.slice(0, start) + table.replace(command, (_, prefix) => prefix + JSON.stringify(replacement)) + rest.slice(table.length);
+    }
     if (original !== server) {
       // Codex can write a TOML literal string when the path contains double quotes.
       const forms = [JSON.stringify(original)];
@@ -587,7 +604,7 @@ function updatedSource(item, server, { database } = {}) {
       replaceLine(/^([ \t]*LEDGER_DB[ \t]*=[ \t]*)(?:"(?:[^"\\\r\n]|\\.)*"|'[^'\r\n]*')(?=[ \t]*(?:#.*)?\r?$)/gm,
         (_, prefix) => prefix + JSON.stringify(database));
     }
-    if (!guarded(item)) {
+    if (replacement === undefined && !guarded(item)) {
       if (own(item.entry.env, guardKey)) {
         replaceLine(/^([ \t]*LEDGER_REQUIRE_EXISTING_DB[ \t]*=[ \t]*)"[^"\r\n]*"/gm, (_, prefix) => prefix + '"1"');
       } else {
@@ -602,9 +619,10 @@ function updatedSource(item, server, { database } = {}) {
     const tree = configTree({ source });
     const get = (...keys) => findNodeAtLocation(tree, [item.namespace, "ledger", ...keys]);
     const edits = [];
+    if (replacement !== undefined) edits.push([local ? get("command", 0) : get("command"), JSON.stringify(replacement)]);
     if (original !== server) edits.push([local ? get("command", 1) : get("args", 0), JSON.stringify(server)]);
     if (changeDb) edits.push([get(envName, "LEDGER_DB"), JSON.stringify(database)]);
-    if (!guarded(item)) {
+    if (replacement === undefined && !guarded(item)) {
       const flag = get(envName, guardKey);
       if (flag) edits.push([flag, '"1"']);
       else edits.push([{ offset: get(envName).offset + 1, length: 0 }, '"' + guardKey + '": "1", ']);
@@ -665,7 +683,7 @@ function updateClients(all, targets, server, options = {}) {
     }
     if (failures.length) {
       stop(error.message + " Recovery was incomplete. " +
-        (options.database ? "Keep writers stopped. Clients may use different databases. " : "Clients may point to different releases. ") +
+        (options.database ? "Keep writers stopped. Clients may use different databases. " : options.node ? "Some Node commands may still be missing. " : "Clients may point to different releases. ") +
         "Inspect retained settings for " +
         failures.map(f => f.client).join(", ") + ". Run doctor before restarting.\n" + failures.map(f => f.message).join("\n"));
     }
@@ -799,7 +817,7 @@ function describeRelease(server, info) {
   } catch (error) { return { error, label: path + " (build unknown)" }; }
 }
 
-async function probeRelease(registered, target, info, schema, file) {
+async function probeRelease(registered, target, info, schema, file, replacement) {
   const trial = mkdtempSync(join(file ? dirname(file) : tmpdir(), "ledger-probe-"));
   try {
     const path = join(trial, "test.db");
@@ -808,7 +826,7 @@ async function probeRelease(registered, target, info, schema, file) {
       const { openDb } = await import("../dist/db.js");
       openDb(path).close();
     }
-    for (const node of new Set(registered.map(item => registeredCommand(item).node))) {
+    for (const node of new Set(registered.map(item => replacement ?? registeredCommand(item).node))) {
       if (basename(node) !== "node") stop("Cannot validate a custom launcher. No clients changed.");
       const probe = spawnSync(node, [join(here, "mcp-call.mjs"), "server_info", "{}", "--probe-server", target], {
         encoding: "utf8", timeout: 30000, env: { ...process.env, LEDGER_DB: path, [guardKey]: "1" },
@@ -824,7 +842,52 @@ async function probeRelease(registered, target, info, schema, file) {
   } finally { rmSync(trial, { recursive: true, force: true }); }
 }
 
+async function repairNode(args, all, registered, shared) {
+  let node, client, apply = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--node" && !node && isAbsolute(args[i + 1] ?? "")) node = args[++i];
+    else if (args[i] === "--client" && !client && harnesses.includes(args[i + 1])) client = args[++i];
+    else if (args[i] === "--apply" && !apply) apply = true;
+    else stop("Expected repair-node --node /absolute/path/to/node [--client NAME] [--apply].");
+  }
+  if (!node || basename(node) !== "node") stop("Supply --node /absolute/path/to/node for a trusted Node executable.");
+  const executable = existingFile(node, "--node");
+  try { accessSync(node, constants.X_OK); } catch { stop("--node must be executable."); }
+  const targets = registered.filter(item => {
+    const saved = registeredCommand(item).node;
+    return (!client || item.harness === client) && gone(saved) && basename(saved) === "node";
+  });
+  if (!targets.length) stop("No matching missing absolute Node command. Working paths and custom launchers are unchanged.");
+  const { database, server } = shared, info = build(server);
+  for (const item of targets) {
+    console.log(item.harness + " in " + item.saved.path + ": replace " + registeredCommand(item).node + " with " + node);
+  }
+  console.log("Keep server " + server + " and database " + database + ".");
+  updateClients(all, targets, undefined, { node, preview: true });
+  if (!apply) {
+    console.log("Preview only. Close clients and repeat with --apply to back up, probe the replacement and update settings.");
+    return;
+  }
+  const nodeStat = statSync(node, { bigint: true }), serverStat = statSync(server, { bigint: true });
+  const original = statSync(database, { bigint: true });
+  const { file, schema } = await verifyLedger(database, true);
+  await probeRelease(targets, server, info, schema, file, node);
+  const checkPaths = () => {
+    const current = statSync(database, { bigint: true });
+    if (current.dev !== original.dev || current.ino !== original.ino ||
+        realpathSync.native(node) !== executable || !sameMetadata(nodeStat, statSync(node, { bigint: true })) ||
+        !sameMetadata(serverStat, statSync(server, { bigint: true })) ||
+        targets.some(item => !gone(registeredCommand(item).node) || realpathSync.native(registeredCommand(item).server) !== server ||
+          realpathSync.native(savedEnvironment(item).LEDGER_DB) !== database)) {
+      stop("A registered path or executable changed during verification. Keep clients stopped and rerun doctor.");
+    }
+  };
+  const changed = updateClients(all, targets, undefined, { node, checkPaths });
+  console.log("Repaired " + changed + " Node commands. Run doctor --probe before restarting clients.");
+}
+
 async function maintenance(action, args, all, registered, shared) {
+  if (action === "repair-node") return repairNode(args, all, registered, shared);
   let probe = false, running;
   if (action === "doctor") {
     for (let i = 0; i < args.length; i++) {
@@ -1004,7 +1067,7 @@ async function main() {
   // Used by "bug-ledger-mcp setup" to default to the database other clients already share.
   const action = process.argv[2];
   const query = action === "--registered-database";
-  const manage = ["doctor", "backup", "upgrade", "rollback", "switch-database"].includes(action);
+  const manage = ["doctor", "backup", "upgrade", "rollback", "switch-database", "repair-node"].includes(action);
   const request = manage ? {} : requestFrom(process.argv.slice(query || action === "--setup" ? 3 : 2));
   if (Number(process.versions.node.split(".")[0]) < 22 || Number(process.versions.napi) < 10) stop("Node.js 22.14 or newer is required (23.6 or newer on Node 23).");
   const all = await inventory();

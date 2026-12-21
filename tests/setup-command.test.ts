@@ -1108,6 +1108,49 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(refused(run(["setup", "claude", "--database", old]))).toMatch(/could not open the database.*No client was changed/s); expect(existsSync(join(home, ".claude.json"))).toBe(false);
   });
 
+  it("previews and repairs only missing Node commands, preserving the registration and unrelated settings", () => {
+    ok(run(["setup", "claude"]));
+    ok(run(["setup", "opencode"]));
+    const paths = [join(home, ".claude.json"), join(home, ".config/opencode/opencode.jsonc")];
+    const missing = join(home, "removed", "node"), replacement = join(home, "new runtime", "node");
+    mkdirSync(dirname(replacement)); symlinkSync(node, replacement);
+    const files = () => paths.map(path => readFileSync(path, "utf8"));
+    const original = files();
+    const saved = original.map((source, i) => (i ? "// shared " + missing + "\n" : "") + source.replace(node, missing));
+    paths.forEach((path, i) => writeFileSync(path, saved[i]));
+    const args = ["repair-node", "--node", replacement];
+    expect(refused(run(["doctor"]))).toContain("repair-node");
+    const preview = ok(run(args));
+    for (const expected of ["Preview only", ...paths, missing, replacement, defaultDatabase()]) expect(preview).toContain(expected);
+    expect(files()).toEqual(saved);
+    expect(existsSync(join(home, ".ledger/backups"))).toBe(false);
+    const result = ok(run([...args, "--client", "claude", "--apply"]));
+    expect(result).toContain("Verified Ledger backup");
+    expect(result).toContain("claude: previous settings retained at");
+    expect(files()).toEqual([original[0].replace(node, replacement), saved[1]]);
+    expect(refused(run([...args, "--client", "claude", "--apply"]))).toContain("No matching missing");
+    ok(run(["repair-node", "--node", node, "--apply"]));
+    expect(files()).toEqual([original[0].replace(node, replacement), "// shared " + missing + "\n" + original[1]]);
+    ok(run(["doctor", "--probe"]));
+  });
+
+  it("rejects unverified Node repairs before changing any client settings", () => {
+    ok(run(["setup", "claude"]));
+    const file = join(home, ".claude.json"), missing = join(home, "gone", "node");
+    const entry = claude(); entry.command = missing;
+    delete entry.env.LEDGER_REQUIRE_EXISTING_DB;
+    const original = JSON.stringify({ mcpServers: { ledger: entry, other: { command: missing } } });
+    writeFileSync(file, original);
+    const broken = join(home, "node"); writeFileSync(broken, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    for (const options of [[], ["--node", "node"], ["--node", node, "--node", node], ["--node", node, "--client", "unknown"], ["--node", node, "--apply", "--apply"]]) {
+      refused(run(["repair-node", ...options]));
+    }
+    expect(refused(run(["repair-node", "--node", broken, "--apply"]))).toContain("failed to open the backup copy");
+    expect(readFileSync(file, "utf8")).toBe(original);
+    ok(run(["repair-node", "--node", node, "--apply"]));
+    expect(readFileSync(file, "utf8")).toBe(original.replace(missing, node));
+  });
+
   it("explains how to register again after the registered Node or Ledger was removed", () => {
     const oldNode = join(home, "old-node", "bin", "node"); mkdirSync(dirname(oldNode), { recursive: true }); copyFileSync(node, oldNode);
     const env = process.platform === "darwin" ? { DYLD_LIBRARY_PATH: join(dirname(node), "..", "lib") } : {}; ok(run(["setup", "claude"], { with: oldNode, env })); expect(claude().command).toBe(oldNode);
