@@ -1633,7 +1633,9 @@ export function openDb(
       guard = acquireDatabaseGuard(dbPath);
       inspectExisting(dbPath, allowInitialization);
     } else {
-      if (!allowInitialization) throw new Error(`Ledger database does not exist at "${dbPath}".`);
+      if (!allowInitialization) {
+        throw Object.assign(new Error(`Ledger database does not exist at "${dbPath}".`), { code: "LEDGER_DATABASE_MISSING" });
+      }
       const sidecar = existingSidecar(dbPath);
       if (sidecar !== undefined) {
         // The main file may have appeared since the preceding existence check.

@@ -231,6 +231,18 @@ Database.prototype.prepare = function injectedLedgerLookupFailure(sql, ...args) 
     expect(readFileSync(env.LEDGER_DB)).toEqual(before);
   });
 
+  it("names the missing required database and recovery steps without creating another file", () => {
+    const env = { ...environment(), LEDGER_REQUIRE_EXISTING_DB: "1" };
+    const result = spawnSync(process.execPath, [resolve("dist/index.js")], { env, encoding: "utf8", timeout: 10000 });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.trim()).toMatch(/^Error: Ledger database does not exist at .*ledger\.db.*doctor.*backups.*$/);
+    expect(records()).toEqual([expect.objectContaining({
+      event: "startup_refused", stage: "startup", error: expect.objectContaining({ code: "LEDGER_DATABASE_MISSING" }),
+    })]);
+    expect(readdirSync(work)).not.toContain("ledger.db");
+  });
+
   it("puts actionable schema advice first on stderr and keeps a single diagnostic", () => {
     const env = environment();
     const db = openDb(env.LEDGER_DB);

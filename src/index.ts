@@ -78,11 +78,15 @@ const READ_ONLY_ADVICE = "The database is read-only (SQLITE_READONLY). If writes
 const db = (() => {
   try { return openDb(DB_PATH, DB_OPTIONS); }
   catch (error) {
-    if (!(error instanceof Error) || !("code" in error)
-      || (error.code !== "LEDGER_SCHEMA_MISMATCH" && error.code !== "SQLITE_READONLY")) throw error;
+    if (!(error instanceof Error) || !("code" in error)) throw error;
+    let message = error.message;
+    if (error.code === "SQLITE_READONLY") message = READ_ONLY_ADVICE;
+    else if (error.code === "LEDGER_DATABASE_MISSING") {
+      message += " Do not create a replacement here. Check LEDGER_DB and run bug-ledger-mcp doctor for registered clients. Look for earlier snapshots in ~/.ledger/backups/.";
+    } else if (error.code !== "LEDGER_SCHEMA_MISMATCH") throw error;
     diagnostics.record({ event: "startup_refused", stage: "startup", error });
     // Setup and release probes read the first Error line from stderr.
-    writeSync(2, "Error: " + (error.code === "SQLITE_READONLY" ? READ_ONLY_ADVICE : error.message) + "\n");
+    writeSync(2, "Error: " + message + "\n");
     process.exit(1);
   }
 })();
@@ -93,7 +97,9 @@ const closeDatabase = (): void => { if (db.open) db.close(); };
 // the marker for recovery under the original path.
 process.once("exit", closeDatabase);
 installParameterHints();
-const server = new McpServer({ name: "ledger", version: BUILD.version });
+const server = new McpServer({ name: "ledger", version: BUILD.version }, {
+  instructions: 'For the short guide call how_to_use_this_mcp(section="index"). Before create_ledger, call find_ledgers and check repo_path. If a checkout moved, search by name_fragment or project_key without dir. Where supported, use a fresh request_id per write. After a lost reply with request_id, repeat the exact original call with all IDs and arguments unchanged. Without request_id check current state first. On REVISION_CONFLICT reread and reassess.',
+});
 server.server.onclose = closeDatabase;
 server.server.oninitialized = () => {
   const client = server.server.getClientVersion();
@@ -399,6 +405,7 @@ CHOOSE THE SMALLEST READ
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
+- After a checkout move, call find_ledgers with project_key or name_fragment and omit dir. Check repo_path before creating another audit. To read saved reports offline, use get_bugs(check_files=false). New locations require access to the recorded checkout even with metadata_only=true.
 - Reuse a ledger when it already exists. project_key groups related repositories; create_ledger names must be unique within that project and repository. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.
 - bug_prefix identifies the audit, not a bug category: REVIEW-OCT25, not an API-only or GUI-only restriction. A ledger can hold every bug type; use tags for topics. Omission generates AUDIT-... .
 - Copy complete server-returned ledger, bug, list and item IDs. New bugs use B-<prefix>-<number>; legacy B-001-style IDs remain ledger-scoped. Do not invent or shorten IDs, predict the next bug number, or reuse a bug number with another ledger_id.

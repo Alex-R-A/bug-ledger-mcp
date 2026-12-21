@@ -951,6 +951,13 @@ describe("customer workflow features through the compiled MCP SDK", () => {
   });
 
   it("provides a small guide index, exact sections and compatible default output", async () => {
+    const instructions = client!.getInstructions();
+    expect(instructions).toContain('how_to_use_this_mcp(section="index")');
+    expect(instructions).toMatch(/find_ledgers.*name_fragment.*without dir/);
+    expect(instructions).toMatch(/request_id.*original call.*unchanged/);
+    expect(instructions).toContain("Without request_id check current state first");
+    const identity = await call<{ guide: string }>("how_to_use_this_mcp", { section: "identity" });
+    expect(identity.guide).toMatch(/repo_path.*metadata_only/);
     const full = await call<{ guide: string }>("how_to_use_this_mcp", {});
     const { guide: index } = await call<{ guide: string }>("how_to_use_this_mcp", { section: "index" });
     const keys = index.split("\n").map(line => line.split(": ")[0]);

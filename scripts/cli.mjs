@@ -147,7 +147,7 @@ async function setup(args) {
     if (before && (before.dev !== after.dev || before.ino !== after.ino)) fail("Database replaced during setup. No client was changed.");
   }
   const status = run("install-mcp.mjs", ["--setup", client, "--server", server, "--database", database]);
-  if (status === 0) process.stdout.write(`Restart ${client}, then check the database and build with server_info. Ask how_to_use_this_mcp for guidance.\n`);
+  if (status === 0) process.stdout.write(`Restart ${client}, then check the database and build with server_info. For the short guide, call how_to_use_this_mcp(section="index").\n`);
   else if (!existing) process.stderr.write(`The database was initialized at ${JSON.stringify(database)}. Inspect the client settings, then reuse this path with --database when retrying setup.\n`);
   process.exit(status);
 }
