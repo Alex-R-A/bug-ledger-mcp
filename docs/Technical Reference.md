@@ -1022,7 +1022,12 @@ system headers. Use `xcode-select --install` on macOS, `build-essential` on
 Debian or Ubuntu, or `apk add build-base linux-headers` on Alpine. If
 `node_api.h` is missing, install matching Node development headers or set
 `NODE_INCLUDE_DIR` to the directory containing it. Local builds take
-precedence over the bundled helpers.
+precedence over the bundled helpers, even if a local helper fails to load.
+Reinstalling or replacing the package can discard local builds. If you
+depend on them, run `build-native` again with that installation's CLI.
+If setup fails after a database file appears, keep it and its SQLite
+sidecars. Check the path, repair the helper if indicated and retry setup
+with the same database.
 
 Setup stops if either helper is missing. It reuses the database and
 requires the same server path as other registered clients. On first setup it uses
@@ -1032,6 +1037,12 @@ symlinks before `..`. Supply a filename without a trailing slash. In a shell,
 use `"$HOME/work.db"` if you need quotes around a path in your home directory.
 Setup saves an absolute path. An explicit selection must match the database
 already shared by registered clients.
+
+Before removing the last registration, save the `database` path from
+`doctor`. For a custom database, pass that verified path with `--database`
+on the first setup after reinstalling. Otherwise setup can open or create
+the default database and leave your earlier work out of view.
+
 Before creating a database, setup checks the settings location and stages
 the proposed JSON or JSONC edit in memory. Give OpenCode an object such as
 `{}` if its settings file is empty or contains only comments. Setup rejects
@@ -1509,8 +1520,11 @@ Releases ship prebuilt helpers. `npm run prebuilds` builds them on an Apple
 Silicon Mac with Docker running: both macOS architectures locally, Linux arm64
 and x64 in `node:22-bullseye` containers (glibc 2.31, with the database file
 helper linked statically), and the SQLite module for older Linux in UBI 8
-(`scripts/build-sqlite.sh`). It must be repeated after every `better-sqlite3`
-update. The build writes `prebuilds/SHA256SUMS`. Keep `prebuilds/` out of Git.
+(`scripts/build-sqlite.sh`). Rebuild after updating `better-sqlite3`, either
+C source, `scripts/build-native.mjs`, `scripts/build-prebuilds.mjs` or
+`scripts/build-sqlite.sh`. The build records the source and script checksums
+as comments in `prebuilds/SHA256SUMS`. Packing refuses older manifests or
+changed inputs. Keep `prebuilds/` out of Git.
 
 The helper build shares the checkout's build lock. It stages the entire set
 and computes checksums before replacing `prebuilds/`. Each successful

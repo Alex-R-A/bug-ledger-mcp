@@ -15,9 +15,9 @@ const usage = `Usage:
   bug-ledger-mcp                      Run the MCP server over stdio.
   bug-ledger-mcp --version            Print the installed version.
   bug-ledger-mcp --commit             Print this installation's build commit.
-  bug-ledger-mcp build-native         Compile the native helpers from the included C source on
-                                      this machine; they are then used instead of the prebuilt
-                                      ones. Needs a C compiler.
+  bug-ledger-mcp build-native         Compile local helpers with a C compiler and Node headers.
+                                      They override this installation's prebuilt helpers.
+                                      Repeat after replacing the package if you rely on them.
   bug-ledger-mcp setup <client> [--database PATH]
       Register this server with <client>: ${clients.join(", ")}.
       The first setup uses --database, LEDGER_DB or the default under ~/.ledger.
@@ -129,11 +129,15 @@ async function setup(args) {
     if (existing) env.LEDGER_REQUIRE_EXISTING_DB = "1";
     const started = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });
     if (started.error) fail("Ledger startup check failed. No client was changed. " + started.error.message);
-    if (started.status !== 0 || !existsSync(database)) {
+    const present = existsSync(database);
+    if (started.status !== 0 || !present) {
       const glibc = process.report?.getReport().header.glibcVersionRuntime;
+      const problem = !existing && present
+        ? `startup failed but a file now exists at ${database}. Keep it and its SQLite sidecars. Check the path before retrying.`
+        : `could not ${existing ? "open" : "create"} the database at ${database}.`;
       fail(started.stderr.includes("version `GLIBC_")
         ? `the bundled SQLite module needs glibc 2.28 or newer, as in Debian 10, Ubuntu 20.04 or RHEL 8. This system has glibc ${glibc ?? "of an unknown version"}.`
-        : `could not ${existing ? "open" : "create"} the database at ${database}. No client was changed.\n${/^\w*Error: (.+)$/m.exec(started.stderr)?.[1] ?? started.stderr}`);
+        : `${problem} No client was changed.\n${/^\w*Error: (.+)$/m.exec(started.stderr)?.[1] ?? started.stderr}`);
     }
     let actual;
     try { actual = JSON.parse(started.stdout); }

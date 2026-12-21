@@ -1401,10 +1401,11 @@ function runDatabaseFileHelper(args: string[]): Buffer {
     timeout: 5000,
     maxBuffer: 4096,
   });
-  if (result.error) {
-    throw new Error("The native database file helper is missing, incompatible, or did not finish. If missing, run bug-ledger-mcp build-native using the full path to the affected release's CLI, or npm run build in a source checkout.", { cause: result.error });
-  }
-  if (result.signal !== null || result.status !== 0) {
+  if (result.error || result.signal !== null || result.status !== 0) {
+    const repair = `Check ${JSON.stringify(helper)}. Run bug-ledger-mcp build-native using the full path to the affected release's CLI, or npm run build in a source checkout.`;
+    if (result.error) {
+      throw new Error(`The native database file helper is missing, incompatible, or did not finish. ${repair}`, { cause: result.error });
+    }
     const detail = result.stderr?.toString("utf8").trim() ?? "";
     const parsed = /^([A-Z_]+):([0-9]+):([0-9]+)$/.exec(detail);
     if (parsed) {
@@ -1412,7 +1413,7 @@ function runDatabaseFileHelper(args: string[]): Buffer {
       throw new DatabaseFileHelperError(kind, Number(index), Number(errno),
         `Native database file helper failed: ${detail}.`);
     }
-    throw new Error(`Native database file helper failed${result.signal ? ` with signal ${result.signal}` : ` with status ${result.status}`}.`);
+    throw new Error(`Native database file helper failed${result.signal ? ` with signal ${result.signal}` : ` with status ${result.status}`}. ${repair}`);
   }
   if ((result.stderr?.length ?? 0) !== 0) {
     throw new Error("Native database file helper returned unexpected diagnostic output.");

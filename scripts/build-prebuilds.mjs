@@ -28,8 +28,13 @@ const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
 const artifacts = platforms.flatMap(dir =>
   ["db-file-helper", "native-capture.node", ...(dir.startsWith("linux-") ? ["better_sqlite3.node", "better-sqlite3.version"] : [])]
     .map(file => `${dir}/${file}`));
-function checksums(directory) {
-  return artifacts.map(file => `${createHash("sha256").update(readFileSync(join(directory, file))).digest("hex")}  ${file}`);
+function checksums(directory, files, prefix = "") {
+  return files.map(file => `${prefix}${createHash("sha256").update(readFileSync(join(directory, file))).digest("hex")}  ${file}\n`).join("");
+}
+// Comments let shasum -c verify just the shipped binaries in prebuilds/.
+function inputChecksums() {
+  return checksums(root, ["native/capture.c", "native/db_file_helper.c", "scripts/build-native.mjs",
+    "scripts/build-prebuilds.mjs", "scripts/build-sqlite.sh"], "# ");
 }
 function checkContents(directory) {
   if (!lstatSync(directory).isDirectory()) throw new Error(`${directory} must be a real directory.`);
@@ -46,8 +51,13 @@ if (process.argv[2] === "--check") {
   catch (error) { console.error(`build-prebuilds: ${error.message}`); process.exit(1); }
   let expected;
   try { expected = readFileSync(join(out, "SHA256SUMS"), "utf8"); } catch { expected = ""; }
+  const inputs = inputChecksums();
+  if (expected && !expected.startsWith(inputs)) {
+    process.stderr.write("build-prebuilds: missing or stale native source or build script checksums. Run npm run prebuilds before packing.\n");
+    process.exit(1);
+  }
   let actual;
-  try { actual = `${checksums(out).join("\n")}\n`; } catch { actual = undefined; }
+  try { actual = inputs + checksums(out, artifacts); } catch { actual = undefined; }
   if (actual === undefined || actual !== expected) {
     process.stderr.write("build-prebuilds: prebuilds/ is missing a platform or does not match SHA256SUMS; run npm run prebuilds before packing.\n");
     process.exit(1);
@@ -89,6 +99,7 @@ if (process.platform !== "darwin" || process.arch !== "arm64") {
   process.exit(1);
 }
 function compile(output) {
+  const inputs = inputChecksums();
   const strict = { ...process.env, LEDGER_NATIVE_STRICT: "1" };
   for (const [dir, arch] of [["darwin-arm64", "arm64"], ["darwin-x64", "x86_64"]]) {
     mkdirSync(join(output, dir), { recursive: true });
@@ -110,7 +121,8 @@ function compile(output) {
     writeFileSync(join(output, dir, "better-sqlite3.version"), `${sqliteVersion}\n`);
   }
   checkContents(output);
-  const sums = checksums(output).join("\n") + "\n";
+  if (inputs !== inputChecksums()) throw new Error("Native build inputs changed during compilation. Run npm run prebuilds again.");
+  const sums = inputs + checksums(output, artifacts);
   writeFileSync(join(output, "SHA256SUMS"), sums);
   return sums;
 }

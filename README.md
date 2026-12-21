@@ -112,7 +112,10 @@ guide, open `docs/Technical Reference.md` inside `$(npm root -g)/bug-ledger-mcp`
 
 ## Uninstall
 
-Run `doctor` from the registered release before disconnecting clients.
+Run `doctor` from the registered release and save the database path before
+disconnecting clients. To reconnect a custom database later, verify the
+file still exists and pass its path with `--database` on the first setup.
+
 If the database is inside the installation, stop writers and use `backup`
 to save a verified copy outside it before removing anything.
 Close the clients. Run only the removal commands for clients you set up,

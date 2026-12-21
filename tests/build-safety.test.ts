@@ -10,11 +10,14 @@ let work = "";
 afterEach(() => { if (work) rmSync(work, { recursive: true, force: true }); });
 
 describe("build publication and source identity", () => {
+  const inputs = ["native/capture.c", "native/db_file_helper.c", "scripts/build-native.mjs",
+    "scripts/build-prebuilds.mjs", "scripts/build-sqlite.sh"];
+
   it("preserves previous prebuilds on compile, checksum and publication failures", () => {
     work = mkdtempSync(join(tmpdir(), "ledger-prebuilds-"));
     const out = join(work, "prebuilds"), area = join(work, ".ledger-build");
-    for (const path of ["prebuilds/darwin-arm64", "scripts", "node_modules/better-sqlite3"]) mkdirSync(join(work, path), { recursive: true });
-    copyFileSync("scripts/build-prebuilds.mjs", join(work, "scripts/build-prebuilds.mjs"));
+    for (const path of ["prebuilds/darwin-arm64", "scripts", "native", "node_modules/better-sqlite3"]) mkdirSync(join(work, path), { recursive: true });
+    for (const file of inputs) copyFileSync(file, join(work, file));
     writeFileSync(join(work, "node_modules/better-sqlite3/package.json"), '{"version":"1.2.3"}');
     const helper = "darwin-arm64/db-file-helper";
     writeFileSync(join(out, helper), "previous");
@@ -30,6 +33,7 @@ describe("build publication and source identity", () => {
       const fail = process.env.FAULT;
       child.spawnSync = (command, args) => {
         if (fail === "compile") return { status: 17 };
+        if (fail === "changed") fs.appendFileSync("native/capture.c", " ");
         const directory = command === "docker" ? args.find(arg => arg.endsWith(":/out"))?.slice(0, -5)
           : dirname(args[args.indexOf("--output") + 1]);
         if (directory && args.includes("/build.sh")) {
@@ -58,7 +62,8 @@ describe("build publication and source identity", () => {
     expect(build().stderr).toContain("EEXIST");
     expect(existsSync(join(area, "lock"))).toBe(true);
     rmSync(join(area, "lock"), { recursive: true });
-    for (const [fault, message] of [["compile", "failed: 17"], ["missing", "better_sqlite3.node"], ["publish", "publication failed"]]) {
+    for (const [fault, message] of [["compile", "failed: 17"], ["missing", "better_sqlite3.node"],
+      ["changed", "inputs changed during compilation"], ["publish", "publication failed"]]) {
       const result = build(fault);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(message);
@@ -69,8 +74,12 @@ describe("build publication and source identity", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(join(out, helper), "utf8")).toBe("new");
     const manifest = readFileSync(join(out, "SHA256SUMS"), "utf8").trim().split("\n");
-    expect(manifest).toHaveLength(12);
-    for (const line of manifest) {
+    expect(manifest).toHaveLength(12 + inputs.length);
+    for (const file of inputs) {
+      const hash = createHash("sha256").update(readFileSync(join(work, file))).digest("hex");
+      expect(manifest).toContain(`# ${hash}  ${file}`);
+    }
+    for (const line of manifest.slice(inputs.length)) {
       const [hash, file] = line.split("  ");
       expect(createHash("sha256").update(readFileSync(join(out, file))).digest("hex")).toBe(hash);
     }
@@ -82,7 +91,7 @@ describe("build publication and source identity", () => {
     work = mkdtempSync(join(tmpdir(), "ledger-pack-json-"));
     const dep = join(work, "node_modules/better-sqlite3");
     for (const path of ["dist", "scripts", "docs", "native", "node_modules/better-sqlite3"]) mkdirSync(join(work, path), { recursive: true });
-    copyFileSync("scripts/build-prebuilds.mjs", join(work, "scripts/build-prebuilds.mjs"));
+    for (const file of inputs) copyFileSync(file, join(work, file));
     const { prepack } = JSON.parse(readFileSync("package.json", "utf8")).scripts;
     writeFileSync(join(work, "package.json"), JSON.stringify({
       name: "fixture", version: "1.0.0", files: ["dist"], dependencies: { "better-sqlite3": "1.0.0" },
@@ -91,7 +100,7 @@ describe("build publication and source identity", () => {
     writeFileSync(join(dep, "package.json"), JSON.stringify({ name: "better-sqlite3", version: "1.0.0" }));
     writeFileSync(join(work, "README.md"), "fixture");
     writeFileSync(join(work, "dist/build-info.json"), JSON.stringify({ commit: "fixture" }));
-    const sums = [];
+    const sums = inputs.map(file => `# ${createHash("sha256").update(readFileSync(file)).digest("hex")}  ${file}`);
     for (const platform of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
       const dir = join(work, "prebuilds", platform);
       mkdirSync(dir, { recursive: true });
@@ -109,6 +118,12 @@ describe("build publication and source identity", () => {
     const clean = check();
     expect(clean.status, clean.stderr).toBe(0);
     expect(JSON.parse(clean.stdout)).toMatchObject([{ name: "fixture" }]);
+    const source = "native/db_file_helper.c";
+    writeFileSync(join(work, source), "changed after prebuild");
+    const stale = check();
+    expect(stale.status).toBe(1);
+    expect(stale.stderr + stale.stdout).toContain("npm run prebuilds before packing");
+    copyFileSync(source, join(work, source));
     const leftover = "prebuilds/darwin-arm64/retired-file.txt";
     writeFileSync(join(work, leftover), "preserve me");
     const extra = check();

@@ -244,12 +244,31 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     writeFileSync(helper, "incompatible fixture");
     const error = refused(run(args));
     expect(error).toContain("database locks");
+    expect(error).toContain(helper);
     expect(error).toContain("build-native using the full path");
+    expect(error).not.toContain("a file now exists");
     expect(existsSync(path)).toBe(false);
     expect(existsSync(join(home, ".claude.json"))).toBe(false);
     copyFileSync(resolve("dist/native-capture.node"), helper);
     ok(run(args));
     expect(JSON.parse(ok(run(["doctor"]))).database).toBe(path);
+  });
+
+  it("reports the retained database and failed helper so first setup can retry the same path", () => {
+    const helper = join(pkg, "dist/db-file-helper"), path = join(home, "retry.db");
+    const args = ["setup", "claude", "--database", path];
+    writeFileSync(helper, "#!/bin/sh\nexit 13\n");
+    const error = refused(run(args));
+    expect(error).toContain("a file now exists at " + path);
+    expect(error).toContain("status 13");
+    expect(error).toContain(helper);
+    expect(error).toContain("build-native");
+    expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    const before = statSync(path, { bigint: true });
+    copyFileSync(resolve("dist/db-file-helper"), helper);
+    ok(run(args));
+    expect(claude().env.LEDGER_DB).toBe(path);
+    expect(statSync(path, { bigint: true }).ino).toBe(before.ino);
   });
 
   it.each(process.getuid?.() === 0 ? [0o755] : [0o755, 0o500])("can retry first setup after fixing guard directory mode %i", mode => {
