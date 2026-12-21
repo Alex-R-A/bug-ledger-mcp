@@ -384,7 +384,7 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
     const storedFault = (field: string): never => { throw new LedgerError("Invalid stored attachment metadata.", {
       code: "INVALID_STORED_DATA", field,
     }); };
-    const start = decodeCompactCursor(args.cursor, "search_attachments", scope, Number.MAX_SAFE_INTEGER);
+    const start = decodeCompactCursor(args.cursor, "search_attachments", scope);
     const pageIds: string[] = [];
     const hash = createHash("sha256");
     let total = 0;
@@ -397,10 +397,7 @@ export function searchAttachments(db: Db, args: SearchAttachmentsArgs) {
       total++;
     }
     const fingerprint = hash.digest("hex");
-    decodeCompactCursor(args.cursor, "search_attachments", scope, Number.MAX_SAFE_INTEGER, fingerprint);
-    if (args.cursor !== undefined && (start < 1 || start >= total)) throw new LedgerError("The cursor position is outside this attachment search.", {
-      code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
-    });
+    decodeCompactCursor(args.cursor, "search_attachments", scope, total, fingerprint);
     // The required fingerprint scan retains only page IDs. All packing passes
     // reread that bounded window instead of traversing the campaign again.
     const malformedIds = pageIds.some(id => typeof id !== "string" || !id);

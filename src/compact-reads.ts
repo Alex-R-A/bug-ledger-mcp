@@ -62,7 +62,7 @@ export function encodeCompactCursor(tool: string, scope: string, next: number, f
   return encodeBoundedCursor({ version: 1, tool, scope, next, ...(fingerprint === undefined ? {} : { fingerprint }) }, 512);
 }
 
-export function decodeCompactCursor(cursor: string | undefined, tool: string, scope: string, maximum: number, fingerprint?: string): number {
+export function decodeCompactCursor(cursor: string | undefined, tool: string, scope: string, total?: number, fingerprint?: string): number {
   if (cursor === undefined) return 0;
   let parsed: { version?: unknown; tool?: unknown; scope?: unknown; next?: unknown; fingerprint?: unknown };
   try {
@@ -86,8 +86,12 @@ export function decodeCompactCursor(cursor: string | undefined, tool: string, sc
       throw new LedgerError("The matching compact records changed.", { code: "CURSOR_STALE", field: "cursor", retry: "after_refresh" });
     }
   }
-  if ((parsed.next as number) > maximum) {
-    throw new LedgerError("Invalid compact continuation position.", { code: "INVALID_CURSOR", field: "cursor" });
+  // Membership readers only know the total after scanning. A changed
+  // fingerprint takes precedence if a valid position has disappeared.
+  if (total !== undefined && (parsed.next === 0 || (parsed.next as number) >= total)) {
+    throw new LedgerError("Invalid compact continuation position. Restart without a cursor.", {
+      code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh",
+    });
   }
   return parsed.next as number;
 }
@@ -228,7 +232,6 @@ export function getCompactBugs(db: Db, args: CompactBugsArgs): CompactBugPage {
     if (compactJsonBytes(result) > maxBytes) tooSmall();
     return result;
   };
-  if (start === references.length) return finish([], start);
   const terminalOnly = !fits([{ kind: "truncated", input_index: start }], start + 1);
   if (terminalOnly && !fits(references.slice(start).map((_, index) => ({ kind: "truncated", input_index: start + index })), references.length)) tooSmall();
   return db.transaction(() => {

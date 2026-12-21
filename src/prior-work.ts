@@ -258,7 +258,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   const single = query.terms.length === 1 && !/[\r\n]/.test(query.terms[0]) ? textMatcher(query.terms[0], whole_word) : undefined;
   const max_bytes = compactMaxBytes(args.max_bytes);
   const scope = compactScope([1, ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word, search_task_notes]);
-  const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
+  const start = decodeCompactCursor(args.cursor, tool, scope);
   const ledgers = new Map<string, ReturnType<typeof getLedger>>();
   const missing: string[] = [];
   for (const id of ledger_ids) {
@@ -469,7 +469,6 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   }
   const fingerprint = () => evidence.copy().digest("hex");
   decodeCompactCursor(args.cursor, tool, scope, total, fingerprint());
-  if (args.cursor && (start === 0 || start === total)) fail("Invalid continuation position.", "cursor", "INVALID_CURSOR");
 
   const termCounts = query.terms.map(() => 0), questionCounts = query.questions.map(() => 0);
   let text_hits = 0, data_hits = 0, data_only = 0, together = 0, scattered = 0;

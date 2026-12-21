@@ -322,7 +322,7 @@ export function listBugNotes(db: Db, args: ListBugNotesArgs) {
     if (!bug) throw bugNotFoundError(args.ledger_id, args.bug_id);
     const identity = { ledger_id: args.ledger_id, bug_id: bug.public_id ?? formatBugId(seq) };
     const tool = "list_bug_notes", scope = compactScope(bug.uid);
-    const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
+    const start = decodeCompactCursor(args.cursor, tool, scope);
     const ids: string[] = [], hash = createHash("sha256");
     let total = 0;
     for (const row of db.prepare(`SELECT note_id FROM bug_notes WHERE ledger_id=? AND bug_seq=?

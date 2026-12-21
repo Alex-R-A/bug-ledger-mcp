@@ -292,6 +292,13 @@ describe("validation, cursors and selected storage faults", () => {
     const scope = compactScope(["scope"]), first = compactScope(["first"]), second = compactScope(["second"]);
     const cursor = encodeCompactCursor("test", scope, 1, first);
     expect(decodeCompactCursor(cursor, "test", scope, 2, first)).toBe(1);
+    for (const next of [0, 2]) {
+      const boundary = encodeCompactCursor("test", scope, next, first);
+      expect(() => decodeCompactCursor(boundary, "test", scope, 2, first))
+        .toThrowError(expect.objectContaining({ code: "INVALID_CURSOR", field: "cursor" }));
+      expect(() => decodeCompactCursor(boundary, "test", scope, 2, second))
+        .toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
+    }
     expect(() => decodeCompactCursor(cursor, "test", scope, 2, second)).toThrowError(expect.objectContaining({ code: "CURSOR_STALE", retry: "after_refresh" }));
     expect(() => decodeCompactCursor(cursor, "test", scope, 0, second)).toThrowError(expect.objectContaining({ code: "CURSOR_STALE", retry: "after_refresh" }));
     expect(() => decodeCompactCursor(encodeCompactCursor("test", scope, 1), "test", scope, 2, first)).toThrowError(expect.objectContaining({ code: "INVALID_CURSOR" }));

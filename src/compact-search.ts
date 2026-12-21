@@ -26,7 +26,7 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
     const hash = createHash("sha256");
     let total = 0;
     // Decode position syntax before scanning, then check membership afterward.
-    const start = decodeCompactCursor(args.cursor, tool, scope, Number.MAX_SAFE_INTEGER);
+    const start = decodeCompactCursor(args.cursor, tool, scope);
     const keys: { ledger_id: string; seq: number; matched_queries?: string[]; details?: BugSearchDetails }[] = [];
     for (const row of search.rows()) {
       hash.update(JSON.stringify([row.ledger_id, row.seq])).update("\n");
