@@ -223,8 +223,14 @@ filters must match. On `PROJECT_KEY_TAKEN`, pass
 `existing_project_id` as `project_id` to `get_project`. Project metadata and
 membership changes use revision checks.
 
-Project and membership discovery preserve raw legacy keys. Oversized metadata
-becomes an explicit `kind=truncated` identity stub with `omitted_fields`, plus
+Project and membership discovery preserve raw legacy keys. `create_ledger`
+normalizes the key. Use its returned `project_key` for later reads. If
+`project_key_warning` is present, the original spelling selects a separate
+project. To include the new ledger there too, use `find_projects` with the
+original key, then `link_project_ledger`. Read shared membership with
+`list_project_ledgers`. The two keys still select separate sets of ledgers.
+
+Oversized metadata becomes a `kind=truncated` identity stub with `omitted_fields`, plus
 the project revision for project records. Use `get_project` or `ledger_summary`
 for complete metadata on a known record.
 

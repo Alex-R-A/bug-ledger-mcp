@@ -173,8 +173,8 @@ describe("first-class project containers", () => {
         expect(projectSummary(copy, { project_key: "CaseKey" })).toMatchObject({ project_key: "casekey", actionable_bugs: 2 });
         expect(remainingWork(copy, { project_key: "CASEKEY" }).pending_queue_items).toBe(1);
         expect(remainingWork(copy, { project_key: "casekey" }).pending_queue_items).toBe(2);
-        const mcpCall = (tool: string, key: string) => JSON.parse(execFileSync(process.execPath,
-          [join(process.cwd(), "scripts/mcp-call.mjs"), tool, JSON.stringify({ project_key: key })],
+        const mcpCall = (tool: string, key: string, args: Record<string, string> = {}) => JSON.parse(execFileSync(process.execPath,
+          [join(process.cwd(), "scripts/mcp-call.mjs"), tool, JSON.stringify({ project_key: key, ...args })],
           { env: { ...process.env, HOME: work, LEDGER_DB: destinationPath, LEDGER_REQUIRE_EXISTING_DB: "1" }, encoding: "utf8", timeout: 10000 }));
         expect(mcpCall("project_summary", "Orbit Campaign")).toMatchObject({ project_key: "Orbit Campaign", actionable_bugs: 1 });
         expect(mcpCall("remaining_work", "CASEKEY")).toMatchObject({ scope: { project_key: "CASEKEY" }, total: 1 });
@@ -194,6 +194,14 @@ describe("first-class project containers", () => {
           .toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
         expect(() => projectSummary(copy, { project_key: "ORBIT-CAMPAIGN" })).toThrowError(expect.objectContaining({ code: "PROJECT_NOT_FOUND" }));
         expect(() => remainingWork(copy, { project_key: "ORBIT-CAMPAIGN" })).toThrowError(expect.objectContaining({ code: "PROJECT_NOT_FOUND" }));
+
+        const next = mcpCall("create_ledger", "Solo Batch", { repo_path: repo, name: "continued" });
+        expect(next).toMatchObject({ project_key: "solo_batch", project_key_warning: expect.stringContaining("link_project_ledger") });
+        expect(findLedgers(copy, { project_key: "Solo Batch" }).ledgers.map(row => row.ledger_id)).toEqual(["L-solo"]);
+        expect(findLedgers(copy, { project_key: next.project_key }).ledgers.map(row => row.ledger_id)).toEqual([next.ledger_id]);
+        for (const project_key of ["solo_batch", "Solo-Batch", "Fresh Team"]) {
+          expect(createLedger(copy, { project_key, repo_path: repo, name: project_key })).not.toHaveProperty("project_key_warning");
+        }
       } finally { copy.close(); }
     } finally { source.close(); }
   });

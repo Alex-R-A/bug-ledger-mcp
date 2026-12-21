@@ -609,7 +609,7 @@ server.registerTool("server_info", {
 server.registerTool("create_ledger", {
   description: "Start an audit for one repository under a shared project key. Records repository state and assigns an audit-specific bug prefix; use tags to classify individual findings. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.",
   inputSchema: z.strictObject({
-    project_key: nonBlank.describe("Shared project key. Copy from find_ledgers when available. Case and separators are normalized, Unicode composition is preserved."),
+    project_key: nonBlank.describe("Use the returned project_key for later reads. Creation normalizes case and separators and preserves Unicode composition. An exact legacy spelling can select a separate project on reads."),
     repo_path: nonBlank.describe("Absolute repository root. A different path can start a separate audit under the same name. After a checkout move, check find_ledgers without dir first."),
     name: nonBlank.describe("Unique audit name within this project and repository. Case and spacing matter."),
     bug_prefix: z.string().trim().min(1).max(32).regex(/^[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*$/).optional()
@@ -617,7 +617,7 @@ server.registerTool("create_ledger", {
     tags: z.array(tag).optional(),
     model: nonBlank.optional(),
   }),
-  outputSchema: ledgerRecord,
+  outputSchema: ledgerRecord.extend({ project_key_warning: z.string().optional() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, (args) => run(() => createLedgerIntent(db, { ...args, bug_prefix: args.bug_prefix ?? `AUDIT-${newLedgerId().slice(2).toUpperCase()}` })));
 

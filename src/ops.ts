@@ -345,12 +345,14 @@ export function createLedger(db: Db, args: { project_key: string; repo_path: str
   const id = newLedgerId();
   const tree = captureTreeState(repoPath);
   const created = nowIso();
+  let distinctKey: boolean;
   try {
-    immediateTx(db, () => {
+    distinctKey = immediateTx(db, () => {
       db.prepare(
         "INSERT INTO ledgers (id, project_key, repo_path, name, tags, status, tree_commit, tree_dirty, creator_model, created_at, bug_prefix) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
       ).run(id, normalizedProjectKey, repoPath, args.name, JSON.stringify(canonicalTags(args.tags ?? [])), "open", tree.commit, tree.dirty == null ? null : (tree.dirty ? 1 : 0), args.model ?? null, created, prefix);
       ensureLedgerProject(db, { ledger_id: id, project_key: normalizedProjectKey, model: args.model, created_at: created });
+      return args.project_key !== normalizedProjectKey && existingProjectKey(db, args.project_key) === args.project_key;
     });
   } catch (e) {
     // The composite UNIQUE constraint backstops a concurrent creator that passed the
@@ -363,7 +365,10 @@ export function createLedger(db: Db, args: { project_key: string; repo_path: str
     }
     throw e;
   }
-  return ledgerRecord(getLedger(db, id));
+  return {
+    ...ledgerRecord(getLedger(db, id)),
+    ...(distinctKey && { project_key_warning: "The submitted spelling selects a separate project. Use the returned project_key for this ledger. To include it in the original project too, call find_projects with the submitted key, then link_project_ledger." }),
+  };
 }
 
 function nameTakenError(name: string, project: string, repoPath: string, existingId?: string): LedgerError {
