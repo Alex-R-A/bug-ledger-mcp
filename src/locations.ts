@@ -66,6 +66,23 @@ interface ResolvedProjectFile {
   stat: BigIntStats;
 }
 
+const ROOT_ERRORS = ["ENOENT", "ENOTDIR", "ELOOP", "EACCES", "EPERM"];
+
+export function requireProjectRoot(projectPath: string) {
+  let code = "ENOTDIR";
+  try {
+    const realRoot = realpathSync.native(projectPath);
+    const rootStat = statSync(realRoot, { bigint: true });
+    if (rootStat.isDirectory()) return { realRoot, rootStat };
+  } catch (error) {
+    code = (error as NodeJS.ErrnoException).code ?? "";
+    if (!ROOT_ERRORS.includes(code)) throw error;
+  }
+  throw new LedgerError("The ledger's repo_path is unavailable. Restore access to the recorded checkout or use find_ledgers without dir to check the ledger ID.", {
+    code, field: "repo_path", retry: "manual_decision", extra: { repo_path: projectPath, suggested_tools: ["find_ledgers"] },
+  });
+}
+
 function resolveProjectFile(projectPath: string, inputPath: string): ResolvedProjectFile {
   if (projectPath.includes("\0") || inputPath.includes("\0")) {
     throw new LedgerError("Source paths must not contain NUL bytes.", {
@@ -76,7 +93,9 @@ function resolveProjectFile(projectPath: string, inputPath: string): ResolvedPro
   // after a symlink refers to the target's parent.
   const abs = isAbsolute(inputPath) ? inputPath : `${projectPath}${sep}${inputPath}`;
   const lexicalRel = containedRelative(projectPath, abs);
-  if (!existsSync(abs)) {
+  const exists = existsSync(abs);
+  const { realRoot, rootStat } = requireProjectRoot(projectPath);
+  if (!exists) {
     if (lexicalRel == null) {
       throw new LedgerError(`Path is outside the project root: "${inputPath}"`, {
         code: "LOCATION_OUTSIDE_PROJECT",
@@ -90,8 +109,6 @@ function resolveProjectFile(projectPath: string, inputPath: string): ResolvedPro
     });
   }
   try {
-    const realRoot = realpathSync.native(projectPath);
-    const rootStat = statSync(realRoot, { bigint: true });
     const realFile = realpathSync.native(abs);
     const canonicalRel = containedRelative(realRoot, realFile);
     if (canonicalRel == null) {
@@ -208,11 +225,9 @@ export function toProjectRelative(
   opts?: { mustExistAsFile?: boolean; allowProjectRoot?: boolean },
 ): string {
   const abs = isAbsolute(inputPath) ? inputPath : `${projectPath}${sep}${inputPath}`;
-  const requiredRoot = opts?.mustExistAsFile ? realpathSync.native(projectPath) : undefined;
-  if (requiredRoot !== undefined && !statSync(requiredRoot).isDirectory()) {
-    throw Object.assign(new Error(`Project root is not a directory: "${projectPath}".`), { code: "ENOTDIR" });
-  }
-  if (!existsSync(abs)) {
+  const exists = existsSync(abs);
+  const requiredRoot = opts?.mustExistAsFile ? requireProjectRoot(projectPath).realRoot : undefined;
+  if (!exists) {
     const lexicalRel = containedRelative(projectPath, abs);
     if (lexicalRel == null || (lexicalRel === "" && !opts?.allowProjectRoot)) {
       throw new LedgerError(`Path is not a file under the project root: "${inputPath}"`, {
@@ -247,10 +262,11 @@ export function toProjectRelative(
     }
     return canonicalRel.split(sep).join("/");
   } catch (error) {
-    if (opts?.mustExistAsFile && ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) {
-      // Do not mislabel an unavailable repository root as a missing candidate.
-      const root = realpathSync.native(projectPath);
-      if (!statSync(root).isDirectory()) throw Object.assign(new Error(`Project root is not a directory: "${projectPath}".`), { code: "ENOTDIR" });
+    // An unavailable checkout is a ledger-wide failure. A disappearing leaf
+    // can still be rejected independently of the rest of a scan batch.
+    const { code = "", path } = error as NodeJS.ErrnoException;
+    if (ROOT_ERRORS.includes(code) && (requiredRoot !== undefined || path === projectPath)) requireProjectRoot(projectPath);
+    if (opts?.mustExistAsFile && ["ENOENT", "ENOTDIR"].includes(code)) {
       const lexicalRel = containedRelative(projectPath, abs);
       if (lexicalRel == null || (lexicalRel === "" && !opts.allowProjectRoot)) {
         throw new LedgerError(`Path is not a file under the project root: "${inputPath}"`, {

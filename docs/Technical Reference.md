@@ -116,6 +116,13 @@ while agents are investigating it.
   Edit history keeps the old primary capture. If the new range was also an
   additional location, its earlier capture stays in `displaced_additional`
   in the old value of the `primary_location` edit.
+- **Recover a disconnected checkout.** If the repository moved, use
+  `find_ledgers` with `project_key` or `name_fragment` and omit `dir`.
+  Check the recorded `repo_path` before creating a ledger. The same name at
+  another root can start a separate audit. For an error on `repo_path`,
+  restore access to that directory before capturing source or scanning Git.
+  To read stored reports meanwhile, use `get_bugs` with
+  `check_files:false` and `include_excerpts:false`.
 - **Investigate duplicates.** Find overlapping code locations or similar titles
   within or across ledgers, start from one known report, or check a draft title
   and locations before filing. Draft checks include closed ledgers with the same

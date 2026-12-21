@@ -606,7 +606,7 @@ server.registerTool("create_ledger", {
   description: "Start an audit for one repository under a shared project key. Records repository state and assigns an audit-specific bug prefix; use tags to classify individual findings. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.",
   inputSchema: z.strictObject({
     project_key: nonBlank.describe("Shared project key. Copy from find_ledgers when available. Case and separators are normalized, Unicode composition is preserved."),
-    repo_path: nonBlank.describe("Absolute path to the repository root."),
+    repo_path: nonBlank.describe("Absolute repository root. A different path can start a separate audit under the same name. After a checkout move, check find_ledgers without dir first."),
     name: nonBlank.describe("Unique audit name within this project and repository. Case and spacing matter."),
     bug_prefix: z.string().trim().min(1).max(32).regex(/^[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*$/).optional()
       .describe("Unique audit identity, for example REVIEW-OCT25, normalized to uppercase. Keep it bug-agnostic; use tags for topics such as API or GUI. Omission generates AUDIT-... ."),
@@ -618,7 +618,7 @@ server.registerTool("create_ledger", {
 }, (args) => run(() => createLedgerIntent(db, { ...args, bug_prefix: args.bug_prefix ?? `AUDIT-${newLedgerId().slice(2).toUpperCase()}` })));
 
 server.registerTool("find_ledgers", {
-  description: "Locate existing audits before creating a ledger or accessing its records. Filters combine with AND; results are newest first. Continue with next_cursor and the same filters.",
+  description: "Locate audits before creating a ledger. After a checkout move, search by project_key or name_fragment without dir. Filters combine with AND. Results are newest first. Continue with next_cursor and the same filters.",
   inputSchema: z.strictObject({
     project_key: storedLookupText.optional().describe("Stored project key. Exact spelling wins; otherwise the input is normalized. Accepts returned normalized keys up to 120000 UTF-16 units."),
     dir: nonBlank.optional().describe("Absolute POSIX path. Matches ledgers whose repository root equals this path or is its ancestor or descendant, on directory boundaries."),

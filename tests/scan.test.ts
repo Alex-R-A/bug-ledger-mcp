@@ -380,21 +380,21 @@ describe("add_files", () => {
     } finally { fs.renameSync(held, project); }
   });
 
-  it("propagates a project root removed after the candidate check", () => {
+  it.each(["before", "after"])("propagates a project root removed %s the candidate check", phase => {
     const l = makeLedger(), held = project + "-held";
     const originalExistsSync = fs.existsSync;
     let moved = false;
     fs.existsSync = ((path: Parameters<typeof fs.existsSync>[0]) => {
+      const target = !moved && String(path).endsWith("/src/auth/token.ts");
+      if (target && phase === "before") { moved = true; fs.renameSync(project, held); }
       const exists = originalExistsSync(path);
-      if (exists && !moved && String(path).endsWith("/src/auth/token.ts")) {
-        moved = true; fs.renameSync(project, held);
-      }
+      if (target && phase === "after") { moved = true; fs.renameSync(project, held); }
       return exists;
     }) as typeof fs.existsSync;
     syncBuiltinESMExports();
     try {
       expect(() => addScanTargets(db, { ledger_id: l, paths: ["src/auth/login.ts", "src/auth/token.ts"], actor_id: "orch" }))
-        .toThrowError(expect.objectContaining({ code: "ENOENT" }));
+        .toThrowError(expect.objectContaining({ code: "ENOENT", field: "repo_path", retry: "manual_decision" }));
       expect(moved).toBe(true);
       expect(listScanTargets(db, { ledger_id: l }).total).toBe(0);
     } finally {

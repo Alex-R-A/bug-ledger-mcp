@@ -452,6 +452,40 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(await call("hotspots", history)).toMatchObject({ total_entries: 1, top: [{ file: "nested/added.ts" }] });
   });
 
+  it("identifies a disconnected checkout without preventing stored reads or saved replies", async () => {
+    const input = reportArguments("Stored", { request_id: "before-move" });
+    const saved = await call<Report>("report_bug", input);
+    const owner = { ledger_id: ledger }, scan = { ...owner, actor_id: actor };
+    await call("add_files", { ...scan, paths: ["app.ts"] });
+    const moved = join(work, "other");
+    renameSync(repo, moved);
+    const file = join(moved, "app.ts"), location = { path: file, start_line: 1 };
+    const expected = { field: "repo_path", repo_path: repo, retry: "manual_decision" };
+    for (const [name, args] of [
+      ["list_bugs", { ...owner, file }],
+      ["list_files", { ...owner, dir: moved }],
+      ["find_similar_to_draft", { ...owner, mode: "location", locations: [location] }],
+      ["append_bug_locations", { ...address(saved), expected_revision: 1, actor_id: actor, locations: [location] }],
+      ["report_bug", reportArguments("Relative")],
+      ["report_bug", reportArguments("Absolute", { location })],
+      ["report_bug", reportArguments("Metadata", { location: { ...location, metadata_only: true } })],
+      ["add_files", { ...scan, paths: ["app.ts"] }],
+      ["add_files", { ...scan, all_tracked: true }],
+      ["assign_files", { ...scan, paths: [file], assigned_to: "someone" }],
+      ["mark_files_done", { ...scan, paths: [file] }],
+    ] as const) await failure(name, args, "ENOENT", expected);
+    expect(await call("report_bug", input)).toEqual(saved);
+    expect(await call("list_bugs", { ...owner, file: "app.ts" })).toMatchObject({ total: 1, bugs: [{ bug_id: saved.bug_id }] });
+    expect(await call("list_files", { ...owner, dir: "." })).toMatchObject({ total: 1, files: [{ path: "app.ts", assigned_to: null }] });
+    writeFileSync(repo, "not a checkout");
+    await failure("add_files", { ...scan, paths: ["app.ts"] }, "ENOTDIR", expected);
+    await failure("report_bug", reportArguments("Replaced root"), "ENOTDIR", expected);
+    rmSync(repo);
+    renameSync(moved, repo);
+    await failure("report_bug", reportArguments("Missing file", { location: { path: "gone.ts", start_line: 1 } }), "LOCATION_FILE_MISSING");
+    expect(await call("list_bugs", owner)).toMatchObject({ total: 1 });
+  });
+
   it("uses the recorded directory in each ledger before a redirected target", async () => {
     const from = join(repo, "original"), to = join(repo, "nested");
     mkdirSync(from);

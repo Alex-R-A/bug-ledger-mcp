@@ -3,7 +3,7 @@ import type { Statement } from "better-sqlite3";
 import { visit } from "jsonc-parser";
 import { bugNotFoundError, canonicalReference, isBugReference, isCanonicalPublicBugId, normalizeBugPrefix, nextBugSeq, publicBugId, resolveBugSeq, resolveBugRef, type BugRef } from "./identity.js";
 import { captureTreeState, trackedFiles } from "./git.js";
-import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
+import { ABSOLUTE_LOCATION_SQL, clearDriftFileBodies, dedupeLocations, detectDrift, ANCHOR_CHARS, findMovedRange, getCurrentFileHash, makeDriftCache, recordedRelativePath, registerLocationPath, requireProjectRoot, toProjectRelative, validateAndCapture, type CapturedLocation, type DriftCache, type LocationInput, type LocationAnchorInput } from "./locations.js";
 import {
   ATTACHMENT_LIMIT_BYTES, CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS,
   assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, newLedgerId, normalizeEnum, nowIso, parseBugId, parseEnum, parseJsonArray, parseStoredJson, stringifyJsonValue,
@@ -2678,6 +2678,7 @@ export function addScanTargets(db: Db, args: { ledger_id: string; paths?: string
   if (args.paths !== undefined) requireNonEmptyPaths(args.paths);
   requireWorkActor(args.actor_id);
   const ledger = requireOpenLedger(db, args.ledger_id, {});
+  if (args.all_tracked) requireProjectRoot(ledger.repo_path);
   const paths = args.paths ?? trackedFiles(ledger.repo_path, args.dir);
   if (args.all_tracked && paths.length > MAX_TRACKED_FILES) {
     throw new LedgerError(`Git tracks ${paths.length} files here; the limit is ${MAX_TRACKED_FILES} per call. Pass dir to add one directory at a time.`, {
@@ -2694,7 +2695,7 @@ export function addScanTargets(db: Db, args: { ledger_id: string; paths?: string
     try {
       accepted.push(toProjectRelative(ledger.repo_path, p, { mustExistAsFile: true }));
     } catch (e) {
-      if (!(e instanceof LedgerError)) throw e;
+      if (!(e instanceof LedgerError) || e.field === "repo_path") throw e;
       rejected.push({ path: p, reason: e.code });
     }
   }

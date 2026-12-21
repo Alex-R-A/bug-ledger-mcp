@@ -25,7 +25,7 @@ function fail(message: string, code: string, field?: string, extra?: Record<stri
 }
 function rethrowLocationError(error: unknown, index?: number): never {
   if (error instanceof LedgerError) {
-    error.field = "locations";
+    if (error.field !== "repo_path") error.field = "locations";
     if (index !== undefined) error.extra = { ...error.extra, location_index: index };
   }
   throw error;
