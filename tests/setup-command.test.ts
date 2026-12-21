@@ -369,6 +369,26 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
   });
 
+  it("shows both paths and avoids suggesting rollback to an incomplete release", () => {
+    ok(run(["setup", "claude"]));
+    const from = copyPackage("replacement"), oldServer = join(pkg, "dist/index.js");
+    const stamp = join(pkg, "dist/build-info.json"), original = readFileSync(stamp);
+    rmSync(stamp);
+    const error = refused(run(["doctor"], { from }));
+    expect(error).toContain(join(from, "dist/index.js"));
+    expect(error).toContain(oldServer);
+    expect(error).toContain("Cannot read Ledger build identity");
+    const upgrade = run(["upgrade"], { from });
+    expect(ok(upgrade)).not.toContain("rollback --server");
+    expect(upgrade.stderr).toContain("Repair that installation before switching back");
+    expect(claude().args[0]).toBe(join(from, "dist/index.js"));
+    const back = ["rollback", "--server", oldServer];
+    expect(refused(run(back, { from }))).toContain("Cannot read Ledger build identity");
+    writeFileSync(stamp, original);
+    ok(run(back, { from }));
+    expect(claude().args[0]).toBe(oldServer);
+  });
+
   it("warns when matching commit labels cannot distinguish local builds and identifies an unstamped rollback", () => {
     ok(run(["setup", "claude"]));
     const file = join(pkg, "dist/build-info.json"), info = JSON.parse(readFileSync(file, "utf8"));

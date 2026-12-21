@@ -1077,6 +1077,9 @@ Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
 | Antigravity | `~/.gemini/config/mcp_config.json` or `LEDGER_AGY_CONFIG` |
 | OpenCode | `opencode/opencode.json` or `opencode/opencode.jsonc` under `XDG_CONFIG_HOME` or `~/.config`. If both exist, set `LEDGER_OPENCODE_CONFIG` to the file the client uses. |
 
+New JSON and JSONC lines follow the file's first line ending. Codex writes
+its own registration and may normalize TOML line endings to LF.
+
 Use absolute paths for overrides. Empty client directory variables use
 the defaults. Unset `LEDGER_AGY_CONFIG` and `LEDGER_OPENCODE_CONFIG` to
 use the default files. Empty filenames are invalid.
@@ -1302,8 +1305,9 @@ database guard keeps each client's saved server path, including symlinks.
    `dist/build-info.json`. Restart any client still running the old build.
 4. If you must switch back, close clients and run
    `"$ledger" rollback --server /absolute/old/dist/index.js` with the saved
-   path. Rollback checks compatibility with current data and keeps newer
-   writes. It can reunite clients using different releases of one database.
+   path. If `upgrade` could not verify the previous build identity, repair
+   that installation first. Rollback checks compatibility with current data
+   and keeps newer writes. It can reunite clients using different releases of one database.
    It refuses conflicting database paths.
 
 **After the switch**, use `"$ledger" setup` with the client name to add

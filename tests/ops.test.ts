@@ -819,8 +819,7 @@ describe("resolution axis", () => {
       .toThrowError(expect.objectContaining({
         code: "LEDGER_ERROR",
         message: expect.stringContaining("Use reopen_bug"),
-        example: { tool: "reopen_bug", ledger_id: l, bug_id: id, expected_revision: 1,
-          actor_id: "f", reason: expect.any(String) },
+        example: { tool: "get_bugs", ledger_id: l, bug_ids: [id] },
       }));
   });
 

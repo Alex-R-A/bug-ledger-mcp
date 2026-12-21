@@ -223,6 +223,19 @@ describe("configuration preservation and command wrappers", () => {
     for (const other of harnesses.filter((name) => name !== "opencode")) expect(fileSnapshot(configs[other])).toEqual(before[other]);
   });
 
+  it.each([
+    ["claude", '{\r\n  "keep": 1\r\n}\r\n'],
+    ["opencode", '{\r\n  "mcp": {} // keep\r\n}\r\n'],
+  ] as const)("preserves CRLF in new %s registration lines", (client, source) => {
+    write(configs[client], source);
+    const result = newInstall(client);
+    expect(result.status, result.stderr).toBe(0);
+    const after = readFileSync(configs[client], "utf8");
+    expect(after).toContain("keep");
+    expect(after).toContain('"ledger"');
+    expect(after.replaceAll("\r\n", "")).not.toMatch(/[\r\n]/);
+  });
+
   it.each(['{}\n', '{ /* retained */ "keep": true, }\n', '{"mcp": {}}\n'])("can insert into an OpenCode configuration lacking a Ledger entry: %s", (source) => {
     write(configs.opencode, source);
     const result = newInstall("opencode");
@@ -296,6 +309,9 @@ describe("configuration preservation and command wrappers", () => {
     const before = configSnapshots();
     const result = install(["claude", "--server", server, "--database", database], { MCP_CODEX_PROBE_FAIL: "1" });
     expect(result.status).toBe(2);
+    expect(result.stderr).toContain("CODEX_HOME");
+    expect(result.stderr).toContain("codex mcp get ledger --json");
+    expect(result.stderr).not.toContain("config parse failed");
     expect(configSnapshots()).toEqual(before);
     expect(calls().every((call) => call.args[1] === "get")).toBe(true);
   });
@@ -373,6 +389,21 @@ describe("configuration preservation and command wrappers", () => {
     const after = readFileSync(configs.claude, "utf8");
     expect(after.startsWith('﻿{\n  "keep": 1,\n  "mcpServers": {')).toBe(true);
     expect(JSON.parse(after.slice(1)).mcpServers.ledger).toMatchObject(plainEntry());
+  });
+
+  it.each([
+    ["claude", '\uFEFF{\r\n  "private-fixture":true,\r\n}', 3, 1],
+    ["gemini", '{\n  /* first line\n  second */\n  "private-fixture": truX\n}', 4, 22],
+    ["opencode", '{\n  // comment\n  "private-fixture":1,\n  "bad": ]\n}', 4, 10],
+    ["antigravity", '{\n  // private-fixture\n  "keep":false\n}', 2, 3],
+  ] as const)("locates invalid %s settings without quoting them", (harness, source, line, column) => {
+    write(configs[harness], source);
+    const before = configSnapshots();
+    const result = newInstall("claude");
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(JSON.stringify(configs[harness]) + ` near line ${line}, column ${column}`);
+    expect(result.stderr + result.stdout).not.toContain("private-fixture");
+    expect(configSnapshots()).toEqual(before);
   });
 
   it("refuses an OpenCode number literal that JSONC does not allow", () => {

@@ -2111,9 +2111,8 @@ export function closeBug(db: Db, args: CloseBugArgs) {
 
     if (r === "open") {
       throw new LedgerError(
-        "resolve_bug does not accept resolution=open. Use reopen_bug with the reviewed revision and a reason.",
-        { example: { tool: "reopen_bug", ledger_id: ledger.id, bug_id: publicBugId(db, ledger.id, seq),
-          expected_revision: bug.revision, actor_id: args.actor_id, reason: "fix verified still broken" } },
+        "resolve_bug does not accept resolution=open. Review the bug with get_bugs. Use reopen_bug with the reviewed revision and a reason.",
+        { example: { tool: "get_bugs", ledger_id: ledger.id, bug_ids: [publicBugId(db, ledger.id, seq)] } },
       );
     }
     if (r === "wont_fix" && args.commit_hash != null) {

@@ -119,17 +119,25 @@ function parseConfig(saved, harness) {
   if (saved.source === undefined) return {};
   const jsonc = harness === "opencode";
   const source = saved.source.replace(/^\uFEFF/, "");
+  const errors = [];
   let value;
   if (jsonc) {
-    const errors = [];
     // An empty or comment-only file holds no settings yet, as with the previous parser.
     value = parse(source, errors, { allowTrailingComma: true, disallowComments: false, allowEmptyContent: true });
     if (value === undefined && errors.length === 0) value = {};
-    if (errors.length) stop(`${saved.label}: invalid global JSONC configuration in ${JSON.stringify(saved.requested)}.`);
   } else {
     // Gemini CLI reads settings by stripping comments, then running JSON.parse; mirror that exactly.
     try { value = JSON.parse(harness === "gemini" ? stripComments(source) : source); }
-    catch { stop(`${saved.label}: invalid global JSON configuration in ${JSON.stringify(saved.requested)}.`); }
+    catch {
+      // Locate the error before comment removal. JSON.parse messages can quote settings.
+      try { parseTree(source, errors, { disallowComments: harness !== "gemini" }); }
+      catch { /* Keep the original rejection even if no position is available. */ }
+    }
+  }
+  if (value === undefined || errors.length) {
+    const lines = errors.length ? source.slice(0, errors[0].offset).split(/\r\n?|\n/) : [];
+    const position = lines.length ? ` near line ${lines.length}, column ${lines.at(-1).length + 1}` : "";
+    stop(`${saved.label}: invalid global ${jsonc ? "JSONC" : "JSON"} configuration in ${JSON.stringify(saved.requested)}${position}.`);
   }
   if (!isObject(value)) stop(`${saved.label}: global configuration must contain an object. Check ${JSON.stringify(saved.requested)}.`);
   // An empty opencode file has no tree and no registrations; insertedSource refuses to edit it.
@@ -199,7 +207,7 @@ function codex(command, args, env = process.env) {
 function codexEntry(command, env) {
   const result = codex(command, ["mcp", "get", "ledger", "--json"], env);
   if (!result.error && result.status === 1 && result.stdout.trim() === "" && result.stderr.trim() === missingCodex) return undefined;
-  if (result.error || result.status !== 0) stop("codex: global configuration probe failed; installation refused.");
+  if (result.error || result.status !== 0) stop("codex: global configuration probe failed. Check CODEX_HOME and run codex mcp get ledger --json in the same profile to inspect the CLI diagnostics.");
   let value;
   try { value = JSON.parse(result.stdout); }
   catch { stop("codex: configuration probe did not return valid JSON."); }
@@ -374,16 +382,17 @@ function insertedSource(item, entry) {
     value = entry;
   }
   const at = target.offset + target.length - 1;
-  const line = source.lastIndexOf("\n", target.offset) + 1;
+  const eol = source.match(/\r\n?|\n/)?.[0] ?? "\n";
+  const line = Math.max(source.lastIndexOf("\n", target.offset), source.lastIndexOf("\r", target.offset)) + 1;
   const indent = /^[\t ]*/.exec(source.slice(line))[0];
-  const property = `${JSON.stringify(key)}: ${JSON.stringify(value, null, 2).replace(/\n/g, `\n${indent}  `)}`;
+  const property = `${JSON.stringify(key)}: ${JSON.stringify(value, null, 2).replace(/\n/g, `${eol}${indent}  `)}`;
   const members = properties(target);
   const last = members[members.length - 1];
-  if (!last) return bom + source.slice(0, at) + `\n${indent}  ${property}\n${indent}` + source.slice(at);
+  if (!last) return bom + source.slice(0, at) + `${eol}${indent}  ${property}${eol}${indent}` + source.slice(at);
   // Put the comma right after the last entry and the new entry after any comment on that entry's line.
   const lastEnd = last.offset + last.length;
   const { end: after, comma: trailingComma } = memberEnd(source, lastEnd);
-  return bom + source.slice(0, lastEnd) + (trailingComma ? "" : ",") + source.slice(lastEnd, after) + `\n${indent}  ${property}` + source.slice(after);
+  return bom + source.slice(0, lastEnd) + (trailingComma ? "" : ",") + source.slice(lastEnd, after) + `${eol}${indent}  ${property}` + source.slice(after);
 }
 
 function syncDirectory(path) {
@@ -767,12 +776,12 @@ function build(server) {
 }
 
 // A diagnostic for the other installation must not block a working release.
-function releaseLabel(server, info) {
+function describeRelease(server, info) {
   const path = JSON.stringify(server);
   try {
-    const { version, commit } = info ?? build(server);
-    return path + " (" + version + " @ " + commit + ")";
-  } catch { return path + " (build unknown)"; }
+    info ??= build(server);
+    return { info, label: path + " (" + info.version + " @ " + info.commit + ")" };
+  } catch (error) { return { error, label: path + " (build unknown)" }; }
 }
 
 async function probeRelease(registered, target, info, schema, file) {
@@ -818,11 +827,13 @@ async function maintenance(action, args, all, registered, shared) {
   if (action === "doctor") {
     checkDatabaseLocation(shared.server, shared.database);
     const local = join(here, "../dist/index.js");
-    const info = build(shared.server);
+    const saved = describeRelease(shared.server);
     if (local !== shared.server) {
-      console.error("Warning: this CLI uses " + releaseLabel(local) + ", but clients use " + releaseLabel(shared.server, info) +
+      console.error("Warning: this CLI uses " + describeRelease(local).label + ", but clients use " + saved.label +
         ". Verify the target before upgrade. This copy may be older.");
     }
+    if (saved.error) throw saved.error;
+    const { info } = saved;
     const { schema, ledgers } = await verifyLedger(shared.database, false);
     const nodes = Object.fromEntries(registered.map(item => [item.harness, registeredCommand(item).node]));
     for (const node of new Set(Object.values(nodes))) {
@@ -881,9 +892,11 @@ async function maintenance(action, args, all, registered, shared) {
     return;
   }
   if (!args.length && optionalStat(join(here, "../src"))) stop("From a source checkout, select a separate built release with upgrade --server /release/dist/index.js.");
-  if (action === "upgrade") {
-    console.error("Clients use " + releaseLabel(shared.server) + ". Upgrade targets " + releaseLabel(target, info) +
+  const previous = action === "upgrade" ? describeRelease(shared.server) : undefined;
+  if (previous) {
+    console.error("Clients use " + previous.label + ". Upgrade targets " + describeRelease(target, info).label +
       ". This can select an older build.");
+    if (previous.error) console.error("Cannot verify the previous build identity. Repair that installation before switching back.");
   }
   const original = statSync(shared.database, { bigint: true });
   const { file, schema } = await verifyLedger(shared.database, true);
@@ -899,7 +912,7 @@ async function maintenance(action, args, all, registered, shared) {
   const changed = updateClients(all, registered, target);
   const release = info.commit === "unknown" ? JSON.stringify(target) + " (commit unknown)" : info.commit;
   console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + release + "." + restart);
-  if (action === "upgrade") console.log("To switch back, run rollback --server " + shellQuote(shared.server));
+  if (previous?.info) console.log("To switch back, run rollback --server " + shellQuote(shared.server));
 }
 
 async function main() {
