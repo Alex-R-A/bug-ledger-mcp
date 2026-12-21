@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { openDb, type Db } from "../src/db.js";
+import { addBug } from "../src/ops.js";
 import { encodeBoundedCursor, MAX_CURSOR_CHARS } from "../src/cursors.js";
 import { decodeCompactCursor, encodeCompactCursor } from "../src/compact-reads.js";
 
@@ -106,6 +107,7 @@ describe("compiled MCP cursor bounds", () => {
       "find_ledgers.cursor": MAX_CURSOR_CHARS,
       "list_bugs.cursor": MAX_CURSOR_CHARS,
       "get_compact_bugs.cursor": 512,
+      "hotspots.cursor": 512,
       "list_files.cursor": MAX_CURSOR_CHARS,
       "list_queues.cursor": MAX_CURSOR_CHARS,
       "find_queue_items.cursor": MAX_CURSOR_CHARS,
@@ -142,6 +144,34 @@ describe("compiled MCP cursor bounds", () => {
     expect(found.sort()).toEqual(Object.keys(expectedBounds).sort());
     const taskSchema = tools.find(tool => tool.name === "search_tasks")!.inputSchema as { properties: Record<string, { maxLength?: number }> };
     expect(taskSchema.properties.query.maxLength).toBe(40000);
+  });
+
+  it("pages a severity heatmap through MCP under an exact byte limit", async () => {
+    const report = (path: string, severity: string) => addBug(db, {
+      ledger_id: ledger, title: path, location: { path, start_line: 1 }, code_path: "p", invariant: "i",
+      failure: "f", evidence: "e", reproduction: { steps: ["s"], observed: "o", expected: "x" },
+      smallest_safe_fix: "fix", severity, confidence: "high", categories: ["logic_bug"], actor_id: "tester",
+    });
+    for (const name of ["a.ts", "b.ts"]) writeFileSync(join(directory, "project", name), "line\n");
+    report("a.ts", "low"); report("b.ts", "high");
+    await connect(); await client!.listTools();
+    const page = (args: Record<string, unknown>) => client!.callTool({ name: "hotspots",
+      arguments: { ledger_id: ledger, group_by: "file", rank_by: " SEVERITY ", ...args } });
+    const one = (await page({ top: 1, max_bytes: 999 })).structuredContent as { next_cursor: string };
+    expect(one).toMatchObject({ rank_by: "severity", returned: 1, total_entries: 2, next_cursor: expect.any(String),
+      budget_scope: "result_data", top: [{ file: "b.ts", open_verdicts: { pending: 1 } }] });
+    expect(one.next_cursor.length).toBeLessThanOrEqual(512);
+    const max_bytes = Buffer.byteLength(JSON.stringify(one));
+    const limited = (await page({ max_bytes })).structuredContent as { next_cursor: string };
+    expect(Buffer.byteLength(JSON.stringify(limited))).toBe(max_bytes);
+    expect(limited.next_cursor).toBe(one.next_cursor);
+    expect(JSON.stringify((await page({ max_bytes: max_bytes - 1 })).content)).toContain("BUDGET_TOO_SMALL");
+    expect((await page({ cursor: limited.next_cursor })).structuredContent).toMatchObject({
+      returned: 1, next_cursor: null, top: [{ file: "a.ts" }],
+    });
+    for (const args of [{ rank_by: "unknown" }, { top: 501 }, { cursor: "x".repeat(513) }]) expect((await page(args)).isError).toBe(true);
+    report("a.ts", "low");
+    expect(JSON.stringify((await page({ cursor: limited.next_cursor })).content)).toContain("CURSOR_STALE");
   });
 
   it("continues a long accepted query, then retains mismatch and stale guards", async () => {

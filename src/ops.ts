@@ -2128,14 +2128,19 @@ interface HotspotArgs {
   dir?: string;
   depth?: number;
   group_by: string; // file | dir
+  rank_by?: string;
   include_additional?: boolean;
   actionable_only?: boolean;
   top?: number;
+  cursor?: string;
+  max_bytes?: number;
 }
 
 interface HotspotEntry {
   bug_count: number; open: number; fixed: number; wont_fix: number; refuted: number; duplicates: number;
   severity: Record<typeof SEVERITIES[number], number>;
+  open_severity?: HotspotEntry["severity"];
+  open_verdicts?: Record<"confirmed" | "partial" | "pending", number>;
   ledgers: Set<string>;
 }
 
@@ -2146,6 +2151,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
   registerLocationPath(db);
   return readSnapshot(db, () => {
     const groupBy = parseEnum(args.group_by, ["file", "dir"], "group_by");
+    const rankBy = args.rank_by === undefined ? "count" : parseEnum(args.rank_by, ["count", "severity"], "rank_by");
     const top = boundedReadLimit(args.top, HOTSPOT_TOP_DEFAULT, "top");
     const actionableOnly = args.actionable_only !== false;
     if (args.depth !== undefined && (groupBy !== "dir" || !Number.isSafeInteger(args.depth) || args.depth < 1)) {
@@ -2163,18 +2169,31 @@ export function hotspots(db: Db, args: HotspotArgs) {
       throw new LedgerError("dir must be an absolute path when project_key is used, because a project can span several repositories.", { code: "INVALID_PATH", field: "dir" });
     }
     const scopeDir = args.dir === undefined ? undefined : resolve(ledger?.repo_path ?? "/", args.dir);
+    const scope = createHash("sha256").update(JSON.stringify(["hotspots", ledger?.id, project, scopeDir,
+      args.depth, groupBy, rankBy, actionableOnly, !!args.include_additional])).digest("hex");
+    const cursor = args.cursor === undefined ? undefined : decodeWorkCursor(args.cursor, "hotspots");
+    if (cursor && cursor.scope !== scope) {
+      throw new LedgerError("The hotspots cursor does not match these filters or ranking.", {
+        code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh",
+      });
+    }
     const inside = (root: string, path: string) => root === "/" || path === root || path.startsWith(`${root}/`);
     // One repository can contain another ledger's root. Roll directories up to
     // the outermost root so a shared parent shows the reports of both.
     const roots = scopeDir !== undefined ? [scopeDir] : [...new Set(ledgers.map(row => row.repo_path))].sort((a, b) => a.length - b.length);
     const label = (path: string) => ledger ? recordedRelativePath(ledger.repo_path, path) || "." : path;
 
+    const zeroes = Object.fromEntries(SEVERITIES.map(value => [value, 0])) as HotspotEntry["severity"];
     const entries = new Map<string, HotspotEntry>();
     const entry = (key: string): HotspotEntry => {
       let found = entries.get(key);
       if (!found) {
         found = { bug_count: 0, open: 0, fixed: 0, wont_fix: 0, refuted: 0, duplicates: 0,
-          severity: Object.fromEntries(SEVERITIES.map(value => [value, 0])) as HotspotEntry["severity"], ledgers: new Set() };
+          severity: { ...zeroes }, ledgers: new Set() };
+        if (rankBy === "severity") {
+          found.open_severity = { ...zeroes };
+          found.open_verdicts = { confirmed: 0, partial: 0, pending: 0 };
+        }
         entries.set(key, found);
       }
       return found;
@@ -2199,8 +2218,19 @@ export function hotspots(db: Db, args: HotspotArgs) {
           if (refuted) target.refuted++;
           else if (duplicate) target.duplicates++;
           else {
-            if (open) target.open++; else if (current.resolution === "wont_fix") target.wont_fix++; else target.fixed++;
-            if (Object.hasOwn(target.severity, current.severity)) target.severity[current.severity as keyof HotspotEntry["severity"]]++;
+            if (open) {
+              target.open++;
+              const verdict = current.verdict;
+              if (target.open_verdicts && (verdict === "confirmed" || verdict === "partial" || verdict === "pending")) {
+                target.open_verdicts[verdict]++;
+              }
+            } else if (current.resolution === "wont_fix") target.wont_fix++;
+            else target.fixed++;
+            const level = current.severity as keyof HotspotEntry["severity"];
+            if (Object.hasOwn(target.severity, level)) {
+              target.severity[level]++;
+              if (open && target.open_severity) target.open_severity[level]++;
+            }
           }
         }
         places.clear();
@@ -2223,15 +2253,47 @@ export function hotspots(db: Db, args: HotspotArgs) {
       }
       flush();
     }
-    // Rank real reports first: with every bug included, bug_count also holds
-    // false alarms and duplicates.
+    // Count ranking breaks severity ties. Historical severity includes closed
+    // bugs, so only the open counts can decide which place needs attention.
     const real = (value: HotspotEntry) => actionableOnly ? value.open : value.open + value.fixed + value.wont_fix;
     const ranked = [...entries.entries()].filter(([, value]) => value.bug_count > 0)
-      .sort(([, a], [, b]) => real(b) - real(a) || b.bug_count - a.bug_count);
-    return { group_by: groupBy, actionable_only: actionableOnly, ledgers: ledgers.length, total_entries: ranked.length,
-      top: ranked.slice(0, top).map(([path, { ledgers: sources, ...counts }]) => ({
-        ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size,
-      })) };
+      .sort(([, a], [, b]) => {
+        if (a.open_severity && b.open_severity) {
+          for (const level of SEVERITIES) {
+            const diff = b.open_severity[level] - a.open_severity[level];
+            if (diff) return diff;
+          }
+        }
+        return real(b) - real(a) || b.bug_count - a.bug_count;
+      });
+
+    // An offset is safe only while the ordered places and their counts match.
+    // Keep paths out of the cursor so long names cannot consume the page budget.
+    function* summaries() {
+      yield ledgers.map(({ id, repo_path }) => [id, repo_path]);
+      for (const [path, { ledgers: sources, ...counts }] of ranked) yield [path, counts, sources.size];
+    }
+    const fingerprint = cursor || ranked.length > top || args.max_bytes !== undefined
+      ? metadataFingerprint(summaries()).fingerprint : undefined;
+    if (cursor && cursor.fingerprint !== fingerprint) {
+      throw new LedgerError("Hotspots changed. Restart without a cursor.", { code: "CURSOR_STALE", field: "cursor", retry: "after_refresh" });
+    }
+    const start = cursor ? Number(cursor.after) : 0;
+    if (cursor && (!Number.isSafeInteger(start) || String(start) !== cursor.after || start < 1 || start >= ranked.length)) {
+      throw new LedgerError("Invalid hotspots position. Restart without a cursor.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });
+    }
+    const positions = Array.from({ length: Math.min(top + 1, ranked.length - start) }, (_, i) => start + i);
+    const page = positions.slice(0, top).map(i => {
+      const [path, { ledgers: sources, ...counts }] = ranked[i];
+      return { ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size };
+    });
+    return workPage(positions, page, args.max_bytes,
+      last => encodeBoundedCursor({ version: 1, scope, after: String(last + 1), fingerprint }, 512),
+      (returned, next_cursor) => ({
+        group_by: groupBy, rank_by: rankBy, actionable_only: actionableOnly, ledgers: ledgers.length,
+        total_entries: ranked.length, returned, next_cursor, top: page.slice(0, returned),
+        ...(args.max_bytes !== undefined && { max_bytes: args.max_bytes, budget_scope: "result_data" as const }),
+      }));
   });
 }
 

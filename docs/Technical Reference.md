@@ -84,11 +84,22 @@ while agents are investigating it.
   bug counts, pending tasks, or filings, closures and reopenings since a time.
   Search for the bugs that were filed, judged, noted, reassigned, resolved or
   edited since a time, with what happened to each.
-- **See where bugs cluster.** `hotspots` ranks files or directories by actionable
-  bugs at their primary locations. Set `include_additional:true` to count other
-  locations too. Each report counts once per place. With `actionable_only:false`,
-  the ranking includes every report, even refuted findings and duplicates.
-  The breakdown separates these from open, fixed and won't-fix findings.
+- **See where bugs cluster.** `hotspots` ranks recorded files or directories
+  by actionable bug count. Use `dir` and `depth` to compare sibling directories.
+  Set `include_additional:true` to include secondary locations. Each report
+  counts once per place. Paths can outlive files. Use `list_files` for scan
+  coverage. An absent directory may never have been scanned.
+- **Choose what to fix first.** Set `rank_by:"severity"` to compare open
+  critical counts first, then high, medium, low and informational. Count breaks
+  ties. This adds `open_severity` and `open_verdicts` (confirmed, partial and
+  pending). The original `severity` also includes fixed and won't-fix reports.
+  With `actionable_only:false`, `bug_count` includes every report. Count ranking
+  compares open, fixed and won't-fix totals first, then includes duplicates
+  and refutations to break ties. These never raise open severity.
+- **Read the full ranking.** `top` limits each page to 25 places by default
+  and 500 at most. Pass `next_cursor` as `cursor` with the same scope, filters
+  and ranking until it is null. Restart without a cursor if the results change.
+  Use `max_bytes` to limit the UTF-8 JSON size of the result including the cursor.
 - **Follow code that moves.** When a captured range changes, Ledger looks for
   the same text elsewhere in that file. A unique match gives `moved_to`.
   Multiple matches give up to ten `possible_start_lines`. Short fragments can

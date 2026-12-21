@@ -381,7 +381,7 @@ CHOOSE THE SMALLEST READ
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
 - add_bug_reference and list_bug_references handle directed bug references, even to archived targets. For undirected links use add_related_link, list_related_links and remove_related_link. Both ledgers must be open to add or remove a link.
-- hotspots ranks files or directories by actionable reports. actionable_only=false includes every report, even duplicates and refutations. Use dir to drill down and depth to compare sibling directories.
+- hotspots ranks recorded locations by actionable count. Use rank_by=severity to find open critical bugs first, dir to drill down and depth to compare sibling directories. actionable_only=false counts every report, even duplicates and refutations. Follow next_cursor for more places.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
@@ -1261,32 +1261,42 @@ server.registerTool("append_bug_note", {
 }, (args) => run(() => appendNoteIntent(db, args)));
 
 const placeCount = z.number().int().min(0);
+const hotspotSeverity = z.strictObject(Object.fromEntries(SEVERITIES.map(value => [value, placeCount])) as Record<typeof SEVERITIES[number], typeof placeCount>);
 const hotspotEntry = z.strictObject({
   bug_count: placeCount.describe("Open, unrefuted, non-duplicate bugs; every recorded bug when actionable_only=false."),
   open: placeCount, fixed: placeCount.describe("Resolved as fixed or already_fixed."), wont_fix: placeCount,
   refuted: placeCount.describe("False alarms. Not included in open, fixed, wont_fix or severity."),
   duplicates: placeCount.describe("Reports marked as repeats. Not included in open, fixed, wont_fix or severity."),
-  severity: z.strictObject(Object.fromEntries(SEVERITIES.map(value => [value, placeCount])) as Record<typeof SEVERITIES[number], typeof placeCount>)
-    .describe("Severity of the open, fixed and wont_fix bugs together."),
+  severity: hotspotSeverity.describe("Severity of open, fixed and wont_fix bugs together."),
+  open_severity: hotspotSeverity.optional().describe("Open actionable bugs by severity when rank_by=severity."),
+  open_verdicts: z.strictObject({ confirmed: placeCount, partial: placeCount, pending: placeCount }).optional()
+    .describe("Open actionable bugs by verdict when rank_by=severity."),
   ledgers: placeCount.describe("Ledgers with a report here."),
 });
 server.registerTool("hotspots", {
-  description: "Rank files or directories by actionable bugs at primary locations. Set actionable_only=false to count every report, including duplicates and refuted bugs. include_additional=true adds secondary locations. Each report counts once per place. Choose ledger_id or project_key.",
+  description: "Rank recorded files or directories by actionable bug count. Use rank_by=severity to prioritize urgent open bugs. Count each report once per place. Choose ledger_id or project_key. Paths can be historical. Check scan coverage with list_files.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
     dir: nonBlank.optional().describe("Only this directory and below. Absolute, or relative to repo_path when ledger_id is used."),
     depth: z.number().int().min(1).max(100).optional().describe("With group_by=dir: compare directories this many levels below dir, or below the repository root. Each location then counts in one directory only. Without it, parent directories are listed along with their children."),
     group_by: lenientEnum(["file", "dir"]),
+    rank_by: lenientEnum(["count", "severity"]).optional().describe("Default count. Severity compares open critical counts first, then high, medium, low and informational. Count breaks ties. Includes open_severity and open_verdicts."),
     include_additional: z.boolean().optional().describe("Default false; include secondary locations as well as primary locations."),
     actionable_only: z.boolean().optional().describe("Default true; count only open, unrefuted, non-duplicate bugs. False includes all recorded bugs."),
-    top: z.number().int().min(1).max(500).optional().describe("Default 25; maximum ranked files or directories returned."),
+    top: z.number().int().min(1).max(500).optional().describe("Places per page. Default 25, maximum 500."),
+    cursor: z.string().min(1).max(512).optional().describe("Pass next_cursor with the same scope, filters and ranking. Restart without it if results change."),
+    max_bytes: workBudget.describe("Limit UTF-8 JSON bytes of result_data including the cursor. Increase on BUDGET_TOO_SMALL."),
   }).refine(args => (args.ledger_id === undefined) !== (args.project_key === undefined), "Pass exactly one of ledger_id or project_key."),
   outputSchema: z.strictObject({
     group_by: z.enum(["file", "dir"]),
+    rank_by: z.enum(["count", "severity"]),
+    ...workBudgetOutput,
     actionable_only: z.boolean(),
     ledgers: z.number().int().min(1).describe("How many ledgers were searched."),
     total_entries: z.number().int().min(0).describe("Places with at least one counted bug, including those beyond top."),
+    returned: placeCount,
+    next_cursor: z.string().nullable(),
     top: z.array(z.union([hotspotEntry.extend({ file: z.string() }), hotspotEntry.extend({ dir: z.string() })])),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },

@@ -28,6 +28,54 @@ const bug = (ledger_id: string, path: string, changes: Partial<AddBugArgs> = {})
 type Top = ({ file?: string; dir?: string } & Record<string, unknown>)[];
 
 describe("hotspots as a heatmap", () => {
+  it("ranks open severity before limiting results and separates it from historical severity", () => {
+    const id = ledger("priority"), args = { ledger_id: id, group_by: "file" };
+    const noisy = "src/a.ts", urgent = "src/queues/q.ts";
+    const first = bug(id, noisy);
+    bug(id, noisy, { verdict: "partial" });
+    bug(id, noisy, { verdict: undefined, verdict_rationale: undefined, counter_evidence: undefined });
+    bug(id, noisy, { severity: "critical", verdict: "refuted" });
+    const repeat = bug(id, noisy, { severity: "critical" });
+    editBug(db, { ledger_id: id, bug_id: repeat, actor_id: "a", ...duplicateEditArgs(db, id, repeat, first) });
+    const fixed = bug(id, noisy, { severity: "critical" });
+    closeBug(db, { ledger_id: id, bug_id: fixed, resolution: "already_fixed", actor_id: "a" });
+    bug(id, urgent, { severity: "critical", additional_locations: [{ path: urgent, start_line: 5 }] });
+    bug(id, "gui/src/g.ts", { severity: "high" });
+    expect(hotspots(db, { ...args, top: 1 }).top).toMatchObject([{ file: noisy }]);
+    for (const actionable_only of [true, false]) {
+      const ranked = { ...args, rank_by: "severity", actionable_only, include_additional: true };
+      expect(hotspots(db, { ...ranked, top: 1 }).top).toMatchObject([{ file: urgent, open_severity: { critical: 1 } }]);
+      expect(hotspots(db, ranked).top).toMatchObject([
+        { file: urgent, open: 1, open_verdicts: { confirmed: 1, partial: 0, pending: 0 } },
+        { file: "gui/src/g.ts", open_severity: { high: 1 } },
+        { file: noisy, open: 3, severity: { critical: 1 }, open_severity: { critical: 0, low: 3 },
+          open_verdicts: { confirmed: 1, partial: 1, pending: 1 } },
+      ]);
+    }
+  });
+
+  it("pages across the 500-place limit without losing ties and rejects changed rankings", () => {
+    const id = ledger("wide"), args = { ledger_id: id, group_by: "file" };
+    for (let n = 0; n < 501; n++) {
+      const path = `src/file-${n}.ts`;
+      writeFileSync(join(outer, path), "first\nsecond\nthird\n");
+      bug(id, path, { severity: n === 500 ? "critical" : "low" });
+    }
+    const first = hotspots(db, { ...args, top: 500 });
+    expect(first).toMatchObject({ returned: 500, total_entries: 501, next_cursor: expect.any(String) });
+    const cursor = first.next_cursor!;
+    const last = hotspots(db, { ...args, cursor });
+    expect(last).toMatchObject({ returned: 1, next_cursor: null, top: [{ file: "src/file-500.ts" }] });
+    expect(new Set(([...first.top, ...last.top] as Top).map(e => e.file)).size).toBe(501);
+    expect(hotspots(db, { ...args, rank_by: "severity" }).top[0]).toMatchObject({ file: "src/file-500.ts" });
+    for (const change of [{ group_by: "dir" }, { include_additional: true }, { actionable_only: false }, { rank_by: "severity" }, { dir: "src" }]) {
+      expect(() => hotspots(db, { ...args, ...change, cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    }
+    expect(() => hotspots(db, { ...args, cursor: "bad" })).toThrowError(expect.objectContaining({ code: "INVALID_CURSOR" }));
+    bug(id, "src/file-500.ts");
+    expect(() => hotspots(db, { ...args, cursor })).toThrowError(expect.objectContaining({ code: "CURSOR_STALE" }));
+  });
+
   it("separates real bugs from false alarms and duplicates, and ranks by real bugs", () => {
     const id = ledger("one"), first = bug(id, "src/a.ts", { severity: "critical" });
     bug(id, "src/a.ts", { verdict: "refuted" }); bug(id, "src/a.ts", { verdict: "refuted" });
