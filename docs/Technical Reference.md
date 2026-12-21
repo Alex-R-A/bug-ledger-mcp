@@ -1129,6 +1129,12 @@ If the database moved, stop all writers and verify the file and its SQLite
 sidecars before correcting `LEDGER_DB` in every affected client's settings.
 Run `doctor`, restart the clients and confirm the path in `server_info`.
 
+If a Node installation was removed, close the clients. Restore Node or correct
+the Node command in each settings file listed by `doctor`. Leave `LEDGER_DB`
+unchanged. Run `doctor` again before switching releases. A rollback keeps
+each client's Node command. You can still run `backup` from a working
+installation if the registered database is accessible.
+
 Start by asking the connected LLM for `server_info`, the tool name, the arguments
 that failed and the exact error. Keep evidence of a failed request before
 retrying it. A response can fail after a database write has committed, so check
@@ -1146,6 +1152,7 @@ The same retry protection is available for `close_ledger`, `reopen_ledger`,
 `add_bug_reference` and `add_related_link`. Supply an `actor_id` with the
 request ID for ledger closure and reopening. A replay returns the historical
 result, even if another worker later changed the ledger or removed the link.
+Use `ledger_summary` to check whether the ledger is currently open or closed.
 Without a request ID, a delayed retry can reverse that later decision.
 
 For `add_list_item`, pair `request_id` with `expected_ledger_id` for both tasks

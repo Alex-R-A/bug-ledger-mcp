@@ -15,6 +15,7 @@ const harnesses = ["codex", "claude", "gemini", "antigravity", "opencode"];
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const missingCodex = "Error: No MCP server named 'ledger' found.";
+const shellQuote = path => "'" + path.replaceAll("'", "'\\''") + "'";
 function stop(message) { throw new Error(message); }
 
 function requestFrom(args) {
@@ -175,7 +176,9 @@ function memberEnd(source, position) {
 function findCommand(command) {
   for (const directory of (process.env.PATH ?? "").split(delimiter)) {
     if (!directory) continue;
-    const path = join(directory, command);
+    // Codex runs in a temporary directory. Anchor relative PATH entries here,
+    // leaving symlinks and any following .. for the filesystem to resolve.
+    const path = (isAbsolute(directory) ? directory : process.cwd() + sep + directory) + sep + command;
     try {
       if (!statSync(path).isFile()) continue;
       accessSync(path, constants.X_OK);
@@ -222,7 +225,8 @@ async function inventory() {
     if (process.env[key] !== undefined) absolute(process.env[key], key);
   }
   const paths = {
-    codex: join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml"),
+    // Codex resolves CODEX_HOME on disk. join() would collapse symlink/.. first.
+    codex: (process.env.CODEX_HOME || join(homedir(), ".codex")) + sep + "config.toml",
     claude: optionalStat(claudeLegacy) ? claudeLegacy : claudeJson,
     gemini: join(process.env.GEMINI_CLI_HOME || homedir(), ".gemini", "settings.json"),
     antigravity: process.env.LEDGER_AGY_CONFIG ?? join(homedir(), ".gemini", "config", "mcp_config.json"),
@@ -288,7 +292,20 @@ function savedPaths(item, all, action) {
   }
   if (action === "backup") return { database };
   const { node } = registeredCommand(item);
-  if (gone(node)) stop(`${item.harness} uses Node at ${node}, which no longer exists. Restore Node or correct its command in ${item.saved.path}. Keep LEDGER_DB at ${database}.`);
+  const missingNode = gone(node), missingServer = gone(server);
+  if (missingNode || missingServer) {
+    // A release switch keeps each client's Node command. Report all missing
+    // runtimes before suggesting a rollback that would require them.
+    const missing = all.filter(other => other === item ? missingNode : gone(registeredCommand(other).node));
+    if (missing.length) {
+      const details = missing.map(other => {
+        const db = savedEnvironment(other)?.LEDGER_DB;
+        return `${other.harness} uses Node at ${registeredCommand(other).node}, which no longer exists. Settings: ${other.saved.path}.` +
+          (typeof db === "string" && isAbsolute(db) ? ` LEDGER_DB: ${db}.` : "");
+      });
+      stop(details.join("\n") + "\nClose clients. Restore Node or correct each listed command. Leave LEDGER_DB unchanged and rerun doctor.");
+    }
+  }
   if (action === "--registered-database" || action === "--setup") {
     // Check the saved command without executing it during registration.
     const executable = isAbsolute(node) ? node : findCommand(node);
@@ -297,7 +314,7 @@ function savedPaths(item, all, action) {
       accessSync(executable, constants.X_OK);
     } catch { stop(`${item.harness}: configured Node is not executable at ${node}. Correct its command in ${item.saved.path}.`); }
   }
-  if (gone(server)) {
+  if (missingServer) {
     // Rollback validates the replacement against a copy of the database. It never runs the old server.
     if (action === "rollback") return { database, server: absolute(server, "Registered server") };
     const affected = all.filter(other => gone(registeredCommand(other).server)).map(other => other.harness);
@@ -546,9 +563,12 @@ function updatedSource(item, server) {
       source = source.replace(pattern, change);
     };
     if (original !== server) {
-      const quoted = JSON.stringify(original);
-      if (source.split(quoted).length !== 2) stop("codex: cannot isolate the registered Ledger path.");
-      source = source.replace(quoted, () => JSON.stringify(server));
+      // Codex can write a TOML literal string when the path contains double quotes.
+      const forms = [JSON.stringify(original)];
+      if (!/['\r\n]/.test(original)) forms.push("'" + original + "'");
+      const matches = forms.filter(token => source.includes(token));
+      if (matches.length !== 1 || source.split(matches[0]).length !== 2) stop("codex: cannot isolate the registered Ledger path.");
+      source = source.replace(matches[0], () => JSON.stringify(server));
     }
     if (!guarded(item)) {
       if (own(item.entry.env, guardKey)) {
@@ -802,7 +822,7 @@ async function maintenance(action, args, all, registered, shared) {
       server: shared.server, configured_commit: info.commit, running_commit: running ?? null, startup_probe: probe ? "passed" : "skipped",
       disabled_clients: disabled, missing_existing_db_guard: problems }, null, 2));
     if (disabled.length) stop("Ledger is disabled in " + disabled.join(", ") + ". Enable it there if intended, then rerun doctor.");
-    if (problems.length) stop("Repair the missing database guard with upgrade --server " + JSON.stringify(shared.server));
+    if (problems.length) stop("Repair the missing database guard with upgrade --server " + shellQuote(shared.server));
     if (running && running !== info.commit) stop("Running build differs from saved build. Restart the client and recheck server_info.");
     if (!running) console.error("Running build unverified. Compare server_info or pass --running-commit.");
     return;
@@ -846,7 +866,7 @@ async function maintenance(action, args, all, registered, shared) {
   if (current.dev !== original.dev || current.ino !== original.ino) stop("Database replaced during upgrade. No clients changed.");
   const changed = updateClients(all, registered, target);
   console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + info.commit + "." + restart);
-  if (action === "upgrade") console.log("To switch back, run rollback --server '" + shared.server.replaceAll("'", "'\\''") + "'");
+  if (action === "upgrade") console.log("To switch back, run rollback --server " + shellQuote(shared.server));
 }
 
 async function main() {
@@ -883,7 +903,7 @@ async function main() {
   request.database ??= process.env.LEDGER_DB;
   if (shared && request.server !== undefined && existingFile(request.server, "--server") !== shared.server) {
     const cli = join(dirname(shared.server), "../scripts/cli.mjs");
-    const hint = basename(dirname(shared.server)) === "dist" && optionalStat(cli)?.isFile() ? " at " + JSON.stringify(cli) : "";
+    const hint = basename(dirname(shared.server)) === "dist" && optionalStat(cli)?.isFile() ? " at " + shellQuote(cli) : "";
     stop(shared.harness + " uses server " + shared.server + ". This copy is " + request.server +
       ". To add a client, run setup from the registered release" + hint +
       ". Use upgrade --server only if you intend to switch all active registrations (" +

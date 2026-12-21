@@ -88,7 +88,7 @@ async function setup(args) {
   const missing = ["native-capture.node", "db-file-helper"].filter(name => !existsSync(nativeHelperPath(name)));
   if (missing.length > 0) {
     fail(`no native helpers for ${process.platform}-${process.arch} (missing ${missing.join(", ")}). `
-      + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Run build-native with this installation's CLI at " + JSON.stringify(join(here, "cli.mjs")) + ".");
+      + "Prebuilt helpers cover macOS and glibc Linux on arm64 and x64. Run node '" + join(here, "cli.mjs").replaceAll("'", "'\\''") + "' build-native");
   }
   database ??= process.env.LEDGER_DB;
   if (database !== undefined) {

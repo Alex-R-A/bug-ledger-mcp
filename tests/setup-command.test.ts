@@ -131,6 +131,59 @@ describe("bug-ledger-mcp setup", () => {
     ok(run(["setup", "claude"], { env }));
   });
 
+  it.each(["symlink before ..", "relative PATH", "literal TOML path"])("keeps the Codex registration through setup and upgrade with a %s", scenario => {
+    const profile = join(home, "real/work");
+    mkdirSync(profile, { recursive: true });
+    mkdirSync(join(home, "real/child"));
+    symlinkSync(join(home, "real/child"), join(home, "alias"));
+    const env = {
+      CODEX_HOME: scenario === "symlink before .." ? home + "/alias/../work" : profile,
+      PATH: scenario === "relative PATH" ? "./bin" : join(home, "bin"),
+    };
+    const database = join(home, "existing.db");
+    openDb(database).close();
+    const literal = scenario === "literal TOML path";
+    const from = literal ? copyPackage('release "one"') : pkg;
+    const original = join(from, "dist/index.js");
+    const token = literal ? "'" + original + "'" : JSON.stringify(original);
+    const config = join(profile, "config.toml");
+    const source = `[mcp_servers.ledger]
+command = ${JSON.stringify(node)}
+args = [${token}] # keep
+[mcp_servers.ledger.env]
+LEDGER_DB = ${JSON.stringify(database)}
+LEDGER_REQUIRE_EXISTING_DB = "1"
+`;
+    writeFileSync(config, source);
+    mkdirSync(join(home, "bin"));
+    // Read the active or staged file in the child, as codex mcp get does.
+    writeFileSync(join(home, "bin/codex"), `#!${node}
+      if (process.argv.slice(2).join(" ") !== "mcp get ledger --json") process.exit(9);
+      const text = require("node:fs").readFileSync(process.env.CODEX_HOME + "/config.toml", "utf8");
+      const arg = text.match(/^args = \\[([^\\n]+)\\] # keep$/m)[1];
+      const server = arg.startsWith("'") ? arg.slice(1, -1) : JSON.parse(arg);
+      console.log(JSON.stringify({name: "ledger", transport: {command: process.execPath, args: [server],
+        env: {LEDGER_DB: ${JSON.stringify(database)}, LEDGER_REQUIRE_EXISTING_DB: "1"}}}));
+    `, { mode: 0o700 });
+    ok(run(["setup", "claude"], { from, env }));
+    expect(claude().env.LEDGER_DB).toBe(database);
+    expect(existsSync(defaultDatabase())).toBe(false);
+    expect(JSON.parse(ok(run(["doctor"], { from, env })))).toMatchObject({ clients: ["codex", "claude"], database });
+    const target = join(copyPackage("next"), "dist/index.js");
+    if (literal) {
+      const ambiguous = source + "# " + JSON.stringify(original) + "\n";
+      writeFileSync(config, ambiguous);
+      refused(run(["upgrade", "--server", target], { from, env }));
+      expect(readFileSync(config, "utf8")).toBe(ambiguous);
+      expect(claude().args).toEqual([original]);
+      writeFileSync(config, source);
+    }
+    ok(run(["upgrade", "--server", target], { from, env }));
+    expect(readFileSync(config, "utf8")).toBe(source.replace(token, JSON.stringify(target)));
+    expect(claude().args).toEqual([target]);
+    expect(existsSync(join(home, "work"))).toBe(false);
+  });
+
   it("prepares a new Codex profile and identifies the database if registration fails", () => {
     const database = join(home, "my work.db"), env = { PATH: home, CODEX_HOME: join(home, "new profile/codex") };
     writeFileSync(join(home, "codex"), `#!${node}
@@ -880,6 +933,41 @@ describe("bug-ledger-mcp setup", () => {
     expect(readFileSync(join(home, ".claude.json"), "utf8")).toBe(settings);
     writeFileSync(join(home, ".claude.json"), "{}"); ok(run(["setup", "claude"])); const second = copyPackage("second"); rmSync(join(home, "first"), { recursive: true });
     expect(refused(run(["setup", "claude"], { from: second }))).toContain(`a Ledger server at ${join(home, "first")}`);
+  });
+
+  it("reports every missing Node command before recommending rollback", () => {
+    ok(run(["setup", "claude"]));
+    ok(run(["setup", "opencode"]));
+    const from = copyPackage("next");
+    const files = [join(home, ".claude.json"), join(home, ".config/opencode/opencode.jsonc")];
+    const originals = files.map(file => readFileSync(file, "utf8"));
+    const nodes = [join(home, "one/node"), join(home, "two/node")];
+    files.forEach((file, i) => writeFileSync(file, originals[i].replace(node, nodes[i])));
+    rmSync(join(pkg, "dist/index.js"));
+    const message = refused(run(["doctor"], { from }));
+    for (const path of [...files, ...nodes, defaultDatabase()]) expect(message).toContain(path);
+    expect(message).not.toContain("rollback --server");
+    expect(ok(run(["backup"], { from }))).toContain("Verified Ledger backup");
+    writeFileSync(files[0], originals[0]);
+    const partial = refused(run(["doctor"], { from }));
+    expect(partial).toContain(nodes[1]);
+    expect(partial).not.toContain("rollback --server");
+    writeFileSync(files[1], originals[1]);
+    expect(refused(run(["doctor"], { from }))).toContain("rollback --server");
+  });
+
+  it("quotes the guard repair command for the shell", () => {
+    const from = copyPackage("release $HOME's copy");
+    ok(run(["setup", "claude"], { from }));
+    const entry = claude();
+    delete entry.env.LEDGER_REQUIRE_EXISTING_DB;
+    writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { ledger: entry } }));
+    const error = refused(run(["doctor"], { from }));
+    const hint = error.match(/upgrade --server .+/)?.[0];
+    expect(hint).toBeDefined();
+    const parsed = spawnSync("/bin/sh", ["-c", 'set -- ' + hint + '\n[ "$#" = 3 ] && printf %s "$3"'], { env: { HOME: home }, encoding: "utf8" });
+    expect(parsed.status, parsed.stderr).toBe(0);
+    expect(parsed.stdout).toBe(join(from, "dist/index.js"));
   });
 
   it("says when a client still uses another installed copy instead of calling it installed", () => {

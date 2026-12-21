@@ -626,7 +626,7 @@ server.registerTool("find_ledgers", {
 }, (args) => run(() => findLedgers(db, args)));
 
 server.registerTool("ledger_summary", {
-  description: "Get one ledger's bug totals, verdict and resolution counts, severity breakdowns, task progress and pending queue count. Use severity_counts for whole-ledger totals and search_bugs(reporter_actor) for one reporter.",
+  description: "Get one ledger's current status, bug totals, verdict and resolution counts, severity breakdowns, task progress and pending queue count. Use severity_counts for whole-ledger totals and search_bugs(reporter_actor) for one reporter.",
   inputSchema: z.strictObject({ ledger_id: nonBlank }),
   outputSchema: ledgerRecord.extend({
     total_bugs: z.number().int().min(0),
@@ -774,7 +774,7 @@ server.registerTool("remaining_work", {
 },(args)=>run(()=>remainingWork(db,args)));
 
 server.registerTool("close_ledger", {
-  description: "Seal a completed audit against ordinary writes. Refuses while actionable bugs, unfinished tasks including legacy tasks without a status, or unfinished queue entries remain; optional file coverage does not block closure. Use reopen_ledger to resume. Supply request_id and actor_id together so that you can retry safely after a lost response. A retry without them could close the ledger again after someone reopened it.",
+  description: "Seal an audit against ordinary writes. Actionable bugs, unfinished tasks (including legacy tasks without a status) and unfinished queue entries block closure. File coverage is optional. Use reopen_ledger to resume. Supply request_id and actor_id and reuse both on retries to avoid closing a reopened ledger. Replays return the original status. Check ledger_summary for current status.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     request_id: writeRequestId.optional(),
@@ -789,7 +789,7 @@ server.registerTool("close_ledger", {
 }, (args) => run(() => closeLedgerIntent(db, args)));
 
 server.registerTool("reopen_ledger", {
-  description: "Resume a closed audit so normal reporting and updates are accepted again. Individual bug and task states are unchanged. Supply request_id and actor_id together to recover an uncertain result without reversing a later closure.",
+  description: "Resume normal writes to a closed audit. Bug and task states stay unchanged. Supply request_id and actor_id and reuse both on retries to avoid undoing a later closure. Replays return the original status. Check ledger_summary for current status.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     request_id: writeRequestId.optional(),
