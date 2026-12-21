@@ -75,7 +75,7 @@ function guard(blocked: string, opts: ForceOpts, extra?: Record<string, unknown>
   // override surface and applies force internally. Guidance must name a door
   // the caller can actually open.
   throw new LedgerError(
-    `${blocked} Use correct_bug with override_reason for administrative overrides.`,
+    `${blocked} Use correct_bug with override_reason.`,
     {
       code: "FORCE_REQUIRED",
       retry: "manual_decision",
@@ -1747,7 +1747,7 @@ function applyDuplicateEdit(db: Db, ledgerId: string, seq: number, bug: BugRow, 
     guard(`Cannot duplicate-mark a bug whose resolution is "${bug.resolution}" without an audited correction.`, args);
   }
   if (bug.duplicate_of_uid != null) {
-    guard("duplicate_of is already set. Changing it requires force plus reason.", args,
+    guard("duplicate_of is already set. Changing the target requires changes.duplicate_of and expected_target_revision.", args,
       { canonical_bug_ref: resolveCanonical(bug.uid).ref });
   }
   // Store the target the actor supplied, not its current root. Reads derive the
@@ -2066,10 +2066,10 @@ export function closeBug(db: Db, args: CloseBugArgs) {
       });
     }
     if (bug.resolution !== "open" && bug.resolution !== r) {
-      guard(`Resolution is already "${bug.resolution}". Changing the disposition requires force plus reason.`, args);
+      guard(`Resolution is already "${bug.resolution}". To replace it, set changes.resolution.`, args);
     }
     if (args.commit_hash !== undefined && bug.commit_hash && args.commit_hash !== bug.commit_hash) {
-      guard(`A different commit hash ("${bug.commit_hash}") is already recorded. Replacing it requires force plus reason.`, args);
+      guard(`A different commit hash ("${bug.commit_hash}") is already recorded. To replace it, set changes.commit_hash.`, args);
     }
 
     if (r === bug.resolution && newHash === bug.commit_hash && newReason === bug.resolution_reason) {
@@ -3455,9 +3455,15 @@ function validateListMove(db: Db, item: WorkItemRow, targetListId: string): Set<
   return subtree.ids;
 }
 
-function listNameTaken(name:string,ledgerId:string):LedgerError{
-  return new LedgerError(`A root list named "${name}" already exists in ledger "${ledgerId}". Choose a different name or use list_lists to recover it.`,
-    {code:"LIST_NAME_TAKEN",field:"name",retry:"never",extra:{suggested_tools:["list_lists"]}});
+function listNameTaken(name: string, ledgerId: string, existingId?: string): LedgerError {
+  const recovery = existingId === undefined
+    ? "Use list_lists to find it."
+    : "Pass existing_list_id as list_id to list_items and verify the list before using it.";
+  return new LedgerError(`A root list named "${name}" already exists in ledger "${ledgerId}". ${recovery}`, {
+    code: "LIST_NAME_TAKEN", field: "name", retry: "never",
+    extra: existingId === undefined ? { suggested_tools: ["list_lists"] }
+      : { existing_list_id: existingId, suggested_tools: ["list_items", "list_lists"] },
+  });
 }
 
 export function createList(db: Db, args: { ledger_id: string; name: string; actor_id: string; data?: unknown; assigned_to?: string }) {
@@ -3468,8 +3474,9 @@ export function createList(db: Db, args: { ledger_id: string; name: string; acto
   const id = workId("L");
   immediateTx(db, () => {
     requireOpenLedger(db, args.ledger_id, {});
-    if(db.prepare("SELECT 1 FROM lists WHERE ledger_id=? AND parent_item_id IS NULL AND name=?").get(args.ledger_id,args.name.trim()))
-      throw listNameTaken(args.name.trim(),args.ledger_id);
+    const existing = db.prepare("SELECT id FROM lists WHERE ledger_id=? AND parent_item_id IS NULL AND name=?")
+      .get(args.ledger_id, args.name.trim()) as { id: string } | undefined;
+    if (existing) throw listNameTaken(args.name.trim(), args.ledger_id, existing.id);
     const at = nowIso();
     try{db.prepare(`INSERT INTO lists
       (id,ledger_id,name,data_json,assigned_to,created_by,parent_item_id,created_at)

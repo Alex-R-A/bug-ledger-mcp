@@ -363,7 +363,7 @@ CHOOSE THE SMALLEST READ
 - server_info: confirm the running build, schema and canonical database path.
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
 - ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
-- remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. Pass assigned_to=null for unassigned work. On remaining_work and list_items, max_bytes selects previews of the first nonblank line and limits the entire result_data including the cursor.
+- remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. assigned_to=null includes blocked bugs. Check work_state and blocking_reason with search_bugs before taking work. On remaining_work and list_items, max_bytes selects previews of the first nonblank line and limits the entire result_data including the cursor.
 - search_prior_work: compare earlier bugs and tasks before assigning work. Pass ledger_ids and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
 - search_prior_work includes bug and task notes. search_task_notes=false skips only task notes. For nested task strings repeat with data_mode=values and no cursor. Follow each excerpt's reader with expected_hash and offset 0. Read task notes with read_attachment(attachment_id=note_id) and bug notes with read_bug_note(note_id). For fields use read_list_item_field with item_id=record_id or read_bug_field with ledger_id and bug_id=record_id. Recheck current ownership.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
@@ -474,7 +474,7 @@ WORK LISTS AND COVERAGE
 - To remove a list that still has entries, remove each entry first with remove_list_item, including completed tasks, then call remove_list. Nothing is removed recursively; list_work_history keeps a snapshot.
 - add_files tracks existing paths, absolute or repository-relative. For a Git inventory, run with all_tracked=true and optional dir. Repeat after additions or renames. Check rejected. Existing paths and completion history remain.
 - list_files(assigned_to=null) finds unassigned scans. assign_files sets the new worker in assigned_to (null clears it). To guard all selected pending files, set expected_assigned_to to the current worker or null for unassigned. Reuse request_id only for exact retries.
-- mark_files_done preserves assigned_to unless overridden. Guard pending files with expected_assigned_to and expected_hashes from list_files(check_files=true) before review. reset_files clears completion and assignee. Copy path, done_at, done_by and any completion_id from list_files(status=done) into expected_completions. Use a new request_id for the next scan.
+- mark_files_done preserves assigned_to unless overridden. Guard pending files with expected_assigned_to and expected_hashes from list_files(check_files=true) before review. reset_files clears completion and assignee. Copy path, done_at, done_by and any completion_id from list_files(status=done) into expected_completions. Keyed retries return the original result. Check list_files(status=all) for current state. Use a new request_id for the next scan.
 - list_files defaults to pending and returns filtered results plus whole-ledger coverage counts. Use mark_files_done(capture_hashes=true) to save file hashes at completion. Later use list_files(status=done,check_files=true) for file_changed. Null means unknown. Coverage is advisory, not an exclusive reservation and not bug/task completion.
 
 QUEUES
@@ -762,7 +762,7 @@ server.registerTool("remaining_work", {
   description:"List actionable bugs and unfinished tasks by ledger_id or project_key, including closed ledgers. Exact stored project keys win before normalized fallback. Legacy tasks without a status count until done. pending_queue_items counts unfinished queue entries separately. Find them with list_queues and list_queue_items. Check scan coverage with list_files. Restart without a cursor on CURSOR_STALE.",
   inputSchema:z.strictObject({
     ledger_id:nonBlank.optional(),project_key:storedLookupText.optional(),kind:lenientEnum(["bug","task"]).optional(),
-    created_by:nonBlank.optional(),assigned_to:nullableNonBlank.optional().describe("Pass null for unassigned work. Omit for all assignees."),max_bytes:workBudget,limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
+    created_by:nonBlank.optional(),assigned_to:nullableNonBlank.optional().describe("Omit for all assignees. Null includes all unassigned work, even blocked bugs. Check work_state and blocking_reason with search_bugs."),max_bytes:workBudget,limit:z.number().int().min(1).max(500).optional(),cursor:cursorInput.optional(),
   }),
   outputSchema:z.strictObject({
     ...workBudgetOutput,
@@ -932,7 +932,7 @@ server.registerTool("append_bug_locations", {
 }, args => run(() => appendBugLocations(db, args)));
 
 server.registerTool("list_bugs", {
-  description: "Browse compact summaries and current revisions within one ledger, by default only actionable ones: open, not refuted and not marked duplicate. If total is 0, the ledger may still hold resolved, refuted or duplicate bugs; set actionable_only=false to see them. Use get_bugs for full evidence or search_bugs for cross-ledger and full-text searches.",
+  description: "Browse summaries and revisions in one ledger. Defaults to open, unrefuted, non-duplicate bugs, including blocked work. Set actionable_only=false to include other reports even if total was 0. Use get_bugs for full evidence or search_bugs for work_state, blocking_reason, cross-ledger and full-text searches.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     severity: severity.optional(),
@@ -1206,7 +1206,7 @@ const correctionChanges = z.strictObject({
   confidence: confidence.optional().describe("Administrative correction of a miscalibrated confidence; the prior value is preserved in the edit log."),
   categories: z.array(category).min(1).optional(),
   resolution: resolution.optional(),
-  resolution_reason: nullableNonBlank.optional(),
+  resolution_reason: nullableNonBlank.optional().describe("Required when changing to wont_fix. Optional for already_fixed. Omit when changing to fixed or open."),
   commit_hash: nullableNonBlank.optional().describe("Git resolves HEAD and unambiguous hexadecimal IDs. Use top-level verify_commit=false for external references. Null clears the stored hash."),
   duplicate_of: qualifiedBugInput.nullable().optional().describe("Qualified duplicate target, including another ledger; null clears duplicate status. Setting a target requires top-level expected_target_revision."),
   title: nonBlank.optional(),
@@ -1389,7 +1389,7 @@ server.registerTool("add_files", {
 }, (args) => run(() => addScanTargets(db, args)));
 
 server.registerTool("assign_files", {
-  description: "Assign tracked pending files before scanning. Set assigned_to=null to clear. Set expected_assigned_to=null to require unassigned files. Skips completed and unknown paths. Assignments are advisory. Use a queue for exclusive reservations.",
+  description: "Assign pending files. Set assigned_to=null to clear or expected_assigned_to=null to require unassigned files. Skips completed and unknown paths. Keyed retries return the original result. Check list_files(status=all) for current assignments. Use a queue for exclusive reservations.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank, paths: z.array(nonBlank).min(1).max(1000).describe("Copy tracked paths from list_files."),
     actor_id: actor, assigned_to: nullableNonBlank.describe("Worker label, or null to clear."),
@@ -1404,7 +1404,7 @@ server.registerTool("assign_files", {
 }, args => run(() => assignFiles(db, args)));
 
 server.registerTool("mark_files_done", {
-  description: "Record completion of tracked audit files, optionally naming the responsible agent. Use capture_hashes=true to detect later file changes. Pass each path as it was given to add_files. Already-done files retain their original completion and assignee; reset before redispatch. Unknown paths are returned in not_tracked. Supply request_id to recover an uncertain completion without reapplying it after a later reset; use a new ID for a new scan.",
+  description: "Mark tracked paths from add_files done. Use capture_hashes=true to detect later edits. Completed files keep their assignee and completion until reset. Unknown paths appear in not_tracked. Retrying a request_id returns the original counts even after a reset. Check list_files(status=all) for current coverage. Use a new ID for a new scan.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
@@ -1425,7 +1425,7 @@ server.registerTool("mark_files_done", {
 }, (args) => run(() => markFilesScanned(db, args)));
 
 server.registerTool("reset_files", {
-  description: "Return completed scan files to pending and clear their assignee for another scan. Pass each path as it was given to add_files. Supply actor_id and request_id to recover an uncertain retry without clearing a later completion. Use a new request_id for a new reset. Without a key, delayed retries can reset later work.",
+  description: "Return completed paths from add_files to pending and clear their assignee. Reuse actor_id and request_id to recover the original counts without clearing later completions. Check list_files(status=all) for current coverage. Use a new ID for a new reset. Unkeyed retries can reset later work.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     paths: z.array(nonBlank).min(1).max(1000),
@@ -1663,7 +1663,7 @@ server.registerTool("list_queue_items", {
 }, args => run(() => listQueueItems(db, args)));
 
 server.registerTool("create_list", {
-  description: "Create a root ordered work list with optional opaque JSON metadata and advisory assignment. Use add_list_item with kind=list for a nested list.",
+  description: "Create an ordered root list with optional JSON data and advisory assignment. Names are trimmed and case-sensitive within a ledger. On LIST_NAME_TAKEN, check existing_list_id with list_items before reuse. Use add_list_item with kind=list for a nested list.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, name: nonBlank, actor_id: actor, data:boundedJson.optional(), assigned_to:nonBlank.optional() }),
   outputSchema: z.strictObject({ list_id: z.string() }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

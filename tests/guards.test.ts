@@ -317,9 +317,10 @@ describe("resolution-axis edges", () => {
     } catch (error) {
       const payload = (error as LedgerError).toPayload() as { code: string; error: string; example: Record<string, string> };
       expect(payload.code).toBe("FORCE_REQUIRED");
-      expect(payload.error).toBe(
-        "Resolution is already \"fixed\". Changing the disposition requires force plus reason. Use correct_bug with override_reason for administrative overrides.",
-      );
+      expect(payload.error).toContain('Resolution is already "fixed"');
+      expect(payload.error).toContain("changes.resolution");
+      expect(payload.error).toContain("correct_bug with override_reason");
+      expect(payload.error).not.toMatch(/\bforce\b/i);
       expect(payload.example).toMatchObject({ tool: "correct_bug" });
     }
   });

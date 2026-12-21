@@ -96,6 +96,19 @@ async function stageFileAttachment(evidence: Buffer) {
 }
 
 describe("customer workflow features through the compiled MCP SDK", () => {
+  it("recovers only the matching root list after an uncertain creation", async () => {
+    const args = { ledger_id: ledger, name: "plan", actor_id: actor };
+    const other = await call<{ ledger_id: string }>("create_ledger", { project_key: "customer-sdk", repo_path: repo, name: "other plan" });
+    await call("create_list", { ...args, ledger_id: other.ledger_id });
+    const parent = await call<{ list_id: string }>("create_list", { ...args, name: "Plan" });
+    await call("add_list_item", { ...parent, kind: "list", content: args.name, actor_id: actor });
+    const root = await call<{ list_id: string }>("create_list", { ...args, name: " plan " });
+    await failure("create_list", { ...args, actor_id: "another worker" }, "LIST_NAME_TAKEN", {
+      existing_list_id: root.list_id, field: "name", suggested_tools: expect.arrayContaining(["list_items"]),
+    });
+    expect(await call("list_items", root)).toMatchObject({ list: { name: "plan", created_by: actor, parent_item_id: null }, total: 0 });
+  });
+
   it("pages budgeted searches across large task payloads without losing entries", async () => {
     const list = await call<{ list_id: string }>("create_list", { ledger_id: ledger, name: "large task data", actor_id: actor });
     const ids: string[] = [];
@@ -357,6 +370,29 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     const saved = await call("append_ledger_note", valid);
     expect(await call("append_ledger_note", valid)).toEqual(saved);
     expect(db.prepare("SELECT count(*) AS n FROM ledger_notes WHERE ledger_id=?").get(ledger)).toEqual({ n: 1 });
+  });
+
+  it("points rejected replacements to fields accepted by correct_bug", async () => {
+    const bug = await report("Recorded fix", initialVerdict);
+    const base = { ...address(bug), actor_id: actor, verify_commit: false, resolution: "fixed" };
+    const fixed = await call<{ revision: number }>("resolve_bug", { ...base, expected_revision: bug.revision, commit_hash: "external-1" });
+    await failure("resolve_bug", { ...base, expected_revision: fixed.revision, commit_hash: "external-2" }, "FORCE_REQUIRED",
+      { error: expect.stringMatching(/changes\.commit_hash.*correct_bug with override_reason/) });
+    const correction = { actor_id: actor, override_reason: "Checked the replacement" };
+    const updated = await call<{ revision: number }>("correct_bug", { ...address(bug), ...correction, expected_revision: fixed.revision, verify_commit: false,
+      changes: { commit_hash: "external-2" } });
+    const changeResolution = { ...address(bug), ...correction, expected_revision: updated.revision };
+    await failure("correct_bug", { ...changeResolution, changes: { resolution: "wont_fix" } }, "LEDGER_ERROR",
+      { field: "changes.resolution_reason", example: { changes: { resolution: "wont_fix", resolution_reason: expect.any(String) } } });
+    await call("correct_bug", { ...changeResolution, changes: { resolution: "wont_fix", resolution_reason: "By design" } });
+
+    const duplicate = await report("Duplicate"), original = await report("Original target"), replacement = await report("New target");
+    const marked = await call<{ revision: number }>("mark_duplicate", { ...address(duplicate), actor_id: actor, expected_revision: duplicate.revision,
+      canonical_bug_ref: address(original), expected_target_revision: original.revision });
+    const change = { ...address(duplicate), expected_revision: marked.revision, expected_target_revision: replacement.revision };
+    await failure("mark_duplicate", { ...change, actor_id: actor, canonical_bug_ref: address(replacement) }, "FORCE_REQUIRED",
+      { canonical_bug_ref: address(original), error: expect.stringMatching(/changes\.duplicate_of.*expected_target_revision.*correct_bug with override_reason/) });
+    await call("correct_bug", { ...change, ...correction, changes: { duplicate_of: address(replacement) } });
   });
 
   it("gives canonical and refuted recovery guidance before suggesting verification", async () => {
@@ -910,6 +946,11 @@ describe("customer workflow features through the compiled MCP SDK", () => {
     expect(input("find_queue_items").properties!.unfinished_with_resolved_bug.description).toContain("directly linked");
     expect(tool("get_queue_item").description).toContain("item_id=reference.record_id");
     expect(tool("list_files").description).toContain("New Git paths require add_files");
+    for (const name of ["assign_files", "mark_files_done", "reset_files"]) {
+      expect(tool(name).description).toMatch(/original.*list_files/);
+    }
+    expect(input("remaining_work").properties!.assigned_to.description).toContain("blocking_reason");
+    expect(tool("create_list").description).toContain("existing_list_id");
     expect(tool("search_prior_work").description).toContain("exact IDs from find_ledgers");
     expect(tool("get_compact_bugs").description).toContain("fields=[]");
     expect(tool("get_compact_bugs").description).toContain("reporter_actor");

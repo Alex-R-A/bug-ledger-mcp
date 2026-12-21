@@ -476,7 +476,8 @@ function applyResolutionCorrection(
   }
   if (targetResolution === "wont_fix" && !(targetReason ?? "").trim()) {
     throw new LedgerError("wont_fix requires resolution_reason.", {
-      example: { resolution: "wont_fix", resolution_reason: "intended behavior per product decision" },
+      field: "changes.resolution_reason",
+      example: { changes: { resolution: "wont_fix", resolution_reason: "intended behavior per product decision" } },
     });
   }
 

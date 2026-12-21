@@ -295,6 +295,11 @@ Use `remaining_work` with `assigned_to:null` to find unassigned bugs and
 pending tasks. Omit the filter to see all assignees. The separate queue count
 always covers the whole ledger or project.
 
+Unassigned bugs can be blocked or already in progress. To check before
+taking work, use `search_bugs` with the same scope (`ledger_ids` or
+`project_key`), `assigned_to:null`, `actionable_only:true` and
+`fields:["title","work_state","blocking_reason"]`. These labels are advisory.
+
 To monitor changes, take a cursor from `summarize_ledgers` and poll
 `list_bug_changes`. Its `triage_changes` stream shows duplicate and refutation
 edits, and moves between ledgers, alongside the separate filing and resolution
@@ -431,6 +436,12 @@ the same filters, including completions followed by reopening. If you receive a
 page. Keep your saved ID when a poll is empty. Set `include_values:false`
 to skip reading and returning the before and after snapshots.
 
+`create_list` trims root list names and compares them case-sensitively
+within a ledger. On `LIST_NAME_TAKEN`, pass `existing_list_id` as `list_id`
+to `list_items`. Check the creator and contents before reusing the list.
+Another worker may have created it. If the error omits the ID, use
+`list_lists` and look for a matching root with `parent_item_id:null`.
+
 `list_lists` and `search_tasks` order creation times by instant, then ID.
 Moving a nested list to a different parent advances its revision and those
 of its descendants. Refresh observations before assigning or removing them.
@@ -498,6 +509,11 @@ Omitting the guard allows reassignment. Ledger counts changed, unchanged
 and already completed files separately and lists unknown paths in
 `not_tracked`. Reuse the same `request_id` and arguments for an uncertain
 write. Completion preserves the label unless you supply `assigned_to`.
+
+Retries of `assign_files`, `mark_files_done` and `reset_files` with the
+same key and arguments return the original result. A saved `remaining:0`
+can predate a reset. Use `list_files` with `status:"all"` for current
+assignments and coverage.
 
 To guard completion, use `list_files` with `check_files:true` before reviewing
 the files. Save each `path` and `current_file_sha256`. Pass `mark_files_done`
