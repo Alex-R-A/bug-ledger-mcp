@@ -125,18 +125,18 @@ function parseConfig(saved, harness) {
     // An empty or comment-only file holds no settings yet, as with the previous parser.
     value = parse(source, errors, { allowTrailingComma: true, disallowComments: false, allowEmptyContent: true });
     if (value === undefined && errors.length === 0) value = {};
-    if (errors.length) stop(`${saved.label}: invalid global JSONC configuration.`);
+    if (errors.length) stop(`${saved.label}: invalid global JSONC configuration in ${JSON.stringify(saved.requested)}.`);
   } else {
     // Gemini CLI reads settings by stripping comments, then running JSON.parse; mirror that exactly.
     try { value = JSON.parse(harness === "gemini" ? stripComments(source) : source); }
-    catch { stop(`${saved.label}: invalid global JSON configuration.`); }
+    catch { stop(`${saved.label}: invalid global JSON configuration in ${JSON.stringify(saved.requested)}.`); }
   }
-  if (!isObject(value)) stop(`${saved.label}: global configuration must contain an object.`);
+  if (!isObject(value)) stop(`${saved.label}: global configuration must contain an object. Check ${JSON.stringify(saved.requested)}.`);
   // An empty opencode file has no tree and no registrations; insertedSource refuses to edit it.
   const tree = configTree({ source });
   const unique = (object, name) => {
     const matches = properties(object).filter((property) => propertyName(property) === name);
-    if (matches.length > 1) stop(`${saved.label}: duplicate Ledger configuration keys are ambiguous.`);
+    if (matches.length > 1) stop(`${saved.label}: duplicate Ledger configuration keys are ambiguous. Check ${JSON.stringify(saved.requested)}.`);
     return matches[0]?.children?.[1];
   };
   const container = unique(tree, jsonc ? "mcp" : "mcpServers");

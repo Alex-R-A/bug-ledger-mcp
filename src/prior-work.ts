@@ -299,6 +299,9 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     const digest = createHash("sha256");
     let first: Match | undefined, dataMatch: Match | undefined, noteMatch: Match | undefined, exact: Match | undefined;
     const byTerm = new Map<number, Match>();
+    // Each visit has a distinct path array, including notes whose path is always ["text"].
+    // Keep at most four visible matches plus four pointers, only for the current page.
+    const matches = display ? new Map<string[], ReturnType<typeof preview>>() : undefined;
     let latest: Source | undefined, noteCount = 0, matchingFields = 0, mentionsTarget = false;
     let resolution: unknown = null;
     const remember = (source: Source, start: number, end: number) => {
@@ -314,6 +317,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
       if (passage) {
         matchingFields++;
         const m = { source, passage };
+        if (matches && matches.size < 8) matches.set(field_path, preview(source, passage));
         if (display) for (const id of passage.terms) if (!byTerm.has(id)) byTerm.set(id, m);
         if (isData) dataMatch = best(dataMatch, m);
         else first = best(first, m);
@@ -388,7 +392,9 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     const add = (m: Match | undefined) => {
       if (!m || shown.has(m.source)) return;
       shown.add(m.source);
-      excerpts.push(preview(m.source, m.passage));
+      const match = m.passage.terms.length ? matches?.get(m.source.field_path) : undefined;
+      if (match) matches?.delete(m.source.field_path);
+      excerpts.push(match ?? preview(m.source, m.passage));
       for (const term of m.passage.terms) covered.add(term);
     };
     add(dataMatch); add(first); add(noteMatch); add(exact);
@@ -396,6 +402,8 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     if (latest && !shown.has(latest)) { shown.add(latest); excerpts.push(preview(latest)); }
     const visibleNotes = excerpts.filter(e => e.note_id).length;
     const renderedMatches = excerpts.filter(e => e.terms.length).length;
+    const otherMatches = matches && [...matches.values()].slice(0, 4).map(({ reader, field_path, note_id, offset, expected_hash }) =>
+      ({ reader, field_path, ...(note_id !== undefined && { note_id }), offset, expected_hash }));
     const allCitations = [...citations.values()];
     const title = "uid" in row ? row.title ?? fail("Missing stored title.", "title", "INVALID_STORED_FIELD") : row.content;
     const taskDecision = decision(resolution);
@@ -424,6 +432,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
         ...(mentionsTarget ? ["mentions_input"] : []), ...(fileHits.size ? ["path"] : []), ...(matchedTags.length ? ["tag"] : []),
         ...(ordinary.size ? ["text"] : []), ...(data.size ? ["data"] : [])],
       excerpts, omitted_matching_fields: matchingFields - renderedMatches,
+      ...(otherMatches?.length && { other_matches: otherMatches }),
       links: relations.slice(0, 8), omitted_links: Math.max(0, relations.length - 8),
       citations: allCitations.slice(0, 8), omitted_citations: Math.max(0, citations.size - 8),
       incomplete: clipped || title.length > 100, truncated: false };
@@ -494,11 +503,13 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   const tooSmall = (): never => fail("Increase max_bytes or narrow the questions or scope to fit a result and continuation.", "max_bytes", "BUDGET_TOO_SMALL");
   const hydrate = (c: Candidate) => inspect(read.one(c.address), "display")!.hit;
   const results: (Hit | Stub)[] = [];
+  const withPointers = new Map<number, Hit>();
   for (let i = start; i < total && results.length < limit; i++) {
-    const hit = hydrate(candidates[i]);
+    const { other_matches, ...hit } = hydrate(candidates[i]);
     const previewHash = data_mode === "off" && "data_keys" in hit ? JSON.stringify(hit.data_keys) : undefined;
     if (fits([...results, hit])) {
       if (previewHash !== undefined) evidence.update(previewHash).update("\n");
+      if (other_matches) withPointers.set(results.length, { ...hit, other_matches });
       results.push(hit); continue;
     }
     if (results.length) break;
@@ -513,6 +524,12 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     return page(tail);
   }
   if (!fits(results)) tooSmall();
+  // Never trade a full result or its continuation for optional pointers.
+  for (const [index, expanded] of withPointers) {
+    const original = results[index];
+    results[index] = expanded;
+    if (!fits(results)) results[index] = original;
+  }
   return page(results);
 }
 

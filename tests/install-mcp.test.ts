@@ -361,6 +361,8 @@ describe("configuration preservation and command wrappers", () => {
     const result = newInstall("claude");
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("gemini: invalid global JSON configuration");
+    expect(result.stderr).toContain(JSON.stringify(configs.gemini));
+    expect(result.stderr).not.toContain('"keep"');
     expect(configSnapshots()).toEqual(before);
   });
 
@@ -379,6 +381,7 @@ describe("configuration preservation and command wrappers", () => {
     const result = newInstall("opencode");
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("opencode: invalid global JSONC configuration");
+    expect(result.stderr).toContain(JSON.stringify(configs.opencode));
     expect(configSnapshots()).toEqual(before);
   });
 
@@ -396,6 +399,7 @@ describe("configuration preservation and command wrappers", () => {
     const result = newInstall("claude");
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("antigravity: invalid global JSON configuration");
+    expect(result.stderr).toContain(JSON.stringify(configs.antigravity));
     expect(configSnapshots()).toEqual(before);
   });
 

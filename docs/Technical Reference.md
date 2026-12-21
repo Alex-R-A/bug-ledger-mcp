@@ -309,7 +309,10 @@ canonical link for any remaining bug work. Queue entries have their own
 work state. `remaining_work` and
 `ledger_summary` separately count unfinished queue entries that block sealing.
 Use `remaining_work` with `assigned_to:null` to find unassigned bugs and
-pending tasks. Omit the filter to see all assignees. The separate queue count
+pending tasks. Omit the filter to see all assignees. Assigning a list
+leaves its tasks' assignees unchanged. Both `remaining_work` and
+`search_tasks` filter on the task itself. Check `list_lists` for list
+owners before taking unassigned tasks. The separate queue count
 always covers the whole ledger or project. Tasks sort by ID within each
 ledger. Use `list_items` for the order of a plan.
 
@@ -668,8 +671,13 @@ excerpt with its `reader`. Use `record_id` as `item_id` for task fields,
 or as `bug_id` with `ledger_id` for bug fields. Pass the exact `field_path`.
 For a bug note pass `note_id` to `read_bug_note`. For a task note pass
 `note_id` as `attachment_id` to `read_attachment`. Supply the excerpt's
-`expected_hash` and start at offset zero for full context. Follow
-`next_offset` and recheck ownership before relying on a result.
+`expected_hash` and `offset` to read the match directly. For full context,
+start at zero and follow `next_offset` until null. Recheck ownership
+before relying on a result.
+
+`omitted_matching_fields` counts matches without an excerpt showing the
+match. If space permits, `other_matches` points to up to four of them.
+Use each pointer's reader, address, offset and hash just as for an excerpt.
 
 Pages default to 20 records (maximum 100) and 16 KiB (maximum 1 MiB)
 of UTF-8 result data including the cursor. Increase `max_bytes` on

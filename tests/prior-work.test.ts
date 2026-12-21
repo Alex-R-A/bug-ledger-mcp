@@ -278,6 +278,49 @@ describe("evidence, coverage and continuations", () => {
     expect(full(run({ questions: ["withdrawn"] })).excerpts[0]).toMatchObject({ reader: "read_bug_note", note_id: middle });
   });
 
+  it("points to omitted notes independently of their shared text path", () => {
+    const id = finding(a, "Review");
+    const notes = Array.from({ length: 3 }, (_, i) => appendBugNote(db, { ...ref(a, id), actor_id,
+      text: "padding ".repeat(700) + "late marker " + i }).note_id);
+    const hit = full(run({ questions: ["late marker"] }));
+    expect(hit.omitted_matching_fields).toBe(2);
+    expect(hit.other_matches).toHaveLength(2);
+    const ids = new Set(hit.excerpts.filter(e => e.terms.length).map(e => e.note_id));
+    for (const pointer of hit.other_matches!) {
+      expect(pointer.reader).toBe("read_bug_note");
+      expect(pointer.offset).toBeGreaterThan(4000);
+      expect(readBugNote(db, { note_id: pointer.note_id!, offset: pointer.offset, expected_hash: pointer.expected_hash }).value)
+        .toContain("late marker " + notes.indexOf(pointer.note_id!));
+      ids.add(pointer.note_id);
+    }
+    expect(ids).toEqual(new Set(notes));
+  });
+
+  it("uses spare bytes for up to four field pointers without displacing results or changing the cursor", () => {
+    const paths = Array.from({ length: 7 }, (_, n) => "key-" + n + "-\u00e9");
+    for (let n = 0; n < 3; n++) task("summary", Object.fromEntries(paths.map(key => [key, "match " + key])));
+    const args = { questions: ["match"], data_mode: "values" as const, limit: 2, max_bytes: 9999 };
+    const wide = run(args);
+    expect(wide.returned).toBe(2);
+    expect(wide.next_cursor).toBeTruthy();
+    const hit = full(wide);
+    expect(hit.omitted_matching_fields).toBe(6);
+    expect(hit.other_matches).toHaveLength(4);
+    expect(new Set(hit.other_matches!.map(p => p.field_path[1])).size).toBe(4);
+    for (const p of hit.other_matches!) {
+      expect(p.reader).toBe("read_list_item_field");
+      expect(p.field_path).not.toEqual(hit.excerpts[0].field_path);
+      expect(readListItemField(db, { item_id: hit.record_id, field_path: p.field_path, offset: p.offset, expected_hash: p.expected_hash }).value)
+        .toBe("match " + p.field_path[1]);
+    }
+    const plain = JSON.stringify(wide, (key, value) => key === "other_matches" ? undefined : value);
+    const max_bytes = Buffer.byteLength(plain);
+    const tight = run({ ...args, max_bytes });
+    expect(tight).toEqual({ ...JSON.parse(plain), max_bytes });
+    expect(Buffer.byteLength(JSON.stringify(tight))).toBe(max_bytes);
+    expect(run({ ...args, cursor: tight.next_cursor! }).returned).toBe(1);
+  });
+
   it("includes tag-only leads and untagged matches without matching JSON keys or joining leaves", () => {
     const tagged = addListItem(db, { list_id: active, actor_id, content: "alpha", tags: ["Save-review"] }).item_id;
     const plain = task("beta", { hidden: ["one", "two"] });
