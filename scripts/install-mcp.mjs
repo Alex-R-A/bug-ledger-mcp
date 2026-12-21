@@ -203,6 +203,8 @@ function codexEntry(command, env) {
   return value;
 }
 
+const claudeLegacy = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), ".config.json");
+const claudeJson = join(process.env.CLAUDE_CONFIG_DIR || homedir(), ".claude.json");
 const opencodeJson = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "opencode", "opencode.json");
 const opencodeJsonc = opencodeJson + "c";
 function opencodePath() {
@@ -212,10 +214,13 @@ function opencodePath() {
 }
 
 async function inventory() {
+  for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"]) {
+    if (process.env[key]) absolute(process.env[key], key);
+  }
   const paths = {
     codex: join(process.env.CODEX_HOME ?? join(homedir(), ".codex"), "config.toml"),
-    claude: join(homedir(), ".claude.json"),
-    gemini: join(homedir(), ".gemini", "settings.json"),
+    claude: optionalStat(claudeLegacy) ? claudeLegacy : claudeJson,
+    gemini: join(process.env.GEMINI_CLI_HOME || homedir(), ".gemini", "settings.json"),
     antigravity: process.env.LEDGER_AGY_CONFIG ?? join(homedir(), ".gemini", "config", "mcp_config.json"),
     opencode: opencodePath(),
   };
@@ -607,6 +612,9 @@ function updateClients(all, targets, server) {
 }
 
 async function verifyLedger(database, backup, deep = false) {
+  if (!optionalStat(join(here, "../dist/db.js"))) {
+    stop("Missing dist/db.js. Run npm ci and npm run build in a source checkout, or select a complete installed release.");
+  }
   const { connectSqlite, assertCurrentSchema, SCHEMA_VERSION } = await import("../dist/db.js");
   const { acquireDatabaseGuard } = await import("../dist/db-guard.js");
   databaseHeader(database);
@@ -742,7 +750,7 @@ async function maintenance(action, args, all, registered, shared) {
   } else if ((args.length || action === "rollback") && (args.length !== 2 || args[0] !== "--server" || !isAbsolute(args[1]))) {
     stop(action + " expects --server /absolute/path/to/dist/index.js");
   }
-  if (!shared) stop("No registered Ledger database. Run bug-ledger-mcp setup <client> first.");
+  if (!shared) stop("No registered Ledger database in the active profiles. Check your profile settings or run bug-ledger-mcp setup <client>.");
   const disabled = registered.filter(item => item.disabled).map(item => item.harness);
   if (action === "doctor") {
     checkDatabaseLocation(shared.server, shared.database);
@@ -834,7 +842,6 @@ async function main() {
       " to switch all registered clients (" + registered.map(item => item.harness).join(", ") + ") together." +
       (query ? " No database was opened." : " Settings unchanged."));
   }
-  // The setup query supplies a tentative default until it learns the saved path.
   if (shared) {
     checkDatabaseLocation(shared.server, shared.database);
     if (!query && own(selected, "entry") && (action === "--setup" || request.database !== undefined) &&
@@ -858,11 +865,30 @@ async function main() {
   }
   if (query) {
     if (selected.harness === "codex" && !selected.command) findCommand("codex");
-    const path = shared?.database ?? configTarget(request.database);
-    // Creating either name may change which settings file OpenCode selects.
+    // Protect alternate settings names too. Creating one can change the client's selection.
     const settings = new Set(all.map(item => item.saved.path));
     settings.add(configTarget(opencodeJson));
     settings.add(configTarget(opencodeJsonc));
+    for (const [harness, candidate] of [
+      ["claude", claudeLegacy], ["claude", claudeJson],
+      ["claude", join(homedir(), ".claude.json")], ["claude", join(homedir(), ".claude/.config.json")],
+      ["gemini", join(homedir(), ".gemini/settings.json")],
+    ]) {
+      const file = configTarget(candidate);
+      if (settings.has(file)) continue;
+      settings.add(file);
+      // Older installers wrote to the default profile even when an override was active.
+      if (!shared && request.database === undefined && optionalStat(file)) {
+        let other;
+        try { other = parseConfig(snapshot(file, harness), harness); }
+        catch { stop(`Cannot check the inactive profile at ${file}. Verify the database and rerun setup with --database /verified/path.db.`); }
+        if (isObject(other.mcpServers) && own(other.mcpServers, "ledger")) {
+          stop(`Ledger is registered in an inactive profile at ${file}. Check its LEDGER_DB and rerun setup with --database /verified/path.db. No database was opened.`);
+        }
+      }
+    }
+    const path = shared?.database ?? (request.database === undefined
+      ? (await import("../dist/db.js")).defaultDbPath() : configTarget(request.database));
     for (const file of settings) {
       if (file === path || path.startsWith(file + sep) || file.startsWith(path + sep)) {
         stop("The database path overlaps a client settings file at " + file + ". Choose a separate database file.");

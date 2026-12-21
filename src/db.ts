@@ -89,12 +89,17 @@ export function canonicalDbPath(path: string): string {
 export function defaultDbPath(): string {
   if (process.env.LEDGER_DB !== undefined) return canonicalDbPath(process.env.LEDGER_DB);
   const directory = join(homedir(), ".ledger");
-  const path = join(directory, `ledger-v${SCHEMA_VERSION}.db`);
-  if (!existsSync(path) && existsSync(directory) &&
-      readdirSync(directory).some(name => /\.db(?:-wal|-shm|-journal)?$/i.test(name))) {
-    throw new Error("Found other database files in ~/.ledger. Set LEDGER_DB explicitly to the verified file. No database was created.");
+  const current = `ledger-v${SCHEMA_VERSION}.db`;
+  const path = canonicalDbPath(join(directory, current));
+  if (!pathEntry(path)?.size && existsSync(directory) && readdirSync(directory).some(name => {
+    // During first startup the current file can still be empty. Let openDb
+    // distinguish its live journal from an orphan before opening SQLite.
+    if (name === current || (name === current + "-journal" && existsSync(path))) return false;
+    return /\.(?:db|sqlite3?)(?:-wal|-shm|-journal)?$/i.test(name);
+  })) {
+    throw new Error("Found other database files in ~/.ledger. Set LEDGER_DB explicitly or use setup <client> --database with the verified file. No database was created.");
   }
-  return canonicalDbPath(path);
+  return path;
 }
 
 export function assertSafeDefaultSelection(

@@ -86,6 +86,9 @@ try {
     upload = readUpload(options["content-file"], options["expect-bytes"], options["expect-sha256"]);
     toolArgs.content = upload.content;
   }
+  if (!statSync(serverPath, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error("Missing dist/index.js. Run npm ci and npm run build in a source checkout, or select a complete installed release.");
+  }
 } catch (error) {
   console.error(`mcp-call: ${error.message}`);
   process.exit(2);

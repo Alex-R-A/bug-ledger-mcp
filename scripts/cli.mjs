@@ -3,12 +3,13 @@
 // stdio. "setup <client>" creates the shared database when needed and
 // registers this installed copy with one AI client.
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
+const server = join(here, "..", "dist", "index.js");
+const buildHint = "Run npm ci and npm run build in a source checkout, or select a complete installed release.";
 const clients = ["claude", "codex", "antigravity", "gemini", "opencode"];
 const usage = `Usage:
   bug-ledger-mcp                      Run the MCP server over stdio.
@@ -22,14 +23,15 @@ const usage = `Usage:
       The first setup uses --database, LEDGER_DB or the default under ~/.ledger.
       A missing file creates a new database. Keep it outside node_modules.
       Later clients reuse that file. Explicit paths must match.
+      Use the same client profile settings for setup and maintenance.
   bug-ledger-mcp doctor [--probe] [--running-commit COMMIT]
-      Check saved global registrations. Supply the commit from server_info to compare.
+      Check active global profiles. Supply the commit from server_info to compare.
       --probe starts the saved server on a temporary database with each configured Node.
   bug-ledger-mcp backup [--deep]
       Create and verify a snapshot in ~/.ledger/backups. --deep checks attachment contents.
   bug-ledger-mcp upgrade [--server /absolute/path/dist/index.js]
   bug-ledger-mcp rollback --server /previous/release/dist/index.js
-      Switch all registered clients between compatible releases. Keep the current data.
+      Switch registered clients in active profiles. Keep the current database.
 `;
 
 function fail(message) {
@@ -52,7 +54,7 @@ function installedBuild() {
   const path = join(here, "..", "dist", "build-info.json");
   let build;
   try { build = JSON.parse(readFileSync(path, "utf8")); }
-  catch (error) { fail(`Cannot read Ledger build identity at ${path}. ${error.message}`); }
+  catch (error) { fail(`Cannot read Ledger build identity at ${path}. ${error.code === "ENOENT" ? buildHint : error.message}`); }
   if (![build?.commit, build?.version].every(value => typeof value === "string" && /^\S+$/.test(value))) {
     fail("Missing Ledger build identity. No database was opened.");
   }
@@ -70,13 +72,12 @@ async function setup(args) {
     else fail(`unexpected argument ${JSON.stringify(args[i])}.\n${usage}`);
   }
   if (!clients.includes(client)) fail(`choose a client: ${clients.join(", ")}.\n${usage}`);
-  const server = join(here, "..", "dist", "index.js");
   // npx runs from a cache that npm may delete, which would break the client's
   // saved server path later.
   if (server.split(/[\\/]/).includes("_npx")) {
     fail("setup needs a lasting installation. Run: npm install -g bug-ledger-mcp, then: bug-ledger-mcp setup " + client);
   }
-  if (!existsSync(server)) fail("Missing dist/index.js. Run npm ci and npm run build in a source checkout, or select a complete installed release.");
+  if (!existsSync(server)) fail("Missing dist/index.js. " + buildHint);
   // The package ships prebuilt helpers for macOS and glibc Linux on arm64 and x64; elsewhere
   // they must be built on this machine first.
   const { nativeHelperPath } = await import("../dist/native-paths.js");
@@ -92,11 +93,10 @@ async function setup(args) {
     // Preserve symlink/.. until the filesystem resolves the existing prefix.
     if (!isAbsolute(database)) database = process.cwd() + sep + database;
   }
-  const { SCHEMA_VERSION, assertSafeDefaultSelection, canonicalDbPath } = await import("../dist/db.js");
-  const defaultPath = join(homedir(), ".ledger", `ledger-v${SCHEMA_VERSION}.db`);
+  const { SCHEMA_VERSION, assertSafeDefaultSelection, canonicalDbPath, defaultDbPath } = await import("../dist/db.js");
   // Checked before anything is created, so a refusal leaves no unused database behind.
   const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database", client,
-    "--server", server, "--database", database ?? defaultPath], { encoding: "utf8" });
+    "--server", server, ...(database === undefined ? [] : ["--database", database])], { encoding: "utf8" });
   if (registered.status !== 0) fail(registered.error?.message ?? (registered.stderr?.trim().replace(/^install-mcp: /, "") || "Could not check saved settings."));
   if (registered.stdout) {
     if (database !== undefined && canonicalDbPath(database) !== registered.stdout) {
@@ -106,12 +106,8 @@ async function setup(args) {
     database = registered.stdout;
   }
   if (database === undefined) {
-    try { assertSafeDefaultSelection(); } catch (error) { fail(error.message); }
-    database = defaultPath;
-    if (!existsSync(database) && existsSync(dirname(database)) &&
-        readdirSync(dirname(database)).some(name => /\.db(?:-wal|-shm|-journal)?$/i.test(name))) {
-      fail("Found other database files in ~/.ledger. Use --database with the verified current file. No database was created.");
-    }
+    assertSafeDefaultSelection();
+    database = defaultDbPath();
   }
   // Pin the selected file before launch. A successful call alone does not
   // establish that the server opened this database or even this release.
@@ -150,7 +146,10 @@ async function setup(args) {
 }
 
 const [command, ...rest] = process.argv.slice(2);
-if (command === undefined) await import("../dist/index.js");
+if (command === undefined) {
+  if (!existsSync(server)) fail("Missing dist/index.js. " + buildHint);
+  await import("../dist/index.js");
+}
 else if (command === "help" || process.argv.slice(2).some(arg => arg === "--help" || arg === "-h")) process.stdout.write(usage);
 else if (command === "setup") await setup(rest).catch(error => fail(error.message));
 else if (["doctor", "backup", "upgrade", "rollback"].includes(command)) {

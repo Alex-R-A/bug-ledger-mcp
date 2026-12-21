@@ -43,7 +43,7 @@ describe("bug-ledger-mcp setup", () => {
       expect(refused(run(["--commit"]))).toContain("build identity");
     }
     rmSync(stamp);
-    expect(refused(run(["--commit"]))).toContain("build-info.json");
+    expect(refused(run(["--commit"]))).toMatch(/build-info\.json.*npm run build/);
     expect(readdirSync(home)).toEqual(["first"]);
   });
 
@@ -54,11 +54,82 @@ describe("bug-ledger-mcp setup", () => {
     expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["gemini"]);
   });
 
+  it("uses the active Claude and Gemini profiles throughout setup, inspection and release switches", () => {
+    const env = { CLAUDE_CONFIG_DIR: join(home, "claude work"), GEMINI_CLI_HOME: join(home, "gemini work") };
+    const files = [join(env.CLAUDE_CONFIG_DIR, ".claude.json"), join(env.GEMINI_CLI_HOME, ".gemini/settings.json")];
+    const defaults = [join(home, ".claude.json"), join(home, ".gemini/settings.json")];
+    for (const path of [...files, ...defaults]) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, '{"keep":true}');
+    }
+    const database = join(home, "chosen.db");
+    ok(run(["setup", "claude", "--database", database], { env }));
+    ok(run(["setup", "gemini"], { env }));
+    expect(JSON.parse(ok(run(["doctor"], { env })))).toMatchObject({ clients: ["claude", "gemini"], database });
+    expect(refused(run(["doctor"]))).toContain("No registered");
+    expect(ok(run(["backup"], { env }))).toContain("Verified Ledger backup");
+    const other = copyPackage("second");
+    for (const [action, release] of [["upgrade", other], ["rollback", pkg]]) {
+      const server = join(release, "dist/index.js");
+      ok(run([action, "--server", server], { env }));
+      for (const path of files) expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({
+        keep: true, mcpServers: { ledger: { args: [server], env: { LEDGER_DB: database } } },
+      });
+      for (const path of defaults) expect(readFileSync(path, "utf8")).toBe('{"keep":true}');
+    }
+  });
+
+  it.each(["claude", "gemini"])("does not lose sight of a previous %s registration when its profile changes", client => {
+    const database = join(home, "shared.db");
+    ok(run(["setup", client, "--database", database]));
+    const prior = join(home, client === "claude" ? ".claude.json" : ".gemini/settings.json");
+    const before = readFileSync(prior);
+    const env = client === "claude" ? { CLAUDE_CONFIG_DIR: join(home, "second") } : { GEMINI_CLI_HOME: join(home, "second") };
+    const message = refused(run(["setup", client], { env }));
+    expect(message).toContain(prior);
+    expect(message).toContain("--database");
+    expect(existsSync(defaultDatabase())).toBe(false);
+    expect(existsSync(join(home, "second"))).toBe(false);
+    ok(run(["setup", client, "--database", database], { env }));
+    expect(JSON.parse(ok(run(["doctor"], { env }))).database).toBe(database);
+    expect(readFileSync(prior)).toEqual(before);
+  });
+
+  it("allows explicit recovery when the old inactive profile cannot be parsed", () => {
+    const env = { GEMINI_CLI_HOME: join(home, "selected") };
+    const prior = join(home, ".gemini/settings.json");
+    mkdirSync(dirname(prior));
+    writeFileSync(prior, "incomplete");
+    const message = refused(run(["setup", "gemini"], { env }));
+    expect(message).toContain("inactive profile");
+    expect(message).toContain("--database");
+    expect(existsSync(defaultDatabase())).toBe(false);
+    const database = join(home, "existing.sqlite");
+    openDb(database).close();
+    ok(run(["setup", "gemini", "--database", database], { env }));
+    expect(JSON.parse(ok(run(["doctor"], { env }))).database).toBe(database);
+    expect(readFileSync(prior, "utf8")).toBe("incomplete");
+  });
+
+  it("uses Claude's existing .config.json before .claude.json and preserves the inactive file", () => {
+    const legacy = join(home, ".claude/.config.json"), inactive = join(home, ".claude.json");
+    mkdirSync(dirname(legacy));
+    writeFileSync(legacy, "{}");
+    writeFileSync(inactive, '{"keep":true}');
+    ok(run(["setup", "claude"]));
+    expect(JSON.parse(readFileSync(legacy, "utf8")).mcpServers.ledger.env.LEDGER_DB).toBe(defaultDatabase());
+    expect(readFileSync(inactive, "utf8")).toBe('{"keep":true}');
+    expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["claude"]);
+  });
+
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
+    for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"]) {
+      expect(refused(run(["setup", "claude"], { env: { [key]: "relative" } }))).toContain(key);
+    }
     for (const value of ["--server", "", "  ", "missing/", "missing/.", "~/ledger.db"]) refused(run(["setup", "claude", "--database", value]));
     expect(refused(run(["setup", "claude"], { env: { LEDGER_DB: "~/ledger.db" } }))).toContain("$HOME");
-    for (const path of [".claude.json", ".codex/config.toml", ".claude.json/data.db", ".codex",
+    for (const path of [".claude.json", ".claude/.config.json", ".codex/config.toml", ".claude.json/data.db", ".codex",
       ".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"]) {
       expect(refused(run(["setup", "claude", "--database", join(home, path)]))).toContain("settings file");
     }
@@ -75,6 +146,9 @@ describe("bug-ledger-mcp setup", () => {
     expect(refused(run(["doctor"]))).toContain("setup <client>");
     rmSync(join(pkg, "dist/index.js"));
     expect(refused(run(["setup", "claude"]))).toContain("npm run build");
+    expect(refused(run([]))).toContain("npm run build");
+    const call = spawnSync(node, [join(pkg, "scripts/mcp-call.mjs"), "server_info"], { cwd: home, env: { HOME: home }, encoding: "utf8" });
+    expect(refused(call)).toContain("npm run build");
     expect(readdirSync(home)).toEqual(["first"]);
   });
 
@@ -527,8 +601,8 @@ describe("bug-ledger-mcp setup", () => {
     expect(opencode().command[1]).toBe(old.args[0]);
   });
 
-  it("does not silently create a default alongside a dated database when registrations are gone", () => {
-    const dated = join(home, ".ledger/ledger-v20-current-20261120.db");
+  it.each(["ledger-v20-current-20261120.db", "work.sqlite", "prior.SQLITE3"])("does not silently create a default alongside %s", name => {
+    const dated = join(home, ".ledger", name);
     mkdirSync(dirname(dated));
     openDb(dated).close();
     expect(refused(run(["setup", "claude"]))).toContain("--database");

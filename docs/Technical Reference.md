@@ -744,8 +744,10 @@ can select different settings.
 
 Without an explicit path, Ledger uses a versioned file under `~/.ledger`.
 Another versioned default requires explicit selection. If the default is
-missing and a `.db` file or its SQLite sidecars are present, even a one-shot
-call refuses to create a new database. Set `LEDGER_DB` to the verified file.
+missing or empty, setup and direct startup check the same directory for
+other `.db`, `.sqlite` and `.sqlite3` files and their SQLite sidecars.
+If any are present, choose the verified database with `--database` during
+setup or set `LEDGER_DB` before starting the server.
 Keep databases outside every release's `dist/`. A build stops before swapping
 output if it finds a SQLite database there, including in a subdirectory.
 Package managers can remove `node_modules` during installation, update or
@@ -812,15 +814,21 @@ Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
 
 | Client | Where setup reads or writes |
 | --- | --- |
-| Claude Code | `~/.claude.json` |
+| Claude Code | `~/.claude.json`, or `.claude.json` under `CLAUDE_CONFIG_DIR`. An existing `.config.json` in `~/.claude` or the selected config directory takes precedence. |
 | Codex | `config.toml` under `CODEX_HOME` or `~/.codex`. Setup uses the Codex CLI. |
-| Gemini CLI | `~/.gemini/settings.json`. Comments are allowed. Omit trailing commas. |
+| Gemini CLI | `.gemini/settings.json` under `GEMINI_CLI_HOME` or your home directory. Comments are allowed. Omit trailing commas. |
 | Antigravity | `~/.gemini/config/mcp_config.json` or `LEDGER_AGY_CONFIG` |
 | OpenCode | `opencode/opencode.json` or `opencode/opencode.jsonc` under `XDG_CONFIG_HOME` or `~/.config`. If both exist, set `LEDGER_OPENCODE_CONFIG` to the file the client uses. |
 
-Use the same overrides for setup and maintenance. A registration can exist
-while a client has disabled MCP for an untrusted folder. Check the client's
-own status in the project where you intend to use Ledger.
+Use absolute paths for overrides. Run setup, doctor, backup and release
+switches with the same profile settings as your clients. Maintenance only
+sees the active profiles. If setup finds a registration only in an inactive
+settings file, check its `LEDGER_DB` before rerunning setup with
+`--database /absolute/path.db`. Setup leaves that file in place. For a
+custom profile elsewhere, supply its database explicitly.
+
+Check the client's own status in the project where you intend to use Ledger.
+Some clients disable MCP in untrusted folders.
 
 ### Install from source
 
@@ -878,6 +886,10 @@ The helper starts the compiled server, calls `server_info`, prints the result
 and exits. A fresh installation can initialize a new database. If startup
 refuses an existing database, do not delete it to get past the refusal; keep
 the file and its `-wal` and `-shm` companions and report the error.
+
+The example sets `LEDGER_DB` for one command. Set it again when running
+`npm start --silent` to serve the same database over stdio. Use
+`npm start --silent -- --help` to see CLI options without opening a database.
 
 ### Upload evidence from a file
 
@@ -986,7 +998,7 @@ database guard keeps each client's saved server path, including symlinks.
    `--probe` with `--running-commit`. Only the client can confirm its live
    connection.
 2. Close clients and stop writers. Keep the old installation. Run
-   `"$ledger" upgrade` to select the new package for all registered clients.
+   `"$ledger" upgrade` to switch registered clients in the active profiles.
    A switch makes a verified backup and tests the new server on a disposable
    copy before changing settings. Allow space for two database copies.
    Selecting the current path only repairs missing database safeguards.

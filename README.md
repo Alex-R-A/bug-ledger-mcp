@@ -77,8 +77,8 @@ idea. Ask it to read the cited evidence before recommending a change.
 
 On macOS or Linux, use Node.js 22.14 or newer (23.6 or newer on the 23 line).
 **Already using Ledger?** Follow [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups)
-before replacing the existing installation. A release switch updates saved
-settings for all registered clients. Restart them to load the new version.
+before replacing the existing installation. A release switch updates the
+active client profiles. Restart those clients to load the new version.
 
 For a first installation, close the client whose settings you want to change.
 
@@ -120,7 +120,8 @@ installed version, see the reference included with the package.
 Check the database path with `bug-ledger-mcp doctor` before disconnecting
 clients. If the file is inside the installation, stop writers and save a
 verified `bug-ledger-mcp backup` outside it before removing anything.
-Close the clients. Run only the removal commands for clients you set up.
+Close the clients. Run only the removal commands for clients you set up,
+using the same profiles you used during setup.
 
 ```sh
 claude mcp remove ledger --scope user

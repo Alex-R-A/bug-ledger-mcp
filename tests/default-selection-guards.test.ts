@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { assertSafeDefaultSelection, canonicalDbPath, defaultDbPath, openDb, SCHEMA_VERSION } from "../src/db.js";
+import { assertSafeDefaultSelection, canonicalDbPath, connectSqlite, defaultDbPath, openDb, SCHEMA_VERSION } from "../src/db.js";
 import { copyUpgradeDb } from "../src/upgrade.js";
 
 let home: string, directory: string;
@@ -27,7 +27,7 @@ describe("version-independent default database selection", () => {
     }
     expect(canonicalDbPath(join(home, "dist", "ledger"))).toBe(join(realpathSync(home), "dist", "ledger"));
   });
-  it.each(["ledger.db", `ledger-v${SCHEMA_VERSION}-current-20261220.db`])("prevents an implicit one-shot database beside %s", name => {
+  it.each(["ledger.db", `ledger-v${SCHEMA_VERSION}-current-20261220.db`, "work.sqlite", "prior.SQLITE3"])("prevents an implicit one-shot database beside %s", name => {
     mkdirSync(directory);
     const selected = join(directory, name);
     openDb(selected).close();
@@ -39,6 +39,30 @@ describe("version-independent default database selection", () => {
     const explicit = call({ ...process.env, LEDGER_DB: selected });
     expect(explicit.status, explicit.stderr).toBe(0);
     expect(JSON.parse(explicit.stdout).db_path).toBe(realpathSync(selected));
+  });
+  it.each(["old.sqlite-wal", "other.sqlite3-shm", "prior.Sqlite3-Journal"])("keeps an empty default untouched beside %s", name => {
+    const other = marker(name);
+    const empty = join(directory, currentName);
+    writeFileSync(empty, "");
+    expect(() => defaultDbPath()).toThrow("LEDGER_DB explicitly");
+    expect(statSync(empty).size).toBe(0);
+    expect(readFileSync(other, "utf8")).toBe("preserve existing data");
+  });
+  it("allows a concurrent initializer's journal but refuses an orphan without its database", () => {
+    mkdirSync(directory);
+    const main = join(directory, currentName);
+    const writer = connectSqlite(main);
+    try {
+      writer.exec("BEGIN IMMEDIATE; CREATE TABLE fixture (id INTEGER)");
+      expect(statSync(main).size).toBe(0);
+      expect(existsSync(main + "-journal")).toBe(true);
+      expect(defaultDbPath()).toBe(realpathSync(main));
+    } finally { writer.close(); }
+    rmSync(main);
+    writeFileSync(main + "-journal", "preserve");
+    expect(() => defaultDbPath()).toThrow("LEDGER_DB explicitly");
+    expect(existsSync(main)).toBe(false);
+    expect(readFileSync(main + "-journal", "utf8")).toBe("preserve");
   });
   it("allows first initialization without creating a directory", () => {
     expect(assertSafeDefaultSelection()).toEqual({ initialize: true }); expect(existsSync(directory)).toBe(false);
