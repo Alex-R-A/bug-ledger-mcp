@@ -86,6 +86,13 @@ export function canonicalDbPath(path: string): string {
   return canonical;
 }
 
+export function requireExistingDb(): boolean {
+  const value = process.env.LEDGER_REQUIRE_EXISTING_DB;
+  if (value === undefined || value === "0") return false;
+  if (value === "1") return true;
+  throw new Error("Set LEDGER_REQUIRE_EXISTING_DB to 1 to require an existing database, or 0 to allow creation. No database was opened.");
+}
+
 export function defaultDbPath(): string {
   if (process.env.LEDGER_DB !== undefined) return canonicalDbPath(process.env.LEDGER_DB);
   const directory = join(homedir(), ".ledger");

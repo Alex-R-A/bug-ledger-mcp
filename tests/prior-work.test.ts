@@ -370,7 +370,8 @@ it("serves the compiled read-only contract through MCP with notes and a resoluti
   const client = new Client({ name: "prior-work", version: "1" });
   try {
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [resolve("dist/index.js")],
-      env: { HOME: root, LEDGER_DB: database }, stderr: "pipe" }));
+      env: { HOME: root, LEDGER_DB: database, NODE_OPTIONS: process.env.NODE_OPTIONS!,
+        VITEST_ACCOUNT_HOME: process.env.VITEST_ACCOUNT_HOME! }, stderr: "pipe" }));
     const listing = await client.listTools();
     expect(listing.tools.find(t => t.name === "search_prior_work")).toMatchObject({
       annotations: { readOnlyHint: true }, outputSchema: { type: "object", additionalProperties: false },

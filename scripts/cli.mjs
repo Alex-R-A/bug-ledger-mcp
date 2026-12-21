@@ -21,11 +21,13 @@ const usage = `Usage:
   bug-ledger-mcp setup <client> [--database PATH]
       Register this server with <client>: ${clients.join(", ")}.
       The first setup uses --database, LEDGER_DB or the default under ~/.ledger.
-      A missing file creates a new database. Keep it outside node_modules.
+      Keep the database outside node_modules. To require an existing database,
+      set LEDGER_REQUIRE_EXISTING_DB=1. Use 0 or unset it to allow creation.
       Later clients reuse that file. Explicit paths must match.
       Use the same client profile settings for setup and maintenance.
   bug-ledger-mcp doctor [--probe] [--running-commit COMMIT]
       Check active global profiles. Supply the commit from server_info to compare.
+      Warnings identify unusable upload directories saved in client settings.
       --probe starts the saved server on a temporary database with each configured Node.
   bug-ledger-mcp backup [--deep]
       Create and verify a snapshot in ~/.ledger/backups. --deep checks attachment contents.
@@ -93,7 +95,8 @@ async function setup(args) {
     // Preserve symlink/.. until the filesystem resolves the existing prefix.
     if (!isAbsolute(database)) database = process.cwd() + sep + database;
   }
-  const { SCHEMA_VERSION, assertSafeDefaultSelection, canonicalDbPath, defaultDbPath } = await import("../dist/db.js");
+  const { SCHEMA_VERSION, assertSafeDefaultSelection, canonicalDbPath, defaultDbPath, requireExistingDb } = await import("../dist/db.js");
+  const existingOnly = requireExistingDb();
   // Checked before anything is created, so a refusal leaves no unused database behind.
   const registered = spawnSync(process.execPath, [join(here, "install-mcp.mjs"), "--registered-database", client,
     "--server", server, ...(database === undefined ? [] : ["--database", database])], { encoding: "utf8" });
@@ -118,7 +121,7 @@ async function setup(args) {
   if (!existing && registered.stdout) fail("The registered database disappeared. Refusing to create a replacement.");
   {
     const env = { ...process.env, LEDGER_DB: database, LEDGER_MCP_SERVER: server };
-    if (!existing && env.LEDGER_REQUIRE_EXISTING_DB === "1") fail("LEDGER_REQUIRE_EXISTING_DB forbids creating a new database.");
+    if (!existing && existingOnly) fail("LEDGER_REQUIRE_EXISTING_DB=1 requires an existing database. Check the selected path.");
     if (!existing) process.stdout.write(`Creating the Ledger database at ${database}\n`);
     if (existing) env.LEDGER_REQUIRE_EXISTING_DB = "1";
     const started = spawnSync(process.execPath, [join(here, "mcp-call.mjs"), "server_info"], { env, encoding: "utf8" });

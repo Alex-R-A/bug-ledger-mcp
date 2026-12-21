@@ -11,6 +11,7 @@ import { SCHEMA_VERSION } from "../dist/db.js";
 
 const require = createRequire(import.meta.url);
 const Database = require("better-sqlite3");
+const root = join(import.meta.dirname, "..");
 const work = mkdtempSync(join(tmpdir(), "ledger-itest-"));
 const project = join(work, "project");
 const dbPath = join(work, "ledger.db");
@@ -21,24 +22,40 @@ const fixtureEnv = Object.fromEntries(Object.entries(process.env).filter(([key])
 fixtureEnv.HOME = work;
 fixtureEnv.XDG_CONFIG_HOME = join(work, "xdg");
 fixtureEnv.GIT_CONFIG_NOSYSTEM = "1";
-mkdirSync(join(project, "src"), { recursive: true });
-if (attachmentDirectory !== undefined) mkdirSync(attachmentDirectory, { mode: 0o700 });
-writeFileSync(join(project, "src/app.js"), [
-  "export function price(item) {",
-  "  return item.price * item.quantity;",
-  "}",
-].join("\n"));
-execFileSync("git", ["init", "-q"], { cwd: project, env: fixtureEnv });
-execFileSync("git", ["add", "-A"], { cwd: project, env: fixtureEnv });
-execFileSync("git", ["-c", "user.email=i@t", "-c", "user.name=itest", "commit", "-qm", "init"], { cwd: project, env: fixtureEnv });
+let server;
+try {
+  mkdirSync(join(project, "src"), { recursive: true });
+  if (attachmentDirectory !== undefined) mkdirSync(attachmentDirectory, { mode: 0o700 });
+  writeFileSync(join(project, "src/app.js"), [
+    "export function price(item) {",
+    "  return item.price * item.quantity;",
+    "}",
+  ].join("\n"));
+  execFileSync("git", ["init", "-q"], { cwd: project, env: fixtureEnv });
+  execFileSync("git", ["add", "-A"], { cwd: project, env: fixtureEnv });
+  execFileSync("git", ["-c", "user.email=i@t", "-c", "user.name=itest", "commit", "-qm", "init"], { cwd: project, env: fixtureEnv });
 
-const server = spawn(process.execPath, [join(process.cwd(), "dist/index.js")], {
-  env: { ...fixtureEnv, LEDGER_DB: dbPath, ...(attachmentDirectory === undefined ? {} : { LEDGER_ATTACHMENT_DIR: attachmentDirectory }) },
-  stdio: ["pipe", "pipe", "inherit"],
-});
+  // The database guard uses the OS account home independently of HOME.
+  const hook = new URL("../tests/support/account-home.mjs", import.meta.url);
+  server = spawn(process.execPath, ["--import", hook.href, join(root, "dist/index.js")], {
+    cwd: project,
+    env: { ...fixtureEnv, VITEST_ACCOUNT_HOME: work, LEDGER_DB: dbPath,
+      ...(attachmentDirectory === undefined ? {} : { LEDGER_ATTACHMENT_DIR: attachmentDirectory }) },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+} catch (error) {
+  rmSync(work, { recursive: true, force: true });
+  console.error("Integration setup failed: " + error.message);
+  process.exit(1);
+}
 let serverClosed = false;
-const closed = new Promise(resolve => server.once("close", () => { serverClosed = true; resolve(); }));
-server.stdin.on("error", () => {});
+const closed = new Promise(resolve => server.once("close", (code, signal) => {
+  serverClosed = true;
+  failPending(new Error(`Integration server closed before replying (${signal ?? code}).`));
+  resolve();
+}));
+server.on("error", failPending);
+server.stdin.on("error", failPending);
 async function stopServer() {
   const wait = async () => {
     let timer;
@@ -54,6 +71,13 @@ async function stopServer() {
 let nextId = 1;
 let buffer = "";
 const pending = new Map();
+function failPending(error) {
+  for (const entry of pending.values()) {
+    clearTimeout(entry.timer);
+    entry.reject(error);
+  }
+  pending.clear();
+}
 server.stdout.setEncoding("utf8");
 server.stdout.on("data", (chunk) => {
   buffer += chunk;
@@ -63,8 +87,10 @@ server.stdout.on("data", (chunk) => {
     const line = buffer.slice(0, newline);
     buffer = buffer.slice(newline + 1);
     if (!line.trim()) continue;
-    const message = JSON.parse(line);
-    const entry = pending.get(message.id);
+    let message;
+    try { message = JSON.parse(line); }
+    catch { return failPending(new Error("Integration server returned invalid JSON.")); }
+    const entry = pending.get(message?.id);
     if (entry) {
       clearTimeout(entry.timer);
       pending.delete(message.id);
@@ -74,12 +100,13 @@ server.stdout.on("data", (chunk) => {
 });
 
 function rpc(method, params) {
+  if (serverClosed) throw new Error("Integration server has already closed.");
   const id = nextId++;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       if (pending.delete(id)) reject(new Error(`timeout: ${method}`));
     }, 8000);
-    pending.set(id, { resolve, timer });
+    pending.set(id, { resolve, reject, timer });
     server.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
   });
 }
@@ -154,7 +181,7 @@ try {
   let headShort = null;
   try {
     headShort = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
-      cwd: process.cwd(), env: fixtureEnv, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      cwd: root, env: fixtureEnv, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch { /* not a git checkout; skip the stamp-currency assertion */ }
   if (headShort) {
@@ -316,12 +343,13 @@ try {
 
   console.log("[database]");
   const db = new Database(dbPath, { readonly: true });
-  check("one ledger and one bug committed",
-    db.prepare("SELECT COUNT(*) AS count FROM ledgers").get().count === 1 &&
-    db.prepare("SELECT COUNT(*) AS count FROM bugs").get().count === 1);
-  check(`schema version stamped at ${SCHEMA_VERSION}`, db.pragma("user_version", { simple: true }) === SCHEMA_VERSION);
-  check("integrity check passes", db.pragma("integrity_check", { simple: true }) === "ok");
-  db.close();
+  try {
+    check("one ledger and one bug committed",
+      db.prepare("SELECT COUNT(*) AS count FROM ledgers").get().count === 1 &&
+      db.prepare("SELECT COUNT(*) AS count FROM bugs").get().count === 1);
+    check(`schema version stamped at ${SCHEMA_VERSION}`, db.pragma("user_version", { simple: true }) === SCHEMA_VERSION);
+    check("integrity check passes", db.pragma("integrity_check", { simple: true }) === "ok");
+  } finally { db.close(); }
 } catch (error) {
   failed++;
   aborted = true;

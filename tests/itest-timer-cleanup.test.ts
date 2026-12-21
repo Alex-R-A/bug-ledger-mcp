@@ -17,7 +17,8 @@ beforeEach(() => {
 import { writeFileSync } from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-const timeoutMode = process.env.ITEST_FIXTURE_MODE === 'timeout';
+const mode = process.env.ITEST_FIXTURE_MODE;
+const timeoutMode = mode === 'timeout';
 const originalTimeout = globalThis.setTimeout, originalClear = globalThis.clearTimeout, originalExit = process.exit;
 const active = new Set();
 let created = 0, cleared = 0, fired = 0;
@@ -46,6 +47,13 @@ if (timeoutMode) {
     return child;
   };
   syncBuiltinESMExports();
+} else if (mode === 'exit' || mode === 'bad-json') {
+  const originalSpawn = childProcess.spawn;
+  const script = mode === 'exit'
+    ? "process.stdin.once('data', () => process.exit(17))"
+    : "process.stdin.once('data', () => console.log('invalid response'))";
+  childProcess.spawn = (command, args, options) => originalSpawn(command, ['-e', script], options);
+  syncBuiltinESMExports();
 }
 process.exit = code => {
   writeFileSync(${JSON.stringify(report)},JSON.stringify({created,cleared,fired,pending:active.size,requestedDelays,requestedCode:code}));
@@ -57,7 +65,7 @@ process.exit = code => {
 
 afterEach(() => { rmSync(work, { recursive: true, force: true }); });
 
-function run(mode: "success" | "timeout") {
+function run(mode: "success" | "timeout" | "exit" | "bad-json") {
   return new Promise<{ code: number | null; stdout: string; stderr: string; exceededDeadline: boolean }>((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", pathToFileURL(preload).href, join(root, "scripts/itest.mjs")], {
       cwd: root, env: { ...process.env, HOME: work, LEDGER_DB: join(work, "outer-unused.db"), ITEST_FIXTURE_MODE: mode },
@@ -82,6 +90,19 @@ describe("integration driver RPC timer ownership", () => {
     expect(timers.cleared).toBe(timers.created);
     expect(timers).toMatchObject({ fired: 0, pending: 0, requestedCode: 0 });
     expect(timers.requestedDelays).toEqual(Array(timers.created).fill(8000));
+  }, 15000);
+
+  it.each([
+    ["exit", "Integration server closed before replying (17)."],
+    ["bad-json", "Integration server returned invalid JSON."],
+  ] as const)("clears the pending timer and reports the startup failure on %s", async (mode, message) => {
+    const result = await run(mode);
+    expect(result.exceededDeadline).toBe(false);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(JSON.parse(readFileSync(report, "utf8"))).toMatchObject({
+      created: 1, cleared: 1, fired: 0, pending: 0, requestedCode: 1,
+    });
   }, 15000);
 
   it("retains the eight-second timeout policy and rejects an unanswered real RPC", async () => {

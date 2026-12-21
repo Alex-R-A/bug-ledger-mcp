@@ -101,7 +101,7 @@ describe("location capture cache", () => {
       actor_id: "fixture", model: "synthetic/capture/1" };
     const result = spawnSync(process.execPath, [join(process.cwd(), "scripts/mcp-call.mjs"), "report_bug", JSON.stringify(args)], {
       env: { ...process.env, HOME: project, LEDGER_DB: database, LEDGER_REQUIRE_EXISTING_DB: "1",
-        NODE_OPTIONS: `--import=${hook}`, LEDGER_TEST_CAPTURE_PATH: source }, encoding: "utf8", timeout: 10000,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${JSON.stringify(hook)}`, LEDGER_TEST_CAPTURE_PATH: source }, encoding: "utf8", timeout: 10000,
     });
     expect(result.status, result.stderr).toBe(1);
     expect(JSON.parse(result.stdout)).toMatchObject({ code: "LOCATION_CHANGED_DURING_CAPTURE" });

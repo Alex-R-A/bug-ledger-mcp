@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { PrecisionStdioTransport } from "./stdio-precision.js";
 import { z } from "zod";
 import { MAX_CURSOR_CHARS } from "./cursors.js";
-import { assertSafeDefaultSelection, defaultDbPath, openDb, SCHEMA_VERSION } from "./db.js";
+import { assertSafeDefaultSelection, defaultDbPath, openDb, requireExistingDb, SCHEMA_VERSION } from "./db.js";
 import {
   addScanTargets, findDuplicateCandidates, findLedgers, findSimilarBugs, hotspots, ledgerDetail, projectSummary, remainingWork,
   listBugs, listScanTargets, assignFiles, markFilesScanned, resetScanFiles, createList, addListItem, moveListItem,
@@ -68,7 +68,7 @@ process.on("uncaughtExceptionMonitor", (error) => {
 // Resolved once so server_info can report exactly which database file this
 // process opened; two servers silently reading different files (project-local
 // vs home default) is otherwise invisible from inside a session.
-const existingOnly = process.env.LEDGER_REQUIRE_EXISTING_DB === "1";
+const existingOnly = requireExistingDb();
 const DB_OPTIONS = existingOnly && process.env.LEDGER_DB !== undefined
   ? { initialize: false } : assertSafeDefaultSelection();
 if (existingOnly) DB_OPTIONS.initialize = false;

@@ -122,6 +122,26 @@ describe("bug-ledger-mcp setup", () => {
     expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["claude"]);
   });
 
+  it("rejects ambiguous existing-only settings before setup or direct startup can create a database", () => {
+    const path = join(home, "missing.db");
+    for (const value of ["true", "false", "", " 1", "2"]) {
+      const env = { LEDGER_DB: path, LEDGER_REQUIRE_EXISTING_DB: value };
+      expect(refused(run(["setup", "claude"], { env }))).toContain("LEDGER_REQUIRE_EXISTING_DB");
+      const direct = run([], { env });
+      expect(direct.status).toBe(1);
+      expect(direct.stderr).toContain("LEDGER_REQUIRE_EXISTING_DB");
+      expect(existsSync(path)).toBe(false);
+      expect(existsSync(join(home, ".claude.json"))).toBe(false);
+    }
+    const env = { LEDGER_DB: path, LEDGER_REQUIRE_EXISTING_DB: "1" };
+    expect(refused(run(["setup", "claude"], { env }))).toContain("requires an existing database");
+    expect(existsSync(path)).toBe(false);
+    ok(run(["setup", "claude"], { env: { ...env, LEDGER_REQUIRE_EXISTING_DB: "0" } }));
+    expect(claude().env).toMatchObject(env);
+    expect(refused(run(["setup", "claude"], { env: { ...env, LEDGER_REQUIRE_EXISTING_DB: "yes" } }))).toContain("LEDGER_REQUIRE_EXISTING_DB");
+    ok(run(["setup", "claude"], { env }));
+  });
+
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
     for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME"]) {
@@ -282,6 +302,38 @@ describe("bug-ledger-mcp setup", () => {
     writeFileSync(config, source);
     expect(refused(run(["setup", "claude"]))).toContain("not executable");
     expect(readFileSync(config, "utf8")).toBe(source);
+  });
+
+  it("reports unusable saved upload directories without failing a healthy startup or editing settings", () => {
+    ok(run(["setup", "claude"]));
+    ok(run(["setup", "opencode"]));
+    const claudePath = join(home, ".claude.json"), openPath = join(home, ".config/opencode/opencode.jsonc");
+    const entries = { claude: claude(), opencode: opencode() };
+    const save = () => {
+      writeFileSync(claudePath, JSON.stringify({ mcpServers: { ledger: entries.claude } }));
+      writeFileSync(openPath, JSON.stringify({ mcp: { ledger: entries.opencode } }));
+    };
+    const missing = join(home, "missing");
+    entries.claude.env.LEDGER_ATTACHMENT_DIR = "relative";
+    entries.opencode.environment.LEDGER_ATTACHMENT_DIR = missing;
+    save();
+    const report = run(["doctor", "--probe"], { env: { LEDGER_ATTACHMENT_DIR: home } });
+    expect(JSON.parse(ok(report)).startup_probe).toBe("passed");
+    for (const client of ["claude", "opencode"]) expect(report.stderr).toContain(client + " cannot use its saved LEDGER_ATTACHMENT_DIR");
+    expect({ claude: claude(), opencode: opencode() }).toEqual(entries);
+    expect(existsSync(missing)).toBe(false);
+    mkdirSync(missing);
+    entries.claude.env.LEDGER_ATTACHMENT_DIR = claudePath;
+    save();
+    const file = run(["doctor"]);
+    ok(file);
+    expect(file.stderr).toContain("claude cannot use");
+    expect(file.stderr).not.toContain("opencode cannot use");
+    entries.claude.env.LEDGER_ATTACHMENT_DIR = missing;
+    save();
+    const valid = run(["doctor"], { env: { LEDGER_ATTACHMENT_DIR: "relative" } });
+    ok(valid);
+    expect(valid.stderr).not.toContain("LEDGER_ATTACHMENT_DIR");
   });
 
   it("probes the configured release only on request and cleans up its disposable database", () => {

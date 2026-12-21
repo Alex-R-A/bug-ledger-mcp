@@ -802,10 +802,16 @@ the proposed JSON or JSONC edit in memory. Give OpenCode an object such as
 `{}` if its settings file is empty or contains only comments. Setup rejects
 duplicate Ledger enablement keys and checks that saved Node commands are
 executable. If other database files make the default
-ambiguous, select the verified current file explicitly. Repeating setup from
-the same release repairs a missing `LEDGER_REQUIRE_EXISTING_DB=1` setting.
-That flag stops future launches from replacing a missing file with an empty
-database. Setup refuses to run from an `npx` cache because npm may delete
+ambiguous, select the verified current file explicitly.
+
+Set `LEDGER_REQUIRE_EXISTING_DB=1` to require an existing Ledger database.
+Use `0` or leave it unset to allow creation when the path is safe. Setup and
+direct startup reject all other values, including `true` and an empty string,
+before opening a database. Setup saves `1` in the client settings to prevent
+later launches from replacing a missing database. Repeating setup from the
+same release repairs a missing guard.
+
+Setup refuses to run from an `npx` cache because npm may delete
 that copy. Before writing a new registration, setup starts the selected
 server on the chosen database and checks its build, schema and database path.
 Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
@@ -995,8 +1001,10 @@ database guard keeps each client's saved server path, including symlinks.
    distinct saved Node command on a temporary empty database. It checks
    the build, schema and database path, then removes the temporary files.
    `startup_probe` reports `passed` or `skipped` on success. You can combine
-   `--probe` with `--running-commit`. Only the client can confirm its live
-   connection.
+   `--probe` with `--running-commit`. With or without a probe, doctor warns
+   on stderr if a client's saved `LEDGER_ATTACHMENT_DIR` fails to resolve to
+   an existing absolute directory. A successful startup does not test file
+   uploads. Only the client can confirm its live connection.
 2. Close clients and stop writers. Keep the old installation. Run
    `"$ledger" upgrade` to switch registered clients in the active profiles.
    A switch makes a verified backup and tests the new server on a disposable
@@ -1145,9 +1153,12 @@ connected server.
 ## Development
 
 Use a checkout that is separate from the installed server used by LLM apps.
-`npm test` builds, type-checks and runs the unit tests. `npm run itest` also builds
-and then exercises the compiled MCP server end to end. Both replace that
-checkout's `dist` files.
+`npm test` builds, type-checks and runs the unit tests. Test workers clear
+inherited Git, Ledger and client profile settings and use temporary homes.
+`npm run itest` builds and exercises the compiled MCP server in a temporary
+Git repository with its own database and guard files. If you set
+`LEDGER_ATTACHMENT_DIR`, the integration test uses a temporary upload
+directory. Both commands require Git and replace the checkout's `dist` files.
 
 Releases ship prebuilt helpers. `npm run prebuilds` builds them on an Apple
 Silicon Mac with Docker running: both macOS architectures locally, Linux arm64

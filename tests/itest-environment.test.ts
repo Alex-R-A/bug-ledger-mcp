@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,8 +27,8 @@ describe("integration fixture isolation", () => {
     const head = git("rev-parse", "HEAD"), status = git("status", "--porcelain=v1");
     const index = readFileSync(join(peer, ".git", "index"));
     const result = spawnSync(process.execPath, [join(process.cwd(), "scripts/itest.mjs")], {
-      cwd: process.cwd(), encoding: "utf8", timeout: 30000, maxBuffer: 2 * 1024 * 1024,
-      env: { ...cleanEnv, NODE_OPTIONS: `${cleanEnv.NODE_OPTIONS ?? ""} --require ${JSON.stringify(hook)}`, TMPDIR: temp, GIT_DIR: join(peer, ".git"), GIT_WORK_TREE: peer,
+      cwd: peer, encoding: "utf8", timeout: 30000, maxBuffer: 2 * 1024 * 1024,
+      env: { ...cleanEnv, NODE_OPTIONS: `--require ${JSON.stringify(hook)}`, TMPDIR: temp, GIT_DIR: join(peer, ".git"), GIT_WORK_TREE: peer,
         GIT_INDEX_FILE: join(peer, ".git", "index"), LEDGER_REQUIRE_EXISTING_DB: "1", LEDGER_ATTACHMENT_DIR: peer },
     });
     expect(result.error).toBeUndefined();
@@ -39,7 +39,17 @@ describe("integration fixture isolation", () => {
     expect(git("status", "--porcelain=v1")).toBe(status);
     expect(readFileSync(join(peer, "staged.txt"), "utf8")).toBe("staged changes\n");
     expect(readFileSync(join(peer, "draft.txt"), "utf8")).toBe("unstaged changes\n");
-    const guards = readdirSync(join(account, ".ledger", "inode-guards"));
-    expect(guards.filter(name => !name.startsWith("gate-"))).toEqual([]);
+    expect(existsSync(join(account, ".ledger"))).toBe(false);
+    expect(readdirSync(temp).filter(name => name.startsWith("ledger-itest-"))).toEqual([]);
   }, 45000);
+
+  it("removes the temporary project when Git cannot start", () => {
+    work = mkdtempSync(join(tmpdir(), "ledger-itest-no-git-"));
+    const result = spawnSync(process.execPath, [join(process.cwd(), "scripts/itest.mjs")], {
+      env: { ...process.env, PATH: work, TMPDIR: work }, encoding: "utf8", timeout: 15000,
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/Integration setup failed: .*git.*ENOENT/);
+    expect(readdirSync(work).filter(name => name.startsWith("ledger-itest-"))).toEqual([]);
+  });
 });

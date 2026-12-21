@@ -500,7 +500,8 @@ function nodeCommand() {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const guardKey = "LEDGER_REQUIRE_EXISTING_DB";
-const guarded = item => (item.harness === "opencode" ? item.entry.environment : item.entry.env)?.[guardKey] === "1";
+const savedEnvironment = item => item.harness === "opencode" ? item.entry.environment : item.entry.env;
+const guarded = item => savedEnvironment(item)?.[guardKey] === "1";
 
 function stagedCodex(command, source) {
   const dir = mkdtempSync(join(tmpdir(), "ledger-codex-verify-"));
@@ -763,6 +764,14 @@ async function maintenance(action, args, all, registered, shared) {
       if (runtime.status !== 0 || !(Number(runtime.stdout) >= 10)) stop("Configured Node is missing or lacks Node-API 10: " + node);
     }
     if (probe) await probeRelease(registered, shared.server, info, schema);
+    for (const item of registered) {
+      const directory = savedEnvironment(item).LEDGER_ATTACHMENT_DIR;
+      if (directory === undefined) continue;
+      const { resolveAttachmentDirectory } = await import("../dist/attachment-files.js");
+      if (typeof directory !== "string" || resolveAttachmentDirectory(directory) instanceof Error) {
+        console.error(`Warning: ${item.harness} cannot use its saved LEDGER_ATTACHMENT_DIR for new uploads. Set an existing absolute directory and restart the client.`);
+      }
+    }
     const problems = registered.filter(item => !guarded(item)).map(item => item.harness);
     console.log(JSON.stringify({ clients: registered.map(item => item.harness), nodes, database: shared.database, schema, ledgers,
       server: shared.server, configured_commit: info.commit, running_commit: running ?? null, startup_probe: probe ? "passed" : "skipped",
