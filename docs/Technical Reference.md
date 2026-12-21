@@ -108,7 +108,10 @@ while agents are investigating it.
 - **Follow code that moves.** When a captured range changes, Ledger looks for
   the same text elsewhere in that file. A unique match gives `moved_to`.
   Multiple matches give up to ten `possible_start_lines`. Short fragments can
-  yield no suggestion. After checking the match, use `append_bug_locations`
+  yield no suggestion. For `file_missing`, check for a rename. Location
+  search does not follow renames. Also try `find_similar_to_draft` with
+  `mode:"title"` before filing. After verifying the new path and lines,
+  use `append_bug_locations`
   with one location, `replace_primary:true` and the current `expected_revision`.
   Edit history keeps the old primary capture. If the new range was also an
   additional location, its earlier capture stays in `displaced_additional`
@@ -739,6 +742,9 @@ continue with `read_attachment` using `note_id` as `attachment_id` and
 
 If `list_attachments` returns `ITEM_MOVED`, repeat the read with
 `current_ledger_id` as `ledger_id`, the same `item_id` and no cursor.
+If a task note or attachment write returns `ATTACHMENT_OWNER_MISMATCH`,
+check `current_ledger_id` and `current_list_id` against `get_list_item`
+before writing. Changing the ledger starts a new request.
 Keep the original ledger ID when retrying a keyed write.
 
 `search_tasks` and `search_prior_work` skip removed tasks and their notes.

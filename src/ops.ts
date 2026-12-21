@@ -4340,7 +4340,7 @@ export interface AttachmentMetadata {
 type StoredAttachmentMetadata = Omit<AttachmentMetadata, "metadata"> & { metadata_json: unknown };
 const ATTACHMENT_METADATA_COLUMNS = "id AS attachment_id, ledger_id, subject_kind, subject_id, name, char_length, byte_length, content_hash AS hash, created_at, created_by, metadata_json";
 
-export function attachmentSubject(db: Db, args: AttachmentOwnerArgs): { kind: AttachmentMetadata["subject_kind"]; id: string } {
+export function attachmentSubject(db: Db, args: AttachmentOwnerArgs, mode: "read" | "write"): { kind: AttachmentMetadata["subject_kind"]; id: string } {
   if (args.bug_id !== undefined && args.item_id !== undefined) {
     throw new LedgerError("Use at most one of bug_id and item_id.", { code: "ATTACHMENT_OWNER_CONFLICT", field: "item_id" });
   }
@@ -4348,6 +4348,13 @@ export function attachmentSubject(db: Db, args: AttachmentOwnerArgs): { kind: At
   if (args.item_id !== undefined) {
     if (typeof args.item_id !== "string") {
       throw new LedgerError("item_id must be a string.", { code: "INVALID_ATTACHMENT_OWNER", field: "item_id" });
+    }
+    if (mode === "write") {
+      const owner = getWorkItem(db, args.item_id, false);
+      if (owner.ledger_id !== args.ledger_id) throw new LedgerError("This item belongs to another ledger. Check get_list_item before writing. Changing ledger_id starts a new request.", {
+        code: "ATTACHMENT_OWNER_MISMATCH", field: "item_id", retry: "after_refresh",
+        extra: { current_ledger_id: owner.ledger_id, current_list_id: owner.list_id, suggested_tools: ["get_list_item"] },
+      });
     }
     return { kind: "item", id: args.item_id };
   }
@@ -4411,12 +4418,9 @@ export function addAttachment(db: Db, args: AttachmentOwnerArgs & {
   const hash = createHash("sha256").update(args.content, "utf8").digest("hex");
   return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
     getLedger(db, args.ledger_id);
-    const subject = attachmentSubject(db, args);
+    const subject = attachmentSubject(db, args, "write");
     requireOpenLedger(db, args.ledger_id, {});
     if (subject.kind === "bug") getBugRow(db, args.ledger_id, parseBugId(subject.id));
-    if (subject.kind === "item" && getWorkItem(db, subject.id).ledger_id !== args.ledger_id) {
-      throw new LedgerError("The attachment owner belongs to another ledger.", { code: "ATTACHMENT_OWNER_MISMATCH", field: "item_id" });
-    }
     const destination: AttachmentContext = { ledger_id: args.ledger_id, kind: subject.kind,
       record_id: subject.kind === "bug" ? publicBugId(db, args.ledger_id, parseBugId(subject.id)) : subject.id };
     for (const [field, context] of [["expected_context", expectedContext], ["metadata.context", producerMetadata?.context]] as const) {
@@ -4441,7 +4445,7 @@ export function addAttachment(db: Db, args: AttachmentOwnerArgs & {
 export function listAttachments(db: Db, args: AttachmentOwnerArgs & { limit?: number; cursor?: string }) {
   return readSnapshot(db, () => {
   getLedger(db, args.ledger_id);
-  const subject = attachmentSubject(db, args);
+  const subject = attachmentSubject(db, args, "read");
   const limit = storageReadLimit(args.limit);
   const scope = JSON.stringify({ ledger_id: args.ledger_id, subject_kind: subject.kind, subject_id: subject.id });
   let afterId: string | undefined;

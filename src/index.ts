@@ -257,7 +257,7 @@ const locationRecord = z.strictObject({
   excerpt: z.string().optional(),
   metadata_only: z.literal(true).optional().describe("An unverified range recorded without source capture. This location is excluded from current-file checks."),
   truncated: z.boolean(),
-  drift: z.enum(["unchanged", "drifted", "file_missing", "unavailable"]).describe("unavailable when check_files=false, a captured hash is absent, stored coordinates are invalid, the file cannot be read as valid UTF-8, or a historical range cannot be compared reliably."),
+  drift: z.enum(["unchanged", "drifted", "file_missing", "unavailable"]).describe("file_missing: check for a rename. If confirmed, use append_bug_locations with replace_primary=true. unavailable: checks disabled, missing hash, invalid range or unreliable comparison."),
   moved_to: z.strictObject({ start_line: z.number().int().min(1), end_line: z.number().int().min(1) }).optional()
     .describe("Only with drift=drifted: the exact captured text is now at these lines of the same file, and nowhere else in it. The code moved; it was not edited. Without moved_to, read the file to see what changed."),
   possible_start_lines: z.array(z.number().int().min(1)).optional()
@@ -890,7 +890,7 @@ const reportInput = z.strictObject({
 });
 
 server.registerTool("report_bug", {
-  description: "File a distinct defect. For a pending report omit verdict, verdict_rationale and counter_evidence. Put doubts in false_positive_risk. For an initial verdict supply all three together. First check find_similar_to_draft with mode=location and the file and lines. Title searches miss reworded bugs. This check covers the original project_key only. Use search_bugs for other linked ledgers. Add observations to known bugs with append_bug_note. To skip source capture, set location.path, location.start_line and location.metadata_only=true. Supply request_id for safe retries. Choose categories from " + CATEGORIES.join(", ") + ". Use tags for other labels.",
+  description: "File a distinct defect. For a pending report omit verdict, verdict_rationale and counter_evidence. Put doubts in false_positive_risk. For an initial verdict supply all three together. First check find_similar_to_draft with mode=location and the file and lines. After a rename also try mode=title. Titles can miss reworded bugs. This check covers the original project_key only. Use search_bugs for other linked ledgers. Add observations to known bugs with append_bug_note. To skip source capture, set location.path, location.start_line and location.metadata_only=true. Supply request_id for safe retries. Choose categories from " + CATEGORIES.join(", ") + ". Use tags for other labels.",
   inputSchema: reportInput,
   outputSchema: mutationStatus.extend({
     ledger_id: z.string(),
@@ -918,7 +918,7 @@ server.registerTool("report_bug", {
 }, (args) => run(() => reportBug(db, args)));
 
 server.registerTool("append_bug_locations", {
-  description: "Append affected file ranges or snippets to a bug in an open ledger. Preserves the primary anchor and all original evidence. When the bug's code has moved, for example when get_bugs shows moved_to, set replace_primary=true with one location to point the bug at the current lines. Requires expected_revision; additions advance it once, duplicate-only calls do not. Returns only newly captured location metadata.",
+  description: "Append ranges or snippets to a bug in an open ledger. Keep the primary location by default. After verifying a rename or moved_to hint, pass one location with replace_primary=true. History keeps earlier captures. Requires expected_revision. Changes advance it once. Returns only newly captured location metadata.",
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId,
     locations: z.array(location).min(1).max(APPEND_LOCATION_LIMIT).describe(`Up to ${APPEND_LOCATION_LIMIT} anchors per call. Actual additions cannot grow a bug beyond ${BUG_LOCATION_LIMIT} locations. Existing explicit path/range duplicates preserve their original captures.`),
     replace_primary: z.boolean().optional().describe("Default false. True promotes one supplied location. History retains the old primary and any previous capture of the promoted range."),

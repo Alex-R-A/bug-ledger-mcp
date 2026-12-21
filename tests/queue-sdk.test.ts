@@ -515,8 +515,20 @@ describe("append-only follow-ups across two MCP sessions", () => {
     expect(ids).toHaveLength(11);
     expect(new Set(ids).size).toBe(11);
     expect(ids).toContain(saved.note_id);
-    expect(await call(reader, "append_task_note", args)).toEqual(saved);
-    expect(error(await reader.callTool({ name: "append_task_note", arguments: { ...args, request_id: "wrong-owner" } })).code).toBe("ATTACHMENT_OWNER_MISMATCH");
+    for (const closed of [false, true]) {
+      if (closed) await call(writer, "close_ledger", { ledger_id: ledger, actor_id });
+      expect(await call(reader, "append_task_note", args)).toEqual(saved);
+      for (const [name, input] of [
+        ["append_task_note", { ...args, request_id: "wrong-owner" }],
+        ["add_attachment", { ...owner, name: "trace", content: "moved", actor_id }],
+      ] as const) {
+        expect(error(await reader.callTool({ name, arguments: input }))).toMatchObject({
+          code: "ATTACHMENT_OWNER_MISMATCH", retry: "after_refresh", field: "item_id",
+          current_ledger_id: target, current_list_id: target_list_id, suggested_tools: ["get_list_item"],
+        });
+      }
+    }
+    expect(await call(reader, "list_attachments", { ledger_id: target, item_id })).toMatchObject({ total: 11 });
     expect(await call(reader, "search_tasks", { ledger_ids: [ledger], query: note.text })).toMatchObject({ total: 0 });
     expect(await call(reader, "search_tasks", { ledger_ids: [target], query: note.text })).toMatchObject({ total: 1, tasks: [{ item_id, note_count: 11 }] });
     const prior = { ledger_ids: [ledger, target], questions: [note.text] };

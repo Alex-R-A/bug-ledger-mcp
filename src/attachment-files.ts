@@ -138,7 +138,7 @@ export function addAttachmentFromFile(db: Db, directory: AttachmentDirectory | L
   try {
     db.transaction(() => {
       getLedger(db, attachment.ledger_id);
-      attachmentSubject(db, attachment);
+      attachmentSubject(db, attachment, "write");
       requireOpenLedger(db, attachment.ledger_id, {});
     })();
   } catch (error) {
