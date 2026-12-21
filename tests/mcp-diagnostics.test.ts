@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -199,6 +199,36 @@ Database.prototype.prepare = function injectedLedgerLookupFailure(sql, ...args) 
     const fixture = new Database(join(work, "ledger.db"), { readonly: true });
     try { expect(fixture.prepare("SELECT COUNT(*) AS count FROM ledgers").get()).toEqual({ count: 0 }); }
     finally { fixture.close(); }
+  });
+
+  it.skipIf(process.getuid?.() === 0)("explains a refused write without directing a blind retry", async () => {
+    const path = environment().LEDGER_DB;
+    openDb(path).close();
+    chmodSync(path, 0o400);
+    const c = await connect();
+    const result = await c.callTool({ name: "create_ledger", arguments: { project_key: "test", repo_path: work, name: "test" } });
+    expect(result.isError).toBe(true);
+    expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("-shm") }]);
+    expect(records()).toContainEqual(expect.objectContaining({
+      tool: "create_ledger", error: expect.objectContaining({ code: "SQLITE_READONLY", retry: "manual_decision" }),
+    }));
+  });
+
+  it.skipIf(process.getuid?.() === 0)("explains a read-only database that cannot switch to WAL at startup", () => {
+    const env = environment();
+    const db = openDb(env.LEDGER_DB);
+    db.pragma("journal_mode = DELETE");
+    db.close();
+    chmodSync(env.LEDGER_DB, 0o400);
+    const before = readFileSync(env.LEDGER_DB);
+    const result = spawnSync(process.execPath, [resolve("dist/index.js")], { env, encoding: "utf8", timeout: 10000 });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.trim()).toMatch(/^Error: .*SQLITE_READONLY.*-wal.*-shm.*$/);
+    expect(records()).toEqual([expect.objectContaining({
+      event: "startup_refused", error: expect.objectContaining({ code: "SQLITE_READONLY" }),
+    })]);
+    expect(readFileSync(env.LEDGER_DB)).toEqual(before);
   });
 
   it("puts actionable schema advice first on stderr and keeps a single diagnostic", () => {

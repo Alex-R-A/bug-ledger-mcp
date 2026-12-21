@@ -74,13 +74,15 @@ const DB_OPTIONS = existingOnly && process.env.LEDGER_DB !== undefined
 if (existingOnly) DB_OPTIONS.initialize = false;
 const DB_PATH = defaultDbPath();
 diagnosticContext.db_path = DB_PATH;
+const READ_ONLY_ADVICE = "The database is read-only (SQLITE_READONLY). If writes are intended, stop the clients and check access to the database, its directory and any -wal, -shm or -journal files before restarting. Keep all files together.";
 const db = (() => {
   try { return openDb(DB_PATH, DB_OPTIONS); }
   catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "LEDGER_SCHEMA_MISMATCH") throw error;
+    if (!(error instanceof Error) || !("code" in error)
+      || (error.code !== "LEDGER_SCHEMA_MISMATCH" && error.code !== "SQLITE_READONLY")) throw error;
     diagnostics.record({ event: "startup_refused", stage: "startup", error });
     // Setup and release probes read the first Error line from stderr.
-    writeSync(2, "Error: " + error.message + "\n");
+    writeSync(2, "Error: " + (error.code === "SQLITE_READONLY" ? READ_ONLY_ADVICE : error.message) + "\n");
     process.exit(1);
   }
 })();
@@ -131,8 +133,10 @@ function run(fn: () => unknown): ToolResult {
           ? "The database snapshot is stale. Discard the old transaction, refresh state, and retry the complete tool call. Do not retry a statement inside the stale snapshot."
           : lock === "locked"
           ? "The database is locked by an active statement, connection, or resource. Finish or release the blocking resource before retrying the complete tool call; waiting alone may not help."
+          : code === "SQLITE_READONLY" ? READ_ONLY_ADVICE
           : `Storage error (${code}): ${e.message}`,
-        retry: lock === "busy" ? "after_delay" : lock === "snapshot" ? "after_refresh" : lock === "locked" ? "manual_decision" : "never",
+        retry: lock === "busy" ? "after_delay" : lock === "snapshot" ? "after_refresh"
+          : lock === "locked" || code === "SQLITE_READONLY" ? "manual_decision" : "never",
       };
     } else {
       // The SDK converts thrown errors to text and discards their stacks.

@@ -1335,6 +1335,12 @@ If the database moved, stop all writers and verify the file and its SQLite
 sidecars before correcting `LEDGER_DB` in every affected client's settings.
 Run `doctor`, restart the clients and confirm the path in `server_info`.
 
+If SQLite reports `SQLITE_READONLY`, reads may still work. Opening Ledger
+does not grant write access to a read-only database. If writes are intended,
+stop all clients and check owner access to the database, its directory and
+any `-wal`, `-shm` and `-journal` files before restarting. Changing only
+the main file can leave the database unusable. Keep all these files together.
+
 If a Node installation was removed, close the clients. Restore Node or correct
 the Node command in each settings file listed by `doctor`. Leave `LEDGER_DB`
 unchanged. Run `doctor` again before switching releases. A rollback keeps

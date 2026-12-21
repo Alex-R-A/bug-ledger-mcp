@@ -574,6 +574,23 @@ describe("configuration regressions", () => {
     expect(statSync(`${canonical}-shm`).mode & 0o777).toBe(0o600);
   });
 
+  it("keeps a read-only database read-only through a second startup", () => {
+    const path = join(work, "read-only.db");
+    openDb(path).close();
+    chmodSync(path, 0o444);
+    for (const name of ["first", "second"]) {
+      const reopened = openDb(path);
+      try {
+        expect(statSync(path).mode & 0o777).toBe(0o400);
+        expect(reopened.prepare("SELECT COUNT(*) FROM ledgers").pluck().get()).toBe(0);
+        if (process.getuid?.() !== 0) {
+          expect(() => createLedger(reopened, { project_key: "test_project", repo_path: project, name }))
+            .toThrowError(expect.objectContaining({ code: "SQLITE_READONLY" }));
+        }
+      } finally { reopened.close(); }
+    }
+  });
+
   it("re-secures permissions for an already-created database and companion WAL files", () => {
     const canonical = canonicalDbPath(join(work, "permissions-reopen.db"));
     const first = openDb(canonical);

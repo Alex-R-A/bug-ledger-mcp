@@ -92,7 +92,8 @@ static int secure_files(int argc, char **argv) {
       close(descriptor);
       return fail("CHANGED", index, 0);
     }
-    if (fchmod(descriptor, 0600) < 0) {
+    // Restrict access without making a read-only file writable on the next open.
+    if (fchmod(descriptor, stat.st_mode & (S_IRUSR | S_IWUSR)) < 0) {
       int error = errno;
       close(descriptor);
       return fail("CHMOD", index, error);
