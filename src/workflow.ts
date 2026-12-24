@@ -209,6 +209,31 @@ function requireEvidence(db: Db, ledgerId: string, seq: number, expected?: Evide
   }
 }
 
+// verify_bug and resolve_bug record a verdict through this one call, so a verdict
+// that arrives with a closure is checked, attributed and logged like any other.
+function recordVerdict(db: Db, args: {
+  ledger_id: string;
+  bug_id: string;
+  actor_id: string;
+  verdict?: string;
+  rationale?: string;
+  counter_evidence?: string;
+  severity?: string;
+  categories?: string[];
+}): boolean {
+  const edited = editBug(db, {
+    ledger_id: args.ledger_id,
+    bug_id: args.bug_id,
+    actor_id: args.actor_id,
+    verdict: args.verdict,
+    verdict_rationale: args.rationale,
+    counter_evidence: args.counter_evidence,
+    severity: args.severity,
+    categories: args.categories,
+  }) as { changed: string[] };
+  return edited.changed.length > 0;
+}
+
 export function verifyBug(db: Db, args: {
   expected_evidence_counts?: EvidenceCounts;
   expected_duplicate_evidence_token?: string;
@@ -224,17 +249,7 @@ export function verifyBug(db: Db, args: {
 }) {
   return revisioned(db, args.ledger_id, args.bug_id, args.expected_revision, (seq) => {
     requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts, args.expected_duplicate_evidence_token);
-    const edited = editBug(db, {
-      ledger_id: args.ledger_id,
-      bug_id: args.bug_id,
-      actor_id: args.actor_id,
-      verdict: args.verdict,
-      verdict_rationale: args.rationale,
-      counter_evidence: args.counter_evidence,
-      severity: args.severity,
-      categories: args.categories,
-    }) as { changed: string[] };
-    return { mutated: edited.changed.length > 0, result: { verdict: args.verdict } };
+    return { mutated: recordVerdict(db, args), result: { verdict: args.verdict } };
   });
 }
 
@@ -279,6 +294,10 @@ export function resolveBug(db: Db, args: {
   verify_commit?: boolean;
   expected_evidence_counts?: EvidenceCounts;
   expected_duplicate_evidence_token?: string;
+  // Judge a pending bug in the same call. All three together, or none.
+  verdict?: "confirmed" | "partial";
+  verdict_rationale?: string;
+  counter_evidence?: string;
   work_patch?: {
     assigned_to?: string | null;
     work_state?: string | null;
@@ -295,8 +314,8 @@ export function resolveBug(db: Db, args: {
     // LEDGER_CLOSED; closeBug re-checks under the same transaction.
     requireOpenLedger(db, args.ledger_id, {});
     requireEvidence(db, args.ledger_id, seq, args.expected_evidence_counts, args.expected_duplicate_evidence_token);
-    const bug = db.prepare("SELECT uid, verdict, duplicate_of_uid FROM bugs WHERE ledger_id = ? AND seq = ?")
-      .get(args.ledger_id, seq) as { uid: string; verdict: string; duplicate_of_uid: string | null };
+    const bug = db.prepare("SELECT uid, verdict, duplicate_of_uid, verifier_actor, verified_at FROM bugs WHERE ledger_id = ? AND seq = ?")
+      .get(args.ledger_id, seq) as { uid: string; verdict: string; duplicate_of_uid: string | null; verifier_actor: string | null; verified_at: string | null };
     if (bug.duplicate_of_uid !== null) {
       const canonical = makeCanonicalResolver(db)(bug.uid).ref;
       throw new LedgerError(
@@ -312,9 +331,23 @@ export function resolveBug(db: Db, args: {
           extra: { current_verdict: bug.verdict, suggested_tools: ["append_bug_note", "correct_bug"] } },
       );
     }
-    if (bug.verdict !== "confirmed" && bug.verdict !== "partial") {
+    const verdict = args.verdict === undefined ? undefined : parseEnum(args.verdict, ["confirmed", "partial"], "verdict");
+    const judging = verdict !== undefined || args.verdict_rationale !== undefined || args.counter_evidence !== undefined;
+    if (judging && bug.verdict !== "pending") {
       throw new LedgerError(
-        `Bug ${publicBugId(db, args.ledger_id, seq)} has verdict "${bug.verdict}". resolve_bug resolves verified bugs; record a confirmed or partial verdict with verify_bug first.`,
+        `Verdict is already "${bug.verdict}", set by ${bug.verifier_actor ?? "unknown"} at ${bug.verified_at ?? "unknown"}. To close the bug under that verdict, repeat resolve_bug without verdict, verdict_rationale and counter_evidence. To replace the verdict, use correct_bug.`,
+        { code: "VERDICT_ALREADY_SET", field: "verdict", retry: "manual_decision",
+          extra: { current_verdict: bug.verdict, set_by: bug.verifier_actor, set_at: bug.verified_at, suggested_tools: ["resolve_bug", "correct_bug"] } },
+      );
+    }
+    if (judging) {
+      recordVerdict(db, {
+        ledger_id: args.ledger_id, bug_id: args.bug_id, actor_id: args.actor_id,
+        verdict, rationale: args.verdict_rationale, counter_evidence: args.counter_evidence,
+      });
+    } else if (bug.verdict !== "confirmed" && bug.verdict !== "partial") {
+      throw new LedgerError(
+        `Bug ${publicBugId(db, args.ledger_id, seq)} has verdict "${bug.verdict}". To judge and close it in one call, add verdict (confirmed or partial), verdict_rationale and counter_evidence to resolve_bug. To record the verdict alone, use verify_bug.`,
         {
           code: "BUG_NOT_VERIFIED",
           field: "bug_id",
@@ -355,9 +388,10 @@ export function resolveBug(db: Db, args: {
       }).changed.length > 0;
     }
     return {
-      // One revision covers the closure and advisory work changes together.
-      mutated: closed.note === undefined || workChanged,
+      // One revision covers the verdict, the closure and advisory work changes together.
+      mutated: closed.note === undefined || workChanged || judging,
       result: {
+        ...(verdict === undefined ? {} : { verdict }),
         resolution: args.resolution,
         // Report the hash closeBug actually stored, not the raw arg: a no-op
         // re-close retains the prior hash and a non-fixed resolution clears it.

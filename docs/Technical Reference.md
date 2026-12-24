@@ -1012,6 +1012,12 @@ the caller's intended ledger, bug or item.
 `verify_bug` takes `rationale` and `counter_evidence` for a pending bug.
 Reads and corrections call that rationale `verdict_rationale`.
 
+`resolve_bug` also judges a pending bug when it receives `verdict` (`confirmed`
+or `partial`), `verdict_rationale` and `counter_evidence` together. It records
+the verdict and then the closure as two history entries under one revision
+increment. A bug that already has a verdict refuses these fields. Refuted
+reports are not closed; record that verdict with `verify_bug`.
+
 `resolve_bug` can include a `work_patch` to set or clear `assigned_to`,
 `work_state` and `blocking_reason` in the same revision as the closure. Use
 `correct_bug` for audited exceptional corrections. Setting its verdict to

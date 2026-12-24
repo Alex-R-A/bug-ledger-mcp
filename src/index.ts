@@ -455,7 +455,7 @@ REPORT, REVIEW AND RESOLVE
 - Cross-ledger candidates include both addresses and, by default, resolved reports. Each revision belongs to its row's ledger_id and bug_id. To target a different canonical root, read that root and use its own revision. Related links record a broader association.
 - find_similar_to_bug includes duplicate-classified and, by default, resolved candidates, excluding only the seed itself. threshold defaults to 0.5, limit to 25, and canonical_ref identifies the qualified terminal duplicate root. Scores suggest review, not equivalence.
 
-- resolve_bug closes confirmed or partial bugs that are not marked duplicate; a pending bug needs verify_bug first. In Git, commit_hash accepts HEAD or a hexadecimal commit ID and stores the full ID. For external references use verify_commit=false. fixed accepts optional commit_hash. already_fixed accepts optional commit_hash and resolution_reason. wont_fix requires resolution_reason and rejects commit_hash. Optional work_patch changes assigned_to, work_state or blocking_reason atomically under the same expected_revision and one revision increment; null clears and omitted fields remain.
+- resolve_bug closes confirmed or partial bugs that are not marked duplicate. For a pending bug, add verdict (confirmed or partial), verdict_rationale and counter_evidence: the verdict is recorded first, as verify_bug would record it, then the closure, under one revision increment. With an existing verdict, omit all three. In Git, commit_hash accepts HEAD or a hexadecimal commit ID and stores the full ID. For external references use verify_commit=false. fixed accepts optional commit_hash. already_fixed accepts optional commit_hash and resolution_reason. wont_fix requires resolution_reason and rejects commit_hash. Optional work_patch changes assigned_to, work_state or blocking_reason atomically under the same expected_revision and one revision increment; null clears and omitted fields remain.
 - reopen_bug returns a resolved bug to open, keeping its verdict and history and clearing its resolution. Supply a reason. The ledger must be open; if it is closed, call reopen_ledger first.
 - correct_bug patches existing fields, including title, evidence and bug tags, with expected_revision and override_reason. Supplied arrays replace sets; [] clears tags; permitted null values clear fields. Use dedicated lifecycle tools for ordinary transitions and notes for additive evidence.
 - For a non-pending verdict, put verdict, verdict_rationale and counter_evidence together in correct_bug changes. Resetting to pending forbids both reasoning fields and clears prior reasoning. The changed array lists groups. "verdict" can mean only the reasoning changed.
@@ -888,6 +888,25 @@ function diagnoseBlankProse(
   }
 }
 
+// Shared by report_bug and resolve_bug, which both take a verdict on the side.
+function requireVerdictGroup(
+  ctx: { addIssue: (issue: { code: "custom"; path: string[]; message: string }) => void },
+  input: { verdict?: string; verdict_rationale?: string; counter_evidence?: string },
+  whenOmitted: string,
+): void {
+  const group = ["verdict", "verdict_rationale", "counter_evidence"] as const;
+  const supplied = group.filter((field) => input[field] !== undefined);
+  const missing = group.filter((field) => input[field] === undefined);
+  if (supplied.length === 0) return;
+  for (const field of missing) {
+    ctx.addIssue({
+      code: "custom",
+      path: [field],
+      message: `verdict, verdict_rationale, and counter_evidence must be provided together (or all omitted ${whenOmitted}). Supplied: ${supplied.join(", ")}. Missing: ${missing.join(", ")}.`,
+    });
+  }
+}
+
 // The initial-verdict group is all-or-nothing: a finder that verified before
 // writing lands the bug already verdicted (verifier = reporter, so self_verified
 // is true and honestly flagged), collapsing the report-then-self-verify pair of
@@ -924,18 +943,7 @@ const reportInput = z.strictObject({
   verdict_rationale: inputText.optional().describe("Why the initial verdict holds. Accepted only with both verdict and counter_evidence; omit all three for a pending report."),
   counter_evidence: inputText.optional().describe("What was checked that could have refuted the initial verdict. Accepted only with both verdict and verdict_rationale. For a pending report, put unreviewed concerns in evidence or false_positive_risk instead."),
 }).superRefine((input, ctx) => {
-  const group = ["verdict", "verdict_rationale", "counter_evidence"] as const;
-  const supplied = group.filter((field) => input[field] !== undefined);
-  const missing = group.filter((field) => input[field] === undefined);
-  if (supplied.length > 0) {
-    for (const field of missing) {
-      ctx.addIssue({
-        code: "custom",
-        path: [field],
-        message: `verdict, verdict_rationale, and counter_evidence must be provided together (or all omitted to land the bug as pending). Supplied: ${supplied.join(", ")}. Missing: ${missing.join(", ")}.`,
-      });
-    }
-  }
+  requireVerdictGroup(ctx, input, "to land the bug as pending");
   diagnoseBlankProse(ctx, {
     code_path: input.code_path,
     invariant: input.invariant,
@@ -1219,10 +1227,15 @@ const resolveInput = z.strictObject({
   commit_hash: nonBlank.optional().describe("Accepted for fixed and already_fixed. In Git, HEAD or an unambiguous hex ID is stored as the full commit ID. Rejected for wont_fix."),
   verify_commit: verifyCommit,
   resolution_reason: nonBlank.optional().describe("Required for wont_fix, optional for already_fixed, rejected for fixed."),
+  verdict: lenientEnum(["confirmed", "partial"]).optional().describe("Only for a bug whose verdict is still pending: judges it and closes it in one call. Supply verdict, verdict_rationale and counter_evidence together. Omit all three if the bug already has a verdict. A refuted report is not closed; record that with verify_bug."),
+  verdict_rationale: inputText.optional().describe("Why the verdict holds, not why the bug is closed. Requires verdict and counter_evidence."),
+  counter_evidence: inputText.optional().describe("What was checked that could have refuted the verdict; name the strongest case against it. Requires verdict and verdict_rationale."),
   work_patch: z.strictObject({ assigned_to: nullableNonBlank.optional(), work_state: nullableNonBlank.optional(), blocking_reason: nullableNonBlank.optional() })
     .refine(patch => Object.values(patch).some(value => value !== undefined), "work_patch requires at least one work field.")
     .optional().describe("Optional advisory work changes committed atomically with closure under this expected_revision. Omitted fields remain; null clears. One revision increment covers both closure and work changes."),
 }).superRefine((input, ctx) => {
+  requireVerdictGroup(ctx, input, "if the bug already has a verdict");
+  diagnoseBlankProse(ctx, { verdict_rationale: input.verdict_rationale, counter_evidence: input.counter_evidence });
   if (input.verify_commit !== undefined && input.commit_hash === undefined) {
     ctx.addIssue({ code: "custom", path: ["verify_commit"], message: "Supply commit_hash with verify_commit." });
   }
@@ -1238,9 +1251,10 @@ const resolveInput = z.strictObject({
 });
 
 server.registerTool("resolve_bug", {
-  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. A pending bug needs verify_bug first. If the bug is marked duplicate, resolve its canonical bug instead. wont_fix requires resolution_reason and rejects commit_hash. fixed accepts commit_hash without a reason. already_fixed accepts both. Git resolves HEAD and short commit IDs. Set verify_commit=false for external references. Pass expected_evidence_counts to catch new notes and attachments on this bug.",
+  description: "Close a confirmed or partial bug as fixed, already_fixed or wont_fix. To judge and close a pending bug in one call, add verdict, verdict_rationale and counter_evidence. If the bug is marked duplicate, resolve its canonical bug instead. wont_fix requires resolution_reason and rejects commit_hash. fixed accepts commit_hash without a reason. already_fixed accepts both. Git resolves HEAD and short commit IDs. Set verify_commit=false for external references. Pass expected_evidence_counts to catch new notes and attachments on this bug.",
   inputSchema: resolveInput,
   outputSchema: mutationStatus.extend({
+    verdict: z.enum(["confirmed", "partial"]).optional().describe("The verdict recorded by this call. Absent when the bug already had one."),
     resolution: z.enum(["fixed", "already_fixed", "wont_fix"]),
     commit_hash: z.string().nullable(),
   }),
