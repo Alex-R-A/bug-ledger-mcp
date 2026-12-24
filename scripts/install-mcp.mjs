@@ -9,9 +9,9 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
-import { createScanner, findNodeAtLocation, parse, parseTree, stripComments } from "jsonc-parser";
+import { createScanner, findNodeAtLocation, parse, parseTree } from "jsonc-parser";
 
-const harnesses = ["codex", "claude", "gemini", "antigravity", "opencode"];
+const harnesses = ["codex", "claude", "antigravity", "opencode"];
 const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const missingCodex = "Error: No MCP server named 'ledger' found.";
@@ -126,11 +126,10 @@ function parseConfig(saved, harness) {
     value = parse(source, errors, { allowTrailingComma: true, disallowComments: false, allowEmptyContent: true });
     if (value === undefined && errors.length === 0) value = {};
   } else {
-    // Gemini CLI reads settings by stripping comments, then running JSON.parse; mirror that exactly.
-    try { value = JSON.parse(harness === "gemini" ? stripComments(source) : source); }
+    try { value = JSON.parse(source); }
     catch {
-      // Locate the error before comment removal. JSON.parse messages can quote settings.
-      try { parseTree(source, errors, { disallowComments: harness !== "gemini" }); }
+      // Locate the error separately. JSON.parse messages can quote settings.
+      try { parseTree(source, errors, { disallowComments: true }); }
       catch { /* Keep the original rejection even if no position is available. */ }
     }
   }
@@ -226,7 +225,7 @@ function opencodePath() {
 }
 
 async function inventory() {
-  for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "CODEX_HOME", "XDG_CONFIG_HOME"]) {
+  for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME"]) {
     if (process.env[key]) absolute(process.env[key], key);
   }
   for (const key of ["LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
@@ -236,7 +235,6 @@ async function inventory() {
     // Codex resolves CODEX_HOME on disk. join() would collapse symlink/.. first.
     codex: (process.env.CODEX_HOME || join(homedir(), ".codex")) + sep + "config.toml",
     claude: optionalStat(claudeLegacy) ? claudeLegacy : claudeJson,
-    gemini: join(process.env.GEMINI_CLI_HOME || homedir(), ".gemini", "settings.json"),
     antigravity: process.env.LEDGER_AGY_CONFIG ?? join(homedir(), ".gemini", "config", "mcp_config.json"),
     opencode: opencodePath(),
   };
@@ -1061,7 +1059,7 @@ async function switchDatabase(args, all, registered) {
 
 async function main() {
   if (process.argv.length === 3 && process.argv[2] === "--help") {
-    process.stdout.write("Usage: npm run mcp:install -- <codex|claude|gemini|antigravity|opencode> [--server ABS] [--database ABS]\n");
+    process.stdout.write("Usage: npm run mcp:install -- <codex|claude|antigravity|opencode> [--server ABS] [--database ABS]\n");
     return;
   }
   // Used by "bug-ledger-mcp setup" to default to the database other clients already share.
@@ -1145,7 +1143,6 @@ async function main() {
     for (const [harness, candidate] of [
       ["claude", claudeLegacy], ["claude", claudeJson],
       ["claude", join(homedir(), ".claude.json")], ["claude", join(homedir(), ".claude/.config.json")],
-      ["gemini", join(homedir(), ".gemini/settings.json")],
       ["antigravity", join(homedir(), ".gemini/config/mcp_config.json")],
       ["codex", join(homedir(), ".codex/config.toml")],
       ["opencode", opencodeJson], ["opencode", opencodeJsonc],

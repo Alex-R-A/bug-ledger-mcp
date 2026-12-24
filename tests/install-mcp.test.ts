@@ -9,7 +9,7 @@ import { openDb } from "../src/db.js";
 
 const root = process.cwd();
 const script = join(root, "scripts", "install-mcp.mjs");
-const harnesses = ["codex", "claude", "gemini", "antigravity", "opencode"] as const;
+const harnesses = ["codex", "claude", "antigravity", "opencode"] as const;
 type Harness = typeof harnesses[number];
 let work: string;
 let home: string;
@@ -42,6 +42,9 @@ function databaseSnapshot(path = database) {
 function plainEntry(db = database) {
   return { command: process.execPath, args: [server], env: { LEDGER_DB: db } };
 }
+function openCodeEntry(db = database) {
+  return { type: "local", command: [process.execPath, server], environment: { LEDGER_DB: db }, enabled: true };
+}
 function setEntry(harness: Harness, db = database): void {
   if (harness === "codex") {
     const entry = { name: "ledger", enabled: true, transport: { type: "stdio", ...plainEntry(db), env_vars: [], cwd: null } };
@@ -49,7 +52,7 @@ function setEntry(harness: Harness, db = database): void {
     write(configs.codex, `# preserve Codex settings\n[mcp_servers.ledger]\ncommand = ${JSON.stringify(process.execPath)}\nargs = [${JSON.stringify(server)}]\n[mcp_servers.ledger.env]\nLEDGER_DB = ${JSON.stringify(db)}\n`);
   } else {
     const config = JSON.parse(readFileSync(configs[harness], "utf8"));
-    if (harness === "opencode") config.mcp.ledger = { type: "local", command: [process.execPath, server], environment: { LEDGER_DB: db }, enabled: true };
+    if (harness === "opencode") config.mcp.ledger = openCodeEntry(db);
     else config.mcpServers.ledger = plainEntry(db);
     write(configs[harness], `${JSON.stringify(config, null, 2)}\n`);
   }
@@ -152,7 +155,7 @@ beforeEach(() => {
   database = join(work, "data", "shared.db");
   configs = {
     codex: join(home, ".codex", "config.toml"), claude: join(home, ".claude.json"),
-    gemini: join(home, ".gemini", "settings.json"), antigravity: join(home, ".gemini", "config", "mcp_config.json"),
+    antigravity: join(home, ".gemini", "config", "mcp_config.json"),
     opencode: join(home, ".config", "opencode", "opencode.jsonc"),
   };
   mkdirSync(bin, { recursive: true });
@@ -160,7 +163,7 @@ beforeEach(() => {
   write(server, "throw new Error('installer must not start Ledger');\n");
   openDb(database).close();
   write(configs.codex, "# preserve Codex settings\nmodel = \"fixture\"\n");
-  for (const name of ["claude", "gemini", "antigravity"] as const) {
+  for (const name of ["claude", "antigravity"] as const) {
     write(configs[name], `${JSON.stringify({ keep: name, mcpServers: { other: { url: "https://example.invalid/mcp" } } }, null, 2)}\n`);
   }
   write(configs.opencode, `${JSON.stringify({ keep: "opencode", mcp: { other: { type: "remote", url: "https://example.invalid/mcp" } } }, null, 2)}\n`);
@@ -193,7 +196,7 @@ if (args.join(' ') === 'mcp get ledger --json') {
   fs.appendFileSync(path.join(process.env.CODEX_HOME,'config.toml'), '\\n[mcp_servers.ledger]\\ncommand = '+JSON.stringify(entry.transport.command)+'\\nargs = '+JSON.stringify(entry.transport.args)+'\\n[mcp_servers.ledger.env]\\n'+Object.entries(env).map(([key,value])=>key+' = '+JSON.stringify(value)).join('\\n')+'\\n');
 } else { process.stderr.write('unexpected CLI arguments'); process.exit(93); }
 `;
-  for (const command of ["codex", "claude", "gemini", "agy", "opencode"]) {
+  for (const command of ["codex", "claude", "agy", "opencode"]) {
     const target = join(bin, command); write(target, shim); chmodSync(target, 0o700);
   }
   env = {
@@ -266,7 +269,7 @@ describe("configuration preservation and command wrappers", () => {
 
   it("refuses selected and unselected harness configurations that alias the same file", () => {
     rmSync(configs.claude);
-    symlinkSync(configs.gemini, configs.claude);
+    symlinkSync(configs.antigravity, configs.claude);
     const before = configSnapshots();
     const dbBefore = databaseSnapshot();
     const result = newInstall("claude");
@@ -274,7 +277,7 @@ describe("configuration preservation and command wrappers", () => {
     expect(configSnapshots()).toEqual(before);
     expect(databaseSnapshot()).toEqual(dbBefore);
     expect(lstatSync(configs.claude).isSymbolicLink()).toBe(true);
-    expect(readlinkSync(configs.claude)).toBe(configs.gemini);
+    expect(readlinkSync(configs.claude)).toBe(configs.antigravity);
   });
 
   it("detects configuration aliases through a symlinked parent directory", () => {
@@ -326,7 +329,7 @@ describe("configuration preservation and command wrappers", () => {
   });
 
   it("does not disclose malformed configuration content", () => {
-    write(configs.gemini, '{ "private": "DO_NOT_PRINT_SECRET", broken }');
+    write(configs.antigravity, '{ "private": "DO_NOT_PRINT_SECRET", broken }');
     const before = configSnapshots();
     const result = newInstall("claude");
     expect(result.status).toBe(2);
@@ -334,32 +337,32 @@ describe("configuration preservation and command wrappers", () => {
     expect(configSnapshots()).toEqual(before);
   });
 
-  it("inserts into a commented Gemini settings file and keeps its comments", () => {
-    const source = '{\n  // keep root comment\n  "keep": "gemini", /* inline */\n  "mcpServers": {\n    "other": { "url": "https://example.invalid//mcp" } // last server\n  }\n}\n';
-    write(configs.gemini, source);
-    const result = newInstall("gemini");
+  it("inserts after an OpenCode entry without a trailing comma and keeps its line comment", () => {
+    const source = '{\n  // keep root comment\n  "keep": "opencode", /* inline */\n  "mcp": {\n    "other": { "url": "https://example.invalid//mcp" } // last server\n  }\n}\n';
+    write(configs.opencode, source);
+    const result = newInstall("opencode");
     expect(result.status, result.stderr).toBe(0);
-    const after = readFileSync(configs.gemini, "utf8");
+    const after = readFileSync(configs.opencode, "utf8");
     for (const kept of ["// keep root comment", "/* inline */", "// last server", '"https://example.invalid//mcp"']) expect(after).toContain(kept);
     // The comma joins the previous entry, and that entry's line comment stays on its line.
     expect(after).toContain('"other": { "url": "https://example.invalid//mcp" }, // last server\n    "ledger": {');
-    const parsed = ts.parseConfigFileTextToJson(configs.gemini, after);
+    const parsed = ts.parseConfigFileTextToJson(configs.opencode, after);
     expect(parsed.error).toBeUndefined();
-    expect(parsed.config.mcpServers.ledger).toMatchObject(plainEntry());
+    expect(parsed.config.mcp.ledger).toMatchObject(openCodeEntry());
   });
 
-  it("reads a commented Gemini registration when installing another harness", () => {
+  it("reads a commented OpenCode registration when installing another harness", () => {
     const pathWithSlashes = database.replace(/\/shared\.db$/, "//shared.db");
-    write(configs.gemini, `{\n  // comment\n  "mcpServers": { "ledger": ${JSON.stringify(plainEntry(pathWithSlashes))} /* tail */ }\n}\n`);
+    write(configs.opencode, `{\n  // comment\n  "mcp": { "ledger": ${JSON.stringify(openCodeEntry(pathWithSlashes))} /* tail */ }\n}\n`);
     const result = install(["claude", "--server", server]);
     expect(result.status, result.stderr).toBe(0);
     expect(savedEntry("claude")).toMatchObject(plainEntry());
   });
 
-  it("enforces the shared database against a commented Gemini registration", () => {
+  it("enforces the shared database against a commented OpenCode registration", () => {
     const other = join(work, "data", "other.db");
     openDb(other).close();
-    write(configs.gemini, `{\n  // comment\n  "mcpServers": { "ledger": ${JSON.stringify(plainEntry(other))} }\n}\n`);
+    write(configs.opencode, `{\n  // comment\n  "mcp": { "ledger": ${JSON.stringify(openCodeEntry(other))} }\n}\n`);
     const before = configSnapshots();
     const result = newInstall("claude");
     expect(result.status).toBe(2);
@@ -371,13 +374,13 @@ describe("configuration preservation and command wrappers", () => {
     ["a trailing object comma", '{ "keep": true, }\n'],
     ["a trailing array comma", '{ "keep": [1,] }\n'],
     ["a hexadecimal number", '{ "keep": 0x1 }\n'],
-  ])("refuses a Gemini settings file with %s, which Gemini CLI rejects", (_name, source) => {
-    write(configs.gemini, source);
+  ])("refuses an Antigravity settings file with %s, which is not valid JSON", (_name, source) => {
+    write(configs.antigravity, source);
     const before = configSnapshots();
     const result = newInstall("claude");
     expect(result.status).toBe(2);
-    expect(result.stderr).toContain("gemini: invalid global JSON configuration");
-    expect(result.stderr).toContain(JSON.stringify(configs.gemini));
+    expect(result.stderr).toContain("antigravity: invalid global JSON configuration");
+    expect(result.stderr).toContain(JSON.stringify(configs.antigravity));
     expect(result.stderr).not.toContain('"keep"');
     expect(configSnapshots()).toEqual(before);
   });
@@ -393,7 +396,7 @@ describe("configuration preservation and command wrappers", () => {
 
   it.each([
     ["claude", '\uFEFF{\r\n  "private-fixture":true,\r\n}', 3, 1],
-    ["gemini", '{\n  /* first line\n  second */\n  "private-fixture": truX\n}', 4, 22],
+    ["opencode", '{\n  /* first line\n  second */\n  "private-fixture": truX\n}', 4, 22],
     ["opencode", '{\n  // comment\n  "private-fixture":1,\n  "bad": ]\n}', 4, 10],
     ["antigravity", '{\n  // private-fixture\n  "keep":false\n}', 2, 3],
   ] as const)("locates invalid %s settings without quoting them", (harness, source, line, column) => {
@@ -681,7 +684,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
   }
 
   it.each([
-    { args: [] }, { args: ["unknown"] }, { args: ["claude", "gemini"] },
+    { args: [] }, { args: ["unknown"] }, { args: ["claude", "antigravity"] },
     { args: ["claude", "--unexpected"] }, { args: ["claude", "--server"] },
   ])("rejects invalid selection or options $args without changing settings", ({ args }) => {
     const before = configSnapshots();
@@ -693,7 +696,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
   });
 
   it("refuses a database different from an existing harness's database", () => {
-    setEntry("gemini");
+    setEntry("antigravity");
     const other = join(work, "other.db");
     openDb(other).close();
     const before = configSnapshots();
@@ -736,7 +739,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
     setEntry("claude");
     const other = join(work, "other.db");
     openDb(other).close();
-    setEntry("gemini", other);
+    setEntry("antigravity", other);
     const before = configSnapshots();
     const result = install(["claude"]);
     expect(result.status).toBe(2);
@@ -745,7 +748,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
   });
 
   it("requires an explicit database in every existing Ledger registration", () => {
-    write(configs.gemini, JSON.stringify({ mcpServers: { ledger: { command: process.execPath, args: [server] } } }));
+    write(configs.antigravity, JSON.stringify({ mcpServers: { ledger: { command: process.execPath, args: [server] } } }));
     const before = configSnapshots();
     expect(newInstall("claude").status).toBe(2);
     expect(configSnapshots()).toEqual(before);
@@ -756,11 +759,11 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
     const serverAlias = join(work, "server-alias.js");
     symlinkSync(database, dbAlias);
     symlinkSync(server, serverAlias);
-    setEntry("gemini", dbAlias);
+    setEntry("antigravity", dbAlias);
     const result = newInstall("claude", dbAlias, serverAlias);
     expect(result.status, result.stderr).toBe(0);
     expect(savedEntry("claude")).toMatchObject(plainEntry(database));
-    expect(savedEntry("gemini")).toMatchObject(plainEntry(dbAlias));
+    expect(savedEntry("antigravity")).toMatchObject(plainEntry(dbAlias));
   });
 
   it("resolves a symlink followed by parent traversal before recording a database", () => {
@@ -787,7 +790,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
   });
 
   it("refuses a server file different from the installed server", () => {
-    setEntry("gemini");
+    setEntry("antigravity");
     const other = join(work, "development", "index.js");
     write(other, "throw new Error('do not launch');\n");
     const before = configSnapshots();
@@ -805,7 +808,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
   });
 
   it("reuses unanimous existing server and database paths when adding a new harness", () => {
-    setEntry("gemini");
+    setEntry("antigravity");
     const before = configSnapshots();
     const dbBefore = databaseSnapshot();
     const result = install(["claude"]);
@@ -834,7 +837,7 @@ describe("install-mcp.mjs selects one harness and preserves shared data", () => 
       : kind === "ledger"
         ? `{"mcpServers":{"ledger":${conflicting},"ledger":${shared}}}`
         : `{"mcpServers":{"ledger":{"command":${JSON.stringify(process.execPath)},"args":[${JSON.stringify(server)}],"env":{"LEDGER_DB":${JSON.stringify(other)},"LEDGER_DB":${JSON.stringify(database)}}}}`;
-    write(configs.gemini, source);
+    write(configs.antigravity, source);
     const before = configSnapshots();
     expect(newInstall("claude").status).toBe(2);
     expect(configSnapshots()).toEqual(before);
@@ -875,7 +878,7 @@ describe("database writeability preflight", () => {
 
   permissionTest.each(rejectionCases)("rejects a non-writable $blocked for a $registration registration without changes", ({ registration, blocked }) => {
     if (registration === "selected") setEntry("claude");
-    else if (registration === "other") setEntry("gemini");
+    else if (registration === "other") setEntry("antigravity");
     const target = blocked === "database" ? database : dirname(database);
     chmodSync(target, blocked === "database" ? 0o400 : 0o500);
     try {

@@ -1059,10 +1059,10 @@ unmodified source in Red Hat's UBI 8 image, and uses it only there.
 
 For a first install, close the client and run `npm install -g bug-ledger-mcp`.
 On Alpine, run `bug-ledger-mcp build-native` before setup. Then run
-`bug-ledger-mcp setup claude`. Substitute `codex`, `antigravity`,
-`gemini` or `opencode` as needed. Antigravity and Gemini CLI have separate
-settings. Codex needs its CLI on PATH. For an existing installation, use
-[Updates and backups](#updates-and-backups) before replacing any files.
+`bug-ledger-mcp setup claude`. Substitute `codex`, `antigravity`
+or `opencode` as needed. Codex needs its CLI on PATH. For an existing
+installation, use [Updates and backups](#updates-and-backups) before
+replacing any files.
 
 The npm package includes dependencies, native helpers under
 `prebuilds/<platform>-<arch>/` for macOS and glibc Linux on arm64 and x64,
@@ -1117,7 +1117,7 @@ Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
 
 ### Other MCP clients
 
-`setup` edits the settings of Claude Code, Codex, Gemini CLI, Antigravity and
+`setup` edits the settings of Claude Code, Codex, Antigravity and
 OpenCode. For any other local client that can start a stdio server, add the
 entry yourself. These commands print the two paths:
 
@@ -1161,7 +1161,6 @@ paths yourself. `backup` needs at least one client registered by `setup`.
 | --- | --- |
 | Claude Code | `~/.claude.json`, or `.claude.json` under `CLAUDE_CONFIG_DIR`. An existing `.config.json` in `~/.claude` or the selected config directory takes precedence. |
 | Codex | `config.toml` under `CODEX_HOME` or `~/.codex`. Codex setup creates the directory if missing and uses the Codex CLI. |
-| Gemini CLI | `.gemini/settings.json` under `GEMINI_CLI_HOME` or your home directory. Comments are allowed. Omit trailing commas. |
 | Antigravity | `~/.gemini/config/mcp_config.json` or `LEDGER_AGY_CONFIG` |
 | OpenCode | `opencode/opencode.json` or `opencode/opencode.jsonc` under `XDG_CONFIG_HOME` or `~/.config`. If both exist, set `LEDGER_OPENCODE_CONFIG` to the file the client uses. |
 

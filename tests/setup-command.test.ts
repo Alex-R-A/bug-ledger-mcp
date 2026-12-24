@@ -130,25 +130,38 @@ describe("bug-ledger-mcp setup", () => {
     expect(readdirSync(home)).toEqual(["first"]);
   });
 
-  it("lists Gemini in setup help and errors and registers it separately from Antigravity", () => {
-    expect(ok(run(["setup", "--help"]))).toMatch(/<client>: .*\bgemini\b/);
-    expect(refused(run(["setup", "unknown"]))).toMatch(/choose a client: .*\bgemini\b/);
-    ok(run(["setup", "gemini"]));
-    expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["gemini"]);
+  it("refuses the retired Gemini CLI, leaves its settings alone and still registers Antigravity beside them", () => {
+    const retired = join(home, ".gemini/settings.json"), settings = join(home, ".gemini/config/mcp_config.json");
+    // An entry left by an older release, and invalid JSON after it: nothing may read or edit this file.
+    const left = '{ "mcpServers": { "ledger": { "command": "node", "args": ["/old/dist/index.js"] } } } trailing';
+    mkdirSync(dirname(retired));
+    writeFileSync(retired, left);
+    expect(ok(run(["setup", "--help"]))).toContain("with <client>: claude, codex, antigravity, opencode.");
+    expect(refused(run(["setup", "gemini"]))).toContain("choose a client: claude, codex, antigravity, opencode.");
+    expect(existsSync(defaultDatabase())).toBe(false);
+    ok(run(["setup", "antigravity"]));
+    expect(JSON.parse(readFileSync(settings, "utf8")).mcpServers.ledger).toMatchObject({
+      args: [join(pkg, "dist/index.js")], env: { LEDGER_DB: defaultDatabase() },
+    });
+    expect(JSON.parse(ok(run(["doctor"]))).clients).toEqual(["antigravity"]);
+    const next = join(copyPackage("next"), "dist/index.js");
+    ok(run(["upgrade", "--server", next]));
+    expect(JSON.parse(readFileSync(settings, "utf8")).mcpServers.ledger.args).toEqual([next]);
+    expect(readFileSync(retired, "utf8")).toBe(left);
   });
 
-  it("uses the active Claude and Gemini profiles throughout setup, inspection and release switches", () => {
-    const env = { CLAUDE_CONFIG_DIR: join(home, "claude work"), GEMINI_CLI_HOME: join(home, "gemini work") };
-    const files = [join(env.CLAUDE_CONFIG_DIR, ".claude.json"), join(env.GEMINI_CLI_HOME, ".gemini/settings.json")];
-    const defaults = [join(home, ".claude.json"), join(home, ".gemini/settings.json")];
+  it("uses the active Claude and Antigravity profiles throughout setup, inspection and release switches", () => {
+    const env = { CLAUDE_CONFIG_DIR: join(home, "claude work"), LEDGER_AGY_CONFIG: join(home, "agy work/mcp_config.json") };
+    const files = [join(env.CLAUDE_CONFIG_DIR, ".claude.json"), env.LEDGER_AGY_CONFIG];
+    const defaults = [join(home, ".claude.json"), join(home, ".gemini/config/mcp_config.json")];
     for (const path of [...files, ...defaults]) {
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, '{"keep":true}');
     }
     const database = join(home, "chosen.db");
     ok(run(["setup", "claude", "--database", database], { env }));
-    ok(run(["setup", "gemini"], { env }));
-    expect(JSON.parse(ok(run(["doctor"], { env })))).toMatchObject({ clients: ["claude", "gemini"], database });
+    ok(run(["setup", "antigravity"], { env }));
+    expect(JSON.parse(ok(run(["doctor"], { env })))).toMatchObject({ clients: ["claude", "antigravity"], database });
     expect(refused(run(["doctor"]))).toMatch(/No registered.*profile switch/);
     expect(ok(run(["backup"], { env }))).toContain("Verified Ledger backup");
     const other = copyPackage("second");
@@ -164,7 +177,6 @@ describe("bug-ledger-mcp setup", () => {
 
   it.each([
     ["claude", ".claude.json", "CLAUDE_CONFIG_DIR", "second"],
-    ["gemini", ".gemini/settings.json", "GEMINI_CLI_HOME", "second"],
     ["opencode", ".config/opencode/opencode.jsonc", "XDG_CONFIG_HOME", "second"],
     ["opencode", ".config/opencode/opencode.jsonc", "LEDGER_OPENCODE_CONFIG", "second/custom.json"],
     ["antigravity", ".gemini/config/mcp_config.json", "LEDGER_AGY_CONFIG", "second/custom.json"],
@@ -292,17 +304,17 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
   });
 
   it("allows explicit recovery when the old inactive profile cannot be parsed", () => {
-    const env = { GEMINI_CLI_HOME: join(home, "selected") };
-    const prior = join(home, ".gemini/settings.json");
-    mkdirSync(dirname(prior));
+    const env = { LEDGER_AGY_CONFIG: join(home, "selected/mcp_config.json") };
+    const prior = join(home, ".gemini/config/mcp_config.json");
+    mkdirSync(dirname(prior), { recursive: true });
     writeFileSync(prior, "incomplete");
-    const message = refused(run(["setup", "gemini"], { env }));
+    const message = refused(run(["setup", "antigravity"], { env }));
     expect(message).toContain("inactive profile");
     expect(message).toContain("--database");
     expect(existsSync(defaultDatabase())).toBe(false);
     const database = join(home, "existing.sqlite");
     openDb(database).close();
-    ok(run(["setup", "gemini", "--database", database], { env }));
+    ok(run(["setup", "antigravity", "--database", database], { env }));
     expect(JSON.parse(ok(run(["doctor"], { env }))).database).toBe(database);
     expect(readFileSync(prior, "utf8")).toBe("incomplete");
   });
@@ -389,7 +401,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
   });
 
   it("uses the default client directories for empty directory overrides", () => {
-    const env = { XDG_CONFIG_HOME: "", CODEX_HOME: "", CLAUDE_CONFIG_DIR: "", GEMINI_CLI_HOME: "" };
+    const env = { XDG_CONFIG_HOME: "", CODEX_HOME: "", CLAUDE_CONFIG_DIR: "" };
     ok(run(["setup", "opencode"], { env }));
     expect(opencode().environment.LEDGER_DB).toBe(defaultDatabase());
     expect(JSON.parse(ok(run(["doctor"], { env }))).clients).toEqual(["opencode"]);
@@ -398,7 +410,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
 
   it("keeps help, invalid database arguments and settings paths free of side effects", () => {
     expect(ok(run(["setup", "claude", "--database", "--help"]))).toContain("Usage:");
-    for (const key of ["CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
+    for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
       expect(refused(run(["setup", "claude"], { env: { [key]: "relative" } }))).toContain(key);
     }
     for (const key of ["LEDGER_AGY_CONFIG", "LEDGER_OPENCODE_CONFIG"]) {
@@ -746,7 +758,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(JSON.parse(readFileSync(config, "utf8")).other).toBe("keep");
     expect(refused(run(["doctor", "--running-commit", "different"]))).toContain("Restart");
     rmSync(defaultDatabase());
-    for (const args of [["doctor"], ["backup"], ["upgrade"], ["setup", "gemini"]]) {
+    for (const args of [["doctor"], ["backup"], ["upgrade"], ["setup", "antigravity"]]) {
       const error = refused(run(args));
       expect(error).toContain(defaultDatabase());
       expect(error).toContain(config);
@@ -991,9 +1003,9 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
 
   it.skipIf(process.getuid?.() === 0)("names the settings directory that prevented a release switch", () => {
     ok(run(["setup", "claude"]));
-    ok(run(["setup", "gemini"]));
-    const directory = join(home, ".gemini"), before = claude();
-    const original = readFileSync(join(directory, "settings.json"));
+    ok(run(["setup", "antigravity"]));
+    const directory = join(home, ".gemini/config"), before = claude();
+    const original = readFileSync(join(directory, "mcp_config.json"));
     chmodSync(directory, 0o500);
     try {
       const error = refused(run(["upgrade", "--server", join(copyPackage("next"), "dist/index.js")]));
@@ -1001,7 +1013,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
       expect(error).toContain("write access");
       expect(error).toContain("Restored prior settings for claude");
       expect(claude()).toEqual(before);
-      expect(readFileSync(join(directory, "settings.json"))).toEqual(original);
+      expect(readFileSync(join(directory, "mcp_config.json"))).toEqual(original);
     } finally { chmodSync(directory, 0o700); }
   });
 
@@ -1062,7 +1074,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
   });
 
   it("reports a third client's different database before suggesting a release switch", () => {
-    for (const client of ["claude", "gemini", "opencode"]) ok(run(["setup", client]));
+    for (const client of ["claude", "antigravity", "opencode"]) ok(run(["setup", client]));
     const other = join(home, "other.db"), target = claude().args[0];
     openDb(other).close();
     const first = join(home, ".claude.json"), last = join(home, ".config/opencode/opencode.jsonc");

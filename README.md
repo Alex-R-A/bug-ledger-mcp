@@ -6,7 +6,7 @@ fix commit together, even after the chat ends.
 
 [Install](#install) | [Try a two-agent audit](#start-with-a-two-agent-audit) | [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups) | [npm package](https://www.npmjs.com/package/bug-ledger-mcp)
 
-Claude Code, Codex, Gemini CLI, Antigravity, OpenCode and other local MCP
+Claude Code, Codex, Antigravity, OpenCode and other local MCP
 clients share one SQLite database under the same operating-system account
 on one computer. You run the agents. Ledger needs no separate account or
 hosted service. Its built-in guidance helps agents search past decisions,
@@ -79,7 +79,7 @@ release's command to add clients. Your global command may still run the old copy
 
 For a first install, use macOS or Linux and Node.js 22.14 or newer
 (23.6 or newer on Node 23). Close the client you want to connect. Replace
-`claude` below with `codex`, `gemini`, `antigravity` or `opencode` as needed.
+`claude` below with `codex`, `antigravity` or `opencode` as needed.
 Codex needs its CLI on your PATH. For any other client, see
 [Other MCP clients](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#other-mcp-clients).
 
@@ -125,8 +125,7 @@ using the same profiles you used during setup.
 ```sh
 claude mcp remove ledger --scope user
 codex mcp remove ledger
-agy mcp remove ledger
-gemini mcp remove --scope user ledger
+agy mcp remove ledger   # Antigravity (agy is its command-line tool)
 ```
 
 For OpenCode, remove the `ledger` entry under `mcp` in the settings file

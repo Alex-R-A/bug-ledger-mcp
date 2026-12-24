@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 const here = dirname(realpathSync(fileURLToPath(import.meta.url)));
 const server = join(here, "..", "dist", "index.js");
 const buildHint = "Run npm ci and npm run build in a source checkout, or select a complete installed release.";
-const clients = ["claude", "codex", "antigravity", "gemini", "opencode"];
+const clients = ["claude", "codex", "antigravity", "opencode"];
 const usage = `Usage:
   bug-ledger-mcp                      Run the MCP server over stdio.
   bug-ledger-mcp --version            Print the installed version.
