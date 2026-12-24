@@ -82,9 +82,11 @@ describe("hotspots as a heatmap", () => {
     const repeat = bug(id, "src/a.ts"); editBug(db, { ledger_id: id, bug_id: repeat, actor_id: "a", ...duplicateEditArgs(db, id, repeat, first) });
     bug(id, "src/queues/q.ts"); const fixed = bug(id, "src/queues/q.ts", { severity: "high" });
     closeBug(db, { ledger_id: id, bug_id: fixed, actor_id: "a", resolution: "already_fixed" });
+    // Pin the filing times so a run that crosses midnight UTC gives one day.
+    db.prepare("UPDATE bugs SET created_at=? WHERE ledger_id=?").run("2026-11-30T12:00:00.000Z", id);
     const all = hotspots(db, { ledger_id: id, group_by: "file", actionable_only: false }).top as Top;
     expect(all.map(entry => entry.file)).toEqual(["src/queues/q.ts", "src/a.ts"]);
-    const today = new Date().toISOString().slice(0, 10);
+    const today = "2026-11-30";
     expect(all[1]).toEqual({ file: "src/a.ts", bug_count: 4, open: 1, fixed: 0, wont_fix: 0, refuted: 2, duplicates: 1, ledgers: 1,
       severity: { critical: 1, high: 0, medium: 0, low: 0, informational: 0 }, filing_days: 1, first_filed: today, last_filed: today });
     expect(all[0]).toMatchObject({ bug_count: 2, open: 1, fixed: 1, severity: { high: 1, low: 1 } });
@@ -169,6 +171,8 @@ describe("hotspots by filing day", () => {
     expect(hotspots(db, args)).not.toHaveProperty("verdict");
     expect(() => hotspots(db, { ...args, verdict: [] })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
     expect(() => hotspots(db, { ...args, verdict: ["certain"] })).toThrowError(expect.objectContaining({ code: "INVALID_ENUM" }));
+    expect(() => hotspots(db, { ledger_id: id, group_by: "file", verdict: ["refuted"] })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER", field: "verdict" }));
+    expect(hotspots(db, { ...args, verdict: ["refuted"] })).toMatchObject({ total_entries: 1, top: [{ file: "src/a.ts", bug_count: 1, refuted: 1, filing_days: 0 }] });
     const page = hotspots(db, { ...args, verdict: ["confirmed", "partial"], top: 1 });
     expect(page.next_cursor).toEqual(expect.any(String));
     expect(() => hotspots(db, { ...args, verdict: ["confirmed"], cursor: page.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));

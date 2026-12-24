@@ -2312,6 +2312,9 @@ export function hotspots(db: Db, args: HotspotArgs) {
     }
     const top = boundedReadLimit(args.top, HOTSPOT_TOP_DEFAULT, "top");
     const actionableOnly = args.actionable_only !== false;
+    if (verdicts?.includes("refuted") && actionableOnly) {
+      throw new LedgerError("Refuted reports are never actionable, so verdict=refuted counts nothing unless actionable_only=false.", { code: "INVALID_FILTER", field: "verdict" });
+    }
     if (args.depth !== undefined && (groupBy !== "dir" || !Number.isSafeInteger(args.depth) || args.depth < 1)) {
       throw new LedgerError("depth must be a positive integer and requires group_by=dir.", { code: "INVALID_FILTER", field: "depth" });
     }
