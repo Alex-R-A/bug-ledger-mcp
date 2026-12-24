@@ -11,6 +11,7 @@ import {
   assignListItems, listLists, getListTree, getListItem, readListItemField, removeList, assignLists, listWorkHistory,
   appendTaskNote, addAttachment, listAttachments, readAttachment, listBugChanges, ATTACHMENT_LIMIT_BYTES,
   summarizeLedgers, searchBugs, BUG_CHANGES, MAX_SEARCH_QUERIES, findCrossLedgerDuplicates, getBugsByReference,
+  SAME_FILE_HINT_CAP,
 } from "./ops.js";
 import {
   appendNoteIntent, closeLedgerIntent, correctBug, createLedgerIntent, getBugs,
@@ -942,8 +943,8 @@ server.registerTool("report_bug", {
       resolution: outputResolution,
       actionable: z.literal(false).optional().describe("False for a known duplicate hint. Use search_bugs for current actionability."),
       canonical_bug_ref: qualifiedBugOutput.optional().describe("The canonical bug for a duplicate hint, as known when this report was filed."),
-    })).describe("Earlier reports on the primary file in this ledger only. Use find_similar_to_draft for overlaps across the same project_key."),
-    existing_bugs_on_same_file_total: z.number().int().min(0),
+    })).describe(`At most ${SAME_FILE_HINT_CAP} earlier reports on the primary file in this ledger only. Ordered by the gap in lines between each report and the reported lines (0 when they share a line); reports with an equal gap are listed oldest first. Use find_similar_to_draft for overlaps across the same project_key.`),
+    existing_bugs_on_same_file_total: z.number().int().min(0).describe("All earlier reports on that file, including any the list leaves out."),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => reportBug(db, args)));

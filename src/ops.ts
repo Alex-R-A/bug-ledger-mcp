@@ -1116,16 +1116,22 @@ export function addBug(db: Db, args: AddBugArgs, internal?: InternalBugReceipt):
     // resolution shown so a finder about to re-report a refuted claim sees it.
     // Capped: a hotspot file in a large ledger must not inflate every report
     // response; the total tells the finder how much the list omits.
+    // Nearest first: a report on the same lines is the likeliest duplicate, so the
+    // cap must not hide it behind older reports elsewhere in the file. distance is
+    // the gap in lines to the new primary range, 0 when they share a line, taken
+    // from the report's closest location on this file. Equally near reports stay
+    // oldest first, a stable head.
     // Match each location once. Keep only sequence numbers until the capped title lookup.
     const hint = db.prepare(`
       WITH matches AS MATERIALIZED (
-        SELECT DISTINCT b.seq FROM bugs b
+        SELECT b.seq, MIN(MAX(l.start_line - ?, ? - l.end_line, 0)) AS distance FROM bugs b
         JOIN bug_locations l ON l.ledger_id = b.ledger_id AND l.bug_seq = b.seq
         WHERE b.ledger_id = ? AND ledger_absolute_location(?,l.path) = ? AND b.seq != ?
+        GROUP BY b.seq
       )
       SELECT b.seq,b.title,b.verdict,b.resolution,b.duplicate_of_uid,(SELECT COUNT(*) FROM matches) AS total
-      FROM (SELECT seq FROM matches ORDER BY seq LIMIT ?) m JOIN bugs b ON b.ledger_id=? AND b.seq=m.seq ORDER BY b.seq
-    `).all(ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq, SAME_FILE_HINT_CAP, ledger.id) as
+      FROM (SELECT seq, distance FROM matches ORDER BY distance, seq LIMIT ?) m JOIN bugs b ON b.ledger_id=? AND b.seq=m.seq ORDER BY m.distance, b.seq
+    `).all(primary.end_line, primary.start_line, ledger.id, ledger.repo_path, resolve(ledger.repo_path, primary.path), seq, SAME_FILE_HINT_CAP, ledger.id) as
       (Pick<BugRow, "seq" | "title" | "verdict" | "resolution" | "duplicate_of_uid"> & { total: number })[];
     const hintTotal = hint[0]?.total ?? 0;
 
