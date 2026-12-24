@@ -1319,7 +1319,7 @@ const hotspotEntry = z.strictObject({
   last_filed: z.string().optional().describe("Latest of those days, YYYY-MM-DD. Absent when filing_days is 0."),
 });
 server.registerTool("hotspots", {
-  description: "Rank by actionable bug count. Supply group_by=file or group_by=dir and either ledger_id or project_key. Each report counts once per place. Use rank_by=severity for urgent open bugs first, or rank_by=filing_days for places where bugs keep being found on separate days. Use verdict to count only, for example, confirmed reports. Paths can be historical. Check scan coverage with list_files.",
+  description: "Rank by actionable bug count. By default counts only OPEN, unrefuted, non-duplicate reports at their PRIMARY location; for a file's history pass actionable_only=false and include_additional=true. total_entries_all_outcomes and total_entries_with_additional say how many places those flags would add. Supply group_by=file or group_by=dir and either ledger_id or project_key. Each report counts once per place. Use rank_by=severity for urgent open bugs first, or rank_by=filing_days for places where bugs keep being found on separate days. Use verdict to count only, for example, confirmed reports. Paths can be historical. Check scan coverage with list_files.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
@@ -1330,6 +1330,8 @@ server.registerTool("hotspots", {
     verdict: z.array(lenientEnum(["confirmed", "partial", "pending", "refuted"])).min(1).max(4).optional().describe("Count only reports with one of these verdicts, for every counter. Omit for all verdicts. refuted requires actionable_only=false."),
     include_additional: z.boolean().optional().describe("Default false; include secondary locations as well as primary locations."),
     actionable_only: z.boolean().optional().describe("Default true; count only open, unrefuted, non-duplicate bugs. False includes all recorded bugs."),
+    fields: z.array(lenientEnum(["bug_count", "open", "fixed", "wont_fix", "refuted", "duplicates", "severity", "ledgers", "filing_days", "first_filed", "last_filed", "open_severity", "open_verdicts"])).min(1).max(13).optional()
+      .describe("Return only these columns per place, plus file or dir. Omit for all. Use it to rank many places within max_bytes."),
     top: z.number().int().min(1).max(500).optional().describe("Places per page. Default 25, maximum 500."),
     cursor: z.string().min(1).max(512).optional().describe("Pass next_cursor with the same scope, filters and ranking. Restart without it if results change."),
     max_bytes: workBudget.describe("Limit UTF-8 JSON bytes of result_data including the cursor. Increase on BUDGET_TOO_SMALL."),
@@ -1340,11 +1342,17 @@ server.registerTool("hotspots", {
     verdict: z.array(z.enum(["confirmed", "partial", "pending", "refuted"])).optional().describe("The verdict filter applied, sorted, when one was given."),
     ...workBudgetOutput,
     actionable_only: z.boolean(),
+    include_additional: z.boolean(),
+    dir: z.string().optional().describe("The dir filter, as given."),
+    depth: z.number().int().optional(),
+    fields: z.array(z.string()).optional().describe("The columns returned, sorted, when fields was given."),
     ledgers: z.number().int().min(1).describe("How many ledgers were searched."),
     total_entries: z.number().int().min(0).describe("Places with at least one counted bug, including those beyond top."),
+    total_entries_all_outcomes: z.number().int().min(0).optional().describe("With actionable_only true: places that actionable_only=false would count, so an empty default answer is not read as no history."),
+    total_entries_with_additional: z.number().int().min(0).optional().describe("With include_additional false: places that include_additional=true would count."),
     returned: placeCount,
     next_cursor: z.string().nullable(),
-    top: z.array(z.union([hotspotEntry.extend({ file: z.string() }), hotspotEntry.extend({ dir: z.string() })])),
+    top: z.array(z.union([hotspotEntry.partial().extend({ file: z.string() }), hotspotEntry.partial().extend({ dir: z.string() })])),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => hotspots(db, args)));

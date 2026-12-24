@@ -265,4 +265,32 @@ describe("pointing a bug at its current location", () => {
     expect(() => call([{ path: "src/a.ts", start_line: 1 }])).toThrowError(expect.objectContaining({ code: "LEDGER_CLOSED" }));
     expect(locations(id, filed)).toEqual(before);
   });
+
+  it("discloses what its default filters hide, echoes its scope, and returns only the requested columns", () => {
+    const id = ledger("disclose");
+    const fixed = bug(id, "src/a.ts", { additional_locations: [{ path: "src/queues/q.ts", start_line: 2 }] });
+    closeBug(db, { ledger_id: id, bug_id: fixed, actor_id: "a", resolution: "already_fixed" });
+    bug(id, "src/queues/deep/d.ts", { additional_locations: [{ path: "src/queues-old/o.ts", start_line: 2 }] });
+    const base = { ledger_id: id, group_by: "file" };
+    // Default: open reports at their primary location. a.ts (fixed) and o.ts (secondary) are hidden.
+    const plain = hotspots(db, base);
+    expect(plain).toMatchObject({ actionable_only: true, include_additional: false, total_entries: 1,
+      total_entries_all_outcomes: 2, total_entries_with_additional: 2 });
+    expect((plain.top as Top).map(entry => entry.file)).toEqual(["src/queues/deep/d.ts"]);
+    // Each hidden total equals what the matching flag really returns.
+    expect(hotspots(db, { ...base, actionable_only: false }).total_entries).toBe(2);
+    expect(hotspots(db, { ...base, include_additional: true }).total_entries).toBe(2);
+    const everything = hotspots(db, { ...base, actionable_only: false, include_additional: true });
+    expect(everything).toMatchObject({ include_additional: true, total_entries: 4 });
+    expect(everything).not.toHaveProperty("total_entries_all_outcomes");
+    expect(everything).not.toHaveProperty("total_entries_with_additional");
+    // The verdict filter applies to the hidden totals too.
+    expect(hotspots(db, { ...base, actionable_only: false, verdict: ["pending"] })).toMatchObject({ total_entries: 0, total_entries_with_additional: 0 });
+    // dir and depth are echoed; fields keeps only the named columns plus the place.
+    expect(hotspots(db, { ledger_id: id, group_by: "dir", dir: "src", depth: 1 })).toMatchObject({ dir: "src", depth: 1 });
+    const slim = hotspots(db, { ...base, actionable_only: false, fields: ["filing_days", "bug_count"] });
+    expect(slim.fields).toEqual(["bug_count", "filing_days"]);
+    for (const row of slim.top as Top) expect(Object.keys(row).sort()).toEqual(["bug_count", "file", "filing_days"]);
+    expect(() => hotspots(db, { ...base, fields: ["path"] })).toThrowError(expect.objectContaining({ field: "fields" }));
+  });
 });

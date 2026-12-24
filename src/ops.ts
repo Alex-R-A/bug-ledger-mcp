@@ -2265,10 +2265,15 @@ interface HotspotArgs {
   include_additional?: boolean;
   actionable_only?: boolean;
   verdict?: string[];
+  fields?: string[];
   top?: number;
   cursor?: string;
   max_bytes?: number;
 }
+
+// Optional per-place columns. The place itself (file or dir) is always returned.
+const HOTSPOT_FIELDS = ["bug_count", "open", "fixed", "wont_fix", "refuted", "duplicates", "severity", "ledgers",
+  "filing_days", "first_filed", "last_filed", "open_severity", "open_verdicts"] as const;
 
 interface HotspotEntry {
   bug_count: number; open: number; fixed: number; wont_fix: number; refuted: number; duplicates: number;
@@ -2311,6 +2316,8 @@ export function hotspots(db: Db, args: HotspotArgs) {
       throw new LedgerError("verdict must name at least one verdict.", { code: "INVALID_FILTER", field: "verdict" });
     }
     const top = boundedReadLimit(args.top, HOTSPOT_TOP_DEFAULT, "top");
+    const fields = args.fields === undefined ? undefined
+      : new Set(args.fields.map(value => parseEnum(value, HOTSPOT_FIELDS, "fields")));
     const actionableOnly = args.actionable_only !== false;
     if (verdicts?.includes("refuted") && actionableOnly) {
       throw new LedgerError("Refuted reports are never actionable, so verdict=refuted counts nothing unless actionable_only=false.", { code: "INVALID_FILTER", field: "verdict" });
@@ -2358,18 +2365,30 @@ export function hotspots(db: Db, args: HotspotArgs) {
       }
       return found;
     };
-    type Row = { seq: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number; created_at: unknown };
-    const rows = db.prepare(`SELECT l.bug_seq AS seq, ledger_absolute_location(?,l.path) AS path, b.resolution, b.verdict, b.severity,
+    // Places a default filter hides, so an empty or short answer is not read as
+    // "nothing was reported here". Each set holds places, not reports.
+    const hiddenAllOutcomes = new Set<string>(), hiddenWithAdditional = new Set<string>();
+    type Row = { seq: number; idx: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number; created_at: unknown };
+    const rows = db.prepare(`SELECT l.bug_seq AS seq, l.idx AS idx, ledger_absolute_location(?,l.path) AS path, b.resolution, b.verdict, b.severity,
         b.duplicate_of_uid IS NOT NULL AS duplicate, b.created_at
       FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
-      WHERE l.ledger_id = ?${args.include_additional ? "" : " AND l.idx = 0"} ORDER BY l.bug_seq, ${groupBy === "file" ? "l.idx" : "l.path"}`);
+      WHERE l.ledger_id = ? ORDER BY l.bug_seq, ${groupBy === "file" ? "l.idx" : "l.path"}`);
     for (const { id, repo_path } of ledgers) {
       // Rows of one bug are adjacent, so one set keeps it from counting twice in a place.
       let current: Row | undefined;
-      const places = new Set<string>();
+      const places = new Set<string>(), additionalPlaces = new Set<string>();
       const flush = () => {
         if (!current) return;
-        if (verdicts !== undefined && !verdicts.includes(current.verdict)) { places.clear(); return; }
+        if (verdicts !== undefined && !verdicts.includes(current.verdict)) { places.clear(); additionalPlaces.clear(); return; }
+        {
+          const refuted = current.verdict === "refuted", duplicate = current.duplicate === 1, open = current.resolution === "open";
+          const countedHere = !actionableOnly || (open && !refuted && !duplicate);
+          if (actionableOnly) for (const place of places) hiddenAllOutcomes.add(place);
+          if (!args.include_additional && countedHere) {
+            for (const place of places) hiddenWithAdditional.add(place);
+            for (const place of additionalPlaces) hiddenWithAdditional.add(place);
+          }
+        }
         // A malformed legacy timestamp leaves the day unknown instead of failing the ranking.
         const instant = timestampMillis(current.created_at);
         const day = instant === undefined ? undefined : new Date(instant).toISOString().slice(0, 10);
@@ -2400,12 +2419,15 @@ export function hotspots(db: Db, args: HotspotArgs) {
           }
         }
         places.clear();
+        additionalPlaces.clear();
       };
       for (const row of rows.iterate(repo_path, id) as IterableIterator<Row>) {
         if (current && row.seq !== current.seq) flush();
         current = row;
         if (scopeDir !== undefined && !inside(scopeDir, dirname(row.path))) continue;
-        if (groupBy === "file") { places.add(row.path); continue; }
+        // Secondary locations are read only to report what include_additional would add.
+        const target = row.idx === 0 || args.include_additional ? places : additionalPlaces;
+        if (groupBy === "file") { target.add(row.path); continue; }
         const root = roots.find(value => inside(value, row.path)) ?? repo_path;
         const ancestors: string[] = [];
         for (let parent = dirname(row.path); ; parent = dirname(parent)) {
@@ -2414,8 +2436,8 @@ export function hotspots(db: Db, args: HotspotArgs) {
         }
         ancestors.reverse();
         // At one depth every location belongs to one directory, so counts do not overlap.
-        if (args.depth !== undefined) places.add(ancestors[Math.min(args.depth, ancestors.length - 1)]);
-        else for (const ancestor of ancestors) places.add(ancestor);
+        if (args.depth !== undefined) target.add(ancestors[Math.min(args.depth, ancestors.length - 1)]);
+        else for (const ancestor of ancestors) target.add(ancestor);
       }
       flush();
     }
@@ -2453,14 +2475,29 @@ export function hotspots(db: Db, args: HotspotArgs) {
     const page = positions.slice(0, top).map(i => {
       const [path, { ledgers: sources, days, ...counts }] = ranked[i];
       const sorted = [...days].sort();
-      return { ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size,
+      const full = { ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size,
         filing_days: sorted.length, ...(sorted.length > 0 && { first_filed: sorted[0], last_filed: sorted[sorted.length - 1] }) };
+      if (fields === undefined) return full;
+      // The output schema marks every column optional, so a narrowed row stays valid.
+      return Object.fromEntries(Object.entries(full).filter(([key]) =>
+        key === "file" || key === "dir" || fields.has(key as typeof HOTSPOT_FIELDS[number]))) as typeof full;
     });
+    // A place counts in a hidden total when the default filter alone would have kept it out.
+    const withHidden = (hidden: Set<string>) => {
+      let total = ranked.length;
+      for (const place of hidden) if (!entries.get(place)?.bug_count) total++;
+      return total;
+    };
     return workPage(positions, page, args.max_bytes,
       last => encodeBoundedCursor({ version: 1, scope, after: String(last + 1), fingerprint }, 512),
       (returned, next_cursor) => ({
-        group_by: groupBy, rank_by: rankBy, actionable_only: actionableOnly, ...(verdicts !== undefined && { verdict: verdicts }), ledgers: ledgers.length,
-        total_entries: ranked.length, returned, next_cursor, top: page.slice(0, returned),
+        group_by: groupBy, rank_by: rankBy, actionable_only: actionableOnly, include_additional: !!args.include_additional,
+        ...(inputDir !== undefined && { dir: inputDir }), ...(args.depth !== undefined && { depth: args.depth }),
+        ...(verdicts !== undefined && { verdict: verdicts }), ...(fields !== undefined && { fields: [...fields].sort() }), ledgers: ledgers.length,
+        total_entries: ranked.length,
+        ...(actionableOnly && { total_entries_all_outcomes: withHidden(hiddenAllOutcomes) }),
+        ...(!args.include_additional && { total_entries_with_additional: withHidden(hiddenWithAdditional) }),
+        returned, next_cursor, top: page.slice(0, returned),
         ...(args.max_bytes !== undefined && { max_bytes: args.max_bytes, budget_scope: "result_data" as const }),
       }));
   });
