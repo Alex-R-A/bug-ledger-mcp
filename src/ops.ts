@@ -945,6 +945,8 @@ export interface AddBugArgs extends ForceOpts {
   verdict?: string;
   verdict_rationale?: string;
   counter_evidence?: string;
+  // Leaves the earlier reports out of the reply, for a reviewer who must not see them yet.
+  blind_review?: boolean;
 }
 
 interface AddedBugResult {
@@ -979,7 +981,8 @@ export function prepareBugWriteRequest(args: Omit<AddBugArgs, "location" | "addi
       code_path: args.code_path, invariant: args.invariant, failure: args.failure, evidence: args.evidence, reproduction: args.reproduction,
       smallest_safe_fix: args.smallest_safe_fix, severity: args.severity, confidence: args.confidence, categories: args.categories, tags: args.tags,
       false_positive_risk: args.false_positive_risk, possible_duplicate_note: args.possible_duplicate_note, model: args.model,
-      verdict: args.verdict, verdict_rationale: args.verdict_rationale, counter_evidence: args.counter_evidence, force: args.force, reason: args.reason } });
+      verdict: args.verdict, verdict_rationale: args.verdict_rationale, counter_evidence: args.counter_evidence, force: args.force, reason: args.reason,
+      ...(args.blind_review ? { blind_review: true } : {}) } });   // absent unless set, so saved request keys still match
 }
 
 function addedBugResult(result: AddedBugResult): AddedBugResult {
@@ -1146,7 +1149,7 @@ export function addBug(db: Db, args: AddBugArgs, internal?: InternalBugReceipt):
     const reportedId = publicBugId(db, ledger.id, seq);
     const hints: AddedBugResult["existing_bugs_on_same_file"] = [];
     let resolveCanonical: CanonicalResolver | undefined;
-    for (const h of hint) {
+    for (const h of args.blind_review ? [] : hint) {
       // Corrupt historical hints must not invalidate the new report's response.
       if (typeof h.title !== "string" || /[\uD800-\uDFFF]/u.test(h.title)
         || !VERDICTS.some(verdict => verdict === h.verdict) || !RESOLUTIONS.some(resolution => resolution === h.resolution)

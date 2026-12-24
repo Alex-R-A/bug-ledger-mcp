@@ -942,6 +942,7 @@ const reportInput = z.strictObject({
   verdict: lenientEnum(["confirmed", "partial", "refuted"]).optional().describe("Optional initial verdict. Supply verdict, verdict_rationale and counter_evidence together, or omit all three for a pending report. Records the reporter as verifier, so self_verified=true."),
   verdict_rationale: inputText.optional().describe("Why the initial verdict holds. Accepted only with both verdict and counter_evidence; omit all three for a pending report."),
   counter_evidence: inputText.optional().describe("What was checked that could have refuted the initial verdict. Accepted only with both verdict and verdict_rationale. For a pending report, put unreviewed concerns in evidence or false_positive_risk instead."),
+  blind_review: z.boolean().optional().describe("For a blind review only: true keeps other reports out of this reply. existing_bugs_on_same_file is then empty and only the total is given. find_similar_to_draft shows other reports too, so call it after the review. In normal work omit blind_review, because the list shows likely duplicates."),
 }).superRefine((input, ctx) => {
   requireVerdictGroup(ctx, input, "to land the bug as pending");
   diagnoseBlankProse(ctx, {
@@ -978,7 +979,7 @@ server.registerTool("report_bug", {
       actionable: z.literal(false).optional().describe("False for a known duplicate hint. Use search_bugs for current actionability."),
       canonical_bug_ref: qualifiedBugOutput.optional().describe("The canonical bug for a duplicate hint, as known when this report was filed."),
     })).describe(`At most ${SAME_FILE_HINT_CAP} earlier reports on the primary file in this ledger only. Ordered by the gap in lines between each report and the reported lines (0 when they share a line); reports with an equal gap are listed oldest first. Use find_similar_to_draft for overlaps across the same project_key.`),
-    existing_bugs_on_same_file_total: z.number().int().min(0).describe("All earlier reports on that file, including any the list leaves out."),
+    existing_bugs_on_same_file_total: z.number().int().min(0).describe("All earlier reports on that file, including any the list leaves out. With blind_review=true the list is empty whatever the total."),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 }, (args) => run(() => reportBug(db, args)));

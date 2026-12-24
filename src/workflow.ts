@@ -79,6 +79,7 @@ export function reportBug(db: Db, args: {
   verdict?: "confirmed" | "partial" | "refuted";
   verdict_rationale?: string;
   counter_evidence?: string;
+  blind_review?: boolean;
 }) {
   for (const [index, location] of [args.location, ...(args.additional_locations ?? [])].entries()) {
     const field = index === 0 ? "location.path" : `additional_locations[${index - 1}].path`;
@@ -157,6 +158,7 @@ export function reportBug(db: Db, args: {
     verdict: args.verdict,
     verdict_rationale: args.verdict_rationale,
     counter_evidence: args.counter_evidence,
+    blind_review: args.blind_review,
   };
   const status = args.verdict === undefined ? "pending" : parseEnum(args.verdict, ["confirmed", "partial", "refuted"], "verdict");
   if (request) return addBug(db, addArgs, { request, return_receipt_result: true });

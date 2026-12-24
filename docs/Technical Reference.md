@@ -66,6 +66,12 @@ The report must describe the failure, the expected behavior,
 reproduction steps, evidence and a proposed fix. Ledger records who submitted
 it, when, and which model the caller says it used.
 
+The reply lists up to ten earlier reports on the same file, which helps to
+notice a duplicate. Reviewers who must work independently can send
+`blind_review: true`: the list is then empty and only the number is given.
+`find_similar_to_draft` shows other reports too, so a blind reviewer leaves it
+until the round is over.
+
 These checks do not prove that a report is correct. Ledger does not run the
 reproduction, independently verify a finding, or automatically merge duplicate
 reports. Verdicts are the reviewing LLM's assessment. Model labels are
