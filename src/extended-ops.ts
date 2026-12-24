@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor, noteWindow } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, missingItem, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE } from "./ops.js";
+import { bugSearchMatches, existingProjectKey, lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, missingItem, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE, noLedgersForKey, normalizeBugSearch } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -521,18 +521,37 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   }).deferred();
 }
 
-export function tagCloud(db: Db, args: { ledger_ids?: string[]; kind?: "bug" | "task" | "all"; status?: "open" | "closed" | "all"; limit?: number }) {
-  const pageLimit = limit(args.limit), kind = args.kind ?? "all", status = args.status ?? "all";
+type TagSource = { tags: string; ledger_id: string; seq?: number; public_id?: string | null; item_id?: string; list_id?: string };
+// search_bugs owns project, verdict and path matching. Read its matches, so the two tools cannot disagree.
+function* searchedBugTags(db: Db, search: ReturnType<typeof normalizeBugSearch>): Generator<TagSource> {
+  const stored = db.prepare("SELECT tags,ledger_id,seq,public_id FROM bugs WHERE ledger_id=? AND seq=?");
+  for (const match of bugSearchMatches(db, search, true).rows()) yield stored.get(match.ledger_id, match.seq) as TagSource;
+}
+
+export function tagCloud(db: Db, args: { ledger_ids?: string[]; project_key?: string; kind?: "bug" | "task" | "all"; status?: "open" | "closed" | "all";
+  verdict?: string; dir?: string; file?: string; limit?: number }) {
+  // Tasks have no verdict or source location, so these filters alone select bug tags.
+  const bugOnly = (["verdict", "dir", "file"] as const).filter(field => args[field] !== undefined);
+  const pageLimit = limit(args.limit), kind = args.kind ?? (bugOnly.length > 0 ? "bug" : "all"), status = args.status ?? "all";
   if (!["bug", "task", "all"].includes(kind)) fail("kind must be bug, task, or all.", "INVALID_FILTER", "kind");
   if (!["open", "closed", "all"].includes(status)) fail("status must be open, closed, or all.", "INVALID_FILTER", "status");
+  if (bugOnly.length > 0 && kind !== "bug") {
+    fail(`${bugOnly.join(", ")} ${bugOnly.length === 1 ? "filters" : "filter"} bugs only. Set kind to "bug" or omit kind. Tasks have no verdict or source location.`, "INVALID_FILTER", bugOnly[0]);
+  }
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids), counts = new Map<string, { tag: string; bug_count: number; task_count: number; total: number }>();
+    const project = args.project_key === undefined ? undefined : existingProjectKey(db, args.project_key);
+    if (project !== undefined && !db.prepare("SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=? LIMIT 1").get(project)) throw noLedgersForKey(project);
+    // A call without the new filters keeps its original query.
+    const search = bugOnly.length > 0 || project !== undefined
+      ? normalizeBugSearch({ ledger_ids: args.ledger_ids, project_key: args.project_key, status, verdict: args.verdict, dir: args.dir, file: args.file }, db) : undefined;
     for (const source of kind === "all" ? ["bug", "task"] : [kind]) {
       const where = source === "bug" ? ["1=1"] : ["i.kind='task'"], ledgerColumn = source === "bug" ? "b.ledger_id" : "l.ledger_id", params: string[] = [];
       if (selected) { where.push(`${ledgerColumn} IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
+      if (project !== undefined) { where.push(`${ledgerColumn} IN (SELECT id FROM ledgers WHERE project_key COLLATE BINARY=?)`); params.push(project); }
       if (status !== "all") where.push(source === "bug" ? `b.resolution${status === "open" ? "=" : "!="}'open'` : status === "open" ? "i.status IS NOT 'done'" : "i.status='done'");
       const sql = source === "bug" ? `SELECT b.tags,b.ledger_id,b.seq,b.public_id FROM bugs b WHERE ${where.join(" AND ")}` : `SELECT i.tags,i.id AS item_id,i.list_id,l.ledger_id FROM list_items i JOIN lists l ON l.id=i.list_id WHERE ${where.join(" AND ")}`;
-      for (const row of db.prepare(sql).iterate(...params) as Iterable<{ tags: string; ledger_id: string; seq?: number; public_id?: string | null; item_id?: string; list_id?: string }>) {
+      for (const row of source === "bug" && search ? searchedBugTags(db, search) : db.prepare(sql).iterate(...params) as Iterable<TagSource>) {
         const identity = source === "bug" ? { ledger_id: row.ledger_id, bug_id: row.public_id ?? formatBugId(row.seq!) }
           : { ledger_id: row.ledger_id, list_id: row.list_id, item_id: row.item_id };
         for (const name of storedTags(row.tags, identity)) {

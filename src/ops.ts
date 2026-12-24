@@ -304,14 +304,14 @@ function projectKey(input: string): string {
   return normalized;
 }
 
-function existingProjectKey(db: Db, input: string): string {
+export function existingProjectKey(db: Db, input: string): string {
   if (!input.trim()) return projectKey(input);
   const exact = db.prepare(`SELECT 1 FROM ledgers WHERE project_key COLLATE BINARY=?
     UNION ALL SELECT 1 FROM projects WHERE project_key COLLATE BINARY=? LIMIT 1`).get(input, input);
   return exact ? input : projectKey(input);
 }
 
-function noLedgersForKey(key: string): LedgerError {
+export function noLedgersForKey(key: string): LedgerError {
   return new LedgerError(
     `No ledgers have project_key "${key}". For linked ledgers, use find_projects, then pass its project_id to list_project_ledgers. Set include_descendants=true for child projects.`,
     { code: "PROJECT_NOT_FOUND", field: "project_key", retry: "after_refresh",
