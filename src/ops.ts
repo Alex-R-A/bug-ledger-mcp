@@ -5208,7 +5208,7 @@ export function summarizeLedgers(db: Db, args: { ledger_ids?: string[]; since?: 
   });
 }
 
-const SEARCH_PROSE_FIELDS = ["code_path", "invariant", "failure", "evidence", "reproduction", "smallest_safe_fix",
+export const SEARCH_PROSE_FIELDS = ["code_path", "invariant", "failure", "evidence", "reproduction", "smallest_safe_fix",
   "false_positive_risk", "possible_duplicate_note", "verdict_rationale", "counter_evidence", "resolution_reason"] as const;
 const SEARCH_TEXT_FIELDS = ["title", "blocking_reason", ...SEARCH_PROSE_FIELDS.filter(field => field !== "reproduction")] as const;
 
@@ -5246,8 +5246,10 @@ export interface BugSearchArgs {
   actionable_only?: boolean;
   whole_word?: boolean;
   reporter_actor?: string;
+  sort?: typeof SEARCH_SORTS[number];
 }
 
+export const SEARCH_SORTS = ["newest", "title_first"] as const;
 export const MAX_SEARCH_QUERIES = 50;
 
 export const BUG_CHANGES = ["filed", "verdict_set", "note_added", "attachment_added", "work_updated", "resolved", "reopened", "resolution_edited",
@@ -5394,6 +5396,12 @@ export function normalizeBugSearch(args: BugSearchArgs, db?: Db) {
   if (args.whole_word === true && args.query === undefined && args.queries === undefined) {
     throw new LedgerError("whole_word requires query or queries.", { code: "INVALID_FILTER", field: "whole_word" });
   }
+  if (args.sort !== undefined && !SEARCH_SORTS.includes(args.sort)) {
+    throw new LedgerError("sort must be newest or title_first. Omit it for the default order.", { code: "INVALID_FILTER", field: "sort" });
+  }
+  if (args.sort === "title_first" && args.query === undefined && args.queries === undefined) {
+    throw new LedgerError("sort=title_first requires query or queries.", { code: "INVALID_FILTER", field: "sort" });
+  }
   if (args.commit_hash !== undefined) {
     if (typeof args.commit_hash !== "string" || !args.commit_hash.trim() || args.commit_hash.length > MAX_FIELD_CHARS) {
       throw new LedgerError("Use the exact stored commit reference.", { code: "INVALID_FILTER", field: "commit_hash" });
@@ -5483,6 +5491,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     ...(args.commit_hash === undefined ? {} : { commit_hash: args.commit_hash }),
     ...(args.include_commit_history && { include_commit_history: true }),
     ...(args.evidence_after_resolution && { evidence_after_resolution: true }),
+    ...(args.sort === undefined ? {} : { sort: args.sort }),
     ...(exactId === undefined ? {} : { bug_id: exactId.id }) });
   // A single query and a list share one path: a bug matches when any term occurs.
   const terms = queries ?? (query === undefined ? undefined : [query]);
@@ -5498,7 +5507,8 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
     FROM edit_log e WHERE e.ledger_id=? AND e.bug_seq=? AND e.field='commit_hash' AND e.old_value COLLATE BINARY=?`) : undefined;
   const matchTerms = terms === undefined ? undefined : multiTextMatcher(terms, args.whole_word === true);
   const queryTotals = queries?.map(term => ({ query: term, total: 0 }));
-  function* rows(after?: readonly [string, number]) {
+  let titleMatches = 0;
+  function* matchingRows(after?: readonly [string, number]) {
     const where: string[] = [];
     const params: (string | number)[] = [];
     if (selected !== null) { where.push(`b.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
@@ -5579,7 +5589,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
       where.push("EXISTS (SELECT 1 FROM json_each(b.categories) WHERE type='text' AND ledger_normalize_tag(value)=?)");
       params.push(category);
     }
-    const columns = compactKeys ? "b.ledger_id, b.seq" + (terms === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
+    const columns = compactKeys ? "b.ledger_id, b.seq" + (args.sort === undefined ? "" : ", b.created_at") + (terms === undefined ? "" : ", b.title, b.blocking_reason") : "b.ledger_id, b.seq, b.title, b.created_at, b.resolution, b.verdict, b.severity, b.tags, b.reporter_model, b.assigned_to, b.work_state, b.blocking_reason, l.repo_path";
     const continuation = after ? ", (b.ledger_id>? OR (b.ledger_id=? AND b.seq>?)) AS is_after_cursor" : "";
     const prose = terms === undefined ? "" : `, ${SEARCH_PROSE_FIELDS.map(field => `b.${field}`).join(", ")},
       EXISTS (SELECT 1 FROM bug_notes n WHERE n.ledger_id=b.ledger_id AND n.bug_seq=b.seq) AS has_notes`;
@@ -5587,7 +5597,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
       FROM bugs b JOIN ledgers l ON l.id=b.ledger_id${where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`}
       ORDER BY b.ledger_id, b.seq`);
     const notes = terms === undefined ? null : db.prepare("SELECT note_id,text FROM bug_notes WHERE ledger_id=? AND bug_seq=? ORDER BY created_at,rowid");
-    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; has_notes?: number; matched_queries?: string[]; commit_hash?: string | null; details?: BugSearchDetails } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
+    for (const row of candidates.iterate(...(after ? [after[0], after[0], after[1]] : []), ...params) as IterableIterator<CrossLedgerBugRow & { is_after_cursor?: number; has_notes?: number; matched_queries?: string[]; title_match?: boolean; commit_hash?: string | null; details?: BugSearchDetails } & Partial<Record<typeof SEARCH_PROSE_FIELDS[number], string | null>>>) {
       const key = `${row.ledger_id}/${row.seq}`;
       const change = changes?.get(key);
       if (changes !== undefined && change === undefined) continue;
@@ -5609,7 +5619,9 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
         const search = (): void => {
           for (const field of SEARCH_TEXT_FIELDS) {
             const value = row[field];
-            if (typeof value === "string" && match.add(value)) return;
+            const complete = typeof value === "string" && match.add(value);
+            if (field === "title") row.title_match = match.found.includes(true);
+            if (complete) return;
           }
           if (typeof row.reproduction === "string") {
             // A JSON reviver can overflow on deeply nested stored values and
@@ -5636,6 +5648,7 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
         };
         search();
         if (!match.found.includes(true)) continue;
+        if (row.title_match) titleMatches++;
         if (queries !== undefined && queryTotals !== undefined) {
           row.matched_queries = queries.filter((_term, index) => match.found[index]);
           match.found.forEach((found, index) => { if (found) queryTotals[index].total++; });
@@ -5644,15 +5657,28 @@ export function bugSearchMatches(db: Db, normalized: ReturnType<typeof normalize
       yield row;
     }
   }
-  // queryTotals is complete once rows() has been read to its end.
-  return { scope, rows, queryTotals };
+  // Sorting has to see every match first. Keep a small key for each, never its report text.
+  function* sorted(after?: readonly [string, number]) {
+    const keys = Array.from(matchingRows(), ({ ledger_id, seq, created_at, title_match, matched_queries, details }) =>
+      ({ ledger_id, seq, title_match, matched_queries, details, instant: timestampSortKey(created_at) }));
+    keys.sort((a, b) => (args.sort === "title_first" ? Number(b.title_match) - Number(a.title_match) : 0)
+      || b.instant - a.instant || (a.ledger_id < b.ledger_id ? -1 : a.ledger_id > b.ledger_id ? 1 : b.seq - a.seq));
+    let passed = false;
+    for (const key of keys) {
+      yield { ...key, is_after_cursor: Number(passed) };
+      passed ||= key.ledger_id === after?.[0] && key.seq === after[1];
+    }
+  }
+  // Both totals are complete once rows() has been read to its end.
+  const textTotals = () => ({ ...(terms === undefined ? {} : { title_matches: titleMatches }), ...(queryTotals === undefined ? {} : { query_totals: queryTotals }) });
+  return { scope, rows: args.sort === undefined ? matchingRows : sorted, textTotals };
 }
 
 export function searchBugs(db: Db, args: BugSearchArgs) {
   const normalized = normalizeBugSearch(args, db);
   const { limit } = normalized;
   return readSnapshot(db, () => {
-    const { scope, rows, queryTotals } = bugSearchMatches(db, normalized, true);
+    const { scope, rows, textTotals } = bugSearchMatches(db, normalized, true);
     let after: [string, number] | undefined;
     let previousFingerprint: string | undefined;
     if (args.cursor !== undefined) {
@@ -5713,7 +5739,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
     let resolveCanonical: CanonicalResolver | undefined;
     return {
       total,
-      ...(queryTotals === undefined ? {} : { query_totals: queryTotals }),
+      ...textTotals(),
       returned: returned.length,
       next_cursor: hasNext && last ? encodeWorkCursor({ version: 1, scope, after: JSON.stringify([last.ledger_id, last.seq]), fingerprint }) : null,
       bugs: returned.map(key => {

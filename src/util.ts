@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 // Bound pathological stored or returned text without claiming a transport-byte
 // guarantee or a total-record budget.
@@ -342,4 +342,43 @@ export function parseJsonArray(s: string, field = "json_array", identity: Record
     });
   }
   return parsed;
+}
+
+/** The text a reader shows for a stored value, and the hash that every chunked read of that value checks. */
+export function storedValueText(value: unknown, root: string, identity: Record<string, unknown>): { displayed: string; hash: string } {
+  assertNotDeferredJsonNumber(value);
+  let encoded: string | undefined;
+  try { encoded = stringifyJsonValue(value, root); }
+  catch (error) {
+    if (error instanceof LedgerError && error.code === "UNREPRESENTABLE_JSON_NUMBER") throw error;
+    throw new LedgerError("The selected field cannot be serialized as a JSON value.", {
+      code: "FIELD_NOT_SERIALIZABLE", field: "field_path", extra: identity,
+    });
+  }
+  if (encoded === undefined) {
+    throw new LedgerError("The selected field cannot be serialized as a JSON value.", {
+      code: "FIELD_NOT_SERIALIZABLE", field: "field_path", extra: identity,
+    });
+  }
+  return { displayed: typeof value === "string" ? value : encoded, hash: createHash("sha256").update(encoded, "utf8").digest("hex") };
+}
+
+export function splitsSurrogatePair(value: string, offset: number): boolean {
+  if (offset <= 0 || offset >= value.length) return false;
+  const before = value.charCodeAt(offset - 1), after = value.charCodeAt(offset);
+  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
+}
+
+export function chunkEnd(displayed: string, offset: number, maxChars: number): number {
+  let end = Math.min(displayed.length, offset + maxChars);
+  if (splitsSurrogatePair(displayed, end)) end--;
+  return end;
+}
+
+export function maxFieldChars(value: number | undefined, field: string, fallback = 4000): number {
+  const chars = value === undefined ? fallback : value;
+  if (!Number.isSafeInteger(chars) || chars < 2 || chars > MAX_FIELD_CHARS) {
+    throw new LedgerError(`${field} must be a safe integer between 2 and ${MAX_FIELD_CHARS}.`, { code: "INVALID_MAX_CHARS", field });
+  }
+  return chars;
 }

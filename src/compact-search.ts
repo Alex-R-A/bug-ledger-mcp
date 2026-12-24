@@ -3,13 +3,13 @@ import type { Db } from "./db.js";
 import { bugSearchMatches, makeCanonicalResolver, normalizeBugSearch, type BugSearchDetails, type BugSearchArgs } from "./ops.js";
 import {
   compactJsonBytes, compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer,
-  compactBugReader, compactEvidenceReader, validateCompactFields, type CompactBugField, type CompactBugRecord,
+  compactBugReader, compactEvidenceReader, compactTextChars, validateCompactFields, type CompactBugField, type CompactBugRecord,
 } from "./compact-reads.js";
 import { LedgerError } from "./util.js";
 
 export type CompactSearchBug = ({ kind: "record"; matched_queries?: string[] } & BugSearchDetails & CompactBugRecord)
   | { kind: "truncated"; ledger_id: string; bug_id: string; revision: number };
-export interface CompactSearchArgs extends BugSearchArgs { fields?: CompactBugField[]; max_bytes?: number }
+export interface CompactSearchArgs extends BugSearchArgs { fields?: CompactBugField[]; max_chars_per_field?: number; max_bytes?: number }
 
 export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
   // Path-filter canonicalization deliberately retains the normal search behavior.
@@ -17,6 +17,7 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
   const fields = validateCompactFields(args.fields), maxBytes = compactMaxBytes(args.max_bytes);
   // Default search results gain triage cues; explicit projections stay exact.
   const outputFields: CompactBugField[] = args.fields === undefined ? [...fields, "actionable", "self_verified"] : fields;
+  const maxChars = compactTextChars(outputFields, args.max_chars_per_field);
   return db.transaction(() => {
     const resolveCanonical = fields.includes("duplicate_of") ? makeCanonicalResolver(db) : undefined;
     const search = bugSearchMatches(db, normalized, true);
@@ -36,12 +37,12 @@ export function searchCompactBugs(db: Db, args: CompactSearchArgs) {
     const fingerprint = hash.digest("hex");
     decodeCompactCursor(args.cursor, tool, scope, total, fingerprint);
     const page = (bugs: CompactSearchBug[], next: number) => ({
-      view: "compact" as const, total, ...(search.queryTotals === undefined ? {} : { query_totals: search.queryTotals }), returned: bugs.length, bugs,
+      view: "compact" as const, total, ...search.textTotals(), returned: bugs.length, bugs,
       next_cursor: next < total ? encodeCompactCursor(tool, scope, next, fingerprint) : null,
       budget_scope: "result_data" as const, max_bytes: maxBytes,
     });
     const counts = outputFields.includes("evidence_counts") ? compactEvidenceReader(db, keys) : undefined;
-    const readBug = compactBugReader(db, outputFields, resolveCanonical, counts);
+    const readBug = compactBugReader(db, outputFields, resolveCanonical, counts, maxChars);
     const hydrate = ({ matched_queries, details, ...key }: typeof keys[number]) => {
       const record = readBug(key.ledger_id, key.seq);
       if (!record) throw new LedgerError("A matching bug is missing from its read snapshot.", { code: "INVALID_STORED_DATA" });

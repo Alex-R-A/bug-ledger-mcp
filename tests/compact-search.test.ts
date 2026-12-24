@@ -161,7 +161,7 @@ describe("compact search membership and metadata", () => {
 
 describe("compact search complete-result budget", () => {
   it("returns a complete two-record terminal page when the intermediate cursor cannot fit", () => {
-    const expected = { view: "compact", total: 2, returned: 2, bugs: [
+    const expected = { view: "compact", total: 2, title_matches: 2, returned: 2, bugs: [
       { kind: "record", ledger_id: a, bug_id: "B-001", revision: 1 }, { kind: "record", ledger_id: a, bug_id: "B-002", revision: 1 },
     ], next_cursor: null, budget_scope: "result_data", max_bytes: 999 };
     const maximum = bytes(expected); expected.max_bytes = maximum;
@@ -169,7 +169,7 @@ describe("compact search complete-result budget", () => {
   });
   it("uses exact Unicode and escaping byte boundaries", () => {
     const title = "\u00e9\u6f22\"\\\n".repeat(25); db.prepare("UPDATE bugs SET title=? WHERE ledger_id=? AND seq=1").run(title, a);
-    const expected = { view: "compact", total: 1, returned: 1, bugs: [{ kind: "record", ledger_id: a, bug_id: "B-001", revision: 1, title }], next_cursor: null, budget_scope: "result_data", max_bytes: 999 };
+    const expected = { view: "compact", total: 1, title_matches: 1, returned: 1, bugs: [{ kind: "record", ledger_id: a, bug_id: "B-001", revision: 1, title }], next_cursor: null, budget_scope: "result_data", max_bytes: 999 };
     const maximum = bytes(expected); expected.max_bytes = maximum;
     const args = { ledger_ids: [a], query: "\u6f22", fields: ["title"] as ["title"] };
     expect(searchCompactBugs(db, { ...args, max_bytes: maximum })).toEqual(expected);

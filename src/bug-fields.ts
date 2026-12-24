@@ -5,7 +5,7 @@ import type { Db } from "./db.js";
 import { BUG_NOTE_ID_PATTERN, bugNotFoundError, isBugReference, resolveBugSeq } from "./identity.js";
 import { bugNoteHash, getLedger } from "./ops.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
-import { LedgerError, MAX_FIELD_CHARS, assertNotDeferredJsonNumber, assertWellFormedText, formatBugId, isDeferredJsonNumber, parseStoredJson, stringifyJsonValue } from "./util.js";
+import { LedgerError, MAX_FIELD_CHARS, assertWellFormedText, chunkEnd, formatBugId, isDeferredJsonNumber, maxFieldChars, parseStoredJson, splitsSurrogatePair, storedValueText } from "./util.js";
 
 export const BUG_FIELD_ROOTS = [
   "title", "code_path", "invariant", "failure", "reproduction", "evidence", "smallest_safe_fix",
@@ -72,12 +72,6 @@ function textValue(value: unknown, field: string, identity: Identity): string | 
   });
 }
 
-function splitsSurrogatePair(value: string, offset: number): boolean {
-  if (offset <= 0 || offset >= value.length) return false;
-  const before = value.charCodeAt(offset - 1), after = value.charCodeAt(offset);
-  return before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff;
-}
-
 function validateIdentity(args: Identity): void {
   if (typeof args.ledger_id !== "string" || !args.ledger_id.trim() || args.ledger_id.length > MAX_FIELD_CHARS) {
     throw new LedgerError("ledger_id must identify an existing ledger.", { code: "INVALID_LEDGER_ID", field: "ledger_id" });
@@ -128,14 +122,6 @@ function validateContinuation(args: FieldContinuation): void {
       code: "EXPECTED_HASH_REQUIRED", field: "expected_hash", retry: "after_refresh",
     });
   }
-}
-
-function maxFieldChars(value: number | undefined, field: string): number {
-  const chars = value === undefined ? 4000 : value;
-  if (!Number.isSafeInteger(chars) || chars < 2 || chars > MAX_FIELD_CHARS) {
-    throw new LedgerError(`${field} must be a safe integer between 2 and ${MAX_FIELD_CHARS}.`, { code: "INVALID_MAX_CHARS", field });
-  }
-  return chars;
 }
 
 function countBugNotes(db: Db, ledgerId: string, seq: number): number {
@@ -204,25 +190,10 @@ function fieldLoader(db: Db, seq: number, identity: Identity, selections: BugFie
         || (Array.isArray(value) && !/^(0|[1-9]\d*)$/.test(segment))) missingField(identity, noteMetadata);
       value = (value as Record<string, unknown>)[segment];
     }
-    assertNotDeferredJsonNumber(value);
-    let encoded: string | undefined;
-    try { encoded = stringifyJsonValue(value, root); }
-    catch (error) {
-      if (error instanceof LedgerError && error.code === "UNREPRESENTABLE_JSON_NUMBER") throw error;
-      throw new LedgerError("The selected field cannot be serialized as a JSON value.", {
-        code: "FIELD_NOT_SERIALIZABLE", field: "field_path", extra: identity,
-      });
-    }
-    if (encoded === undefined) {
-      throw new LedgerError("The selected field cannot be serialized as a JSON value.", {
-        code: "FIELD_NOT_SERIALIZABLE", field: "field_path", extra: identity,
-      });
-    }
     const valueType: ValueType = value === null ? "null"
       : Array.isArray(value) ? "array" : typeof value === "string" ? "string"
         : typeof value === "number" ? "number" : typeof value === "boolean" ? "boolean" : "object";
-    const field = { value_type: valueType, displayed: typeof value === "string" ? value : encoded,
-      hash: createHash("sha256").update(encoded, "utf8").digest("hex"), ...noteMetadata };
+    const field = { value_type: valueType, ...storedValueText(value, root, identity), ...noteMetadata };
     fields.set(key, field);
     return field;
   };
@@ -241,12 +212,6 @@ function checkContinuation(field: StoredField, selection: FieldContinuation, ide
     });
   }
   return offset;
-}
-
-function chunkEnd(displayed: string, offset: number, maxChars: number): number {
-  let end = Math.min(displayed.length, offset + maxChars);
-  if (splitsSurrogatePair(displayed, end)) end--;
-  return end;
 }
 
 /** Read one stored bug value. Note ordinals are relative to this read snapshot. */

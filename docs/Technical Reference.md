@@ -416,7 +416,7 @@ position and returns a chunk or a field-local
 lookup, changed-hash or offset error. Malformed selections and corrupt storage
 fail the call. The total UTF-8 result budget includes identities, hashes and
 markers, defaults to 16 KiB and accepts at most 1 MiB. Per-field `max_chars_per_field`
-defaults to 4000. It and the single-field `max_chars` accept 2 through 40000 UTF-16
+defaults to 4000 here. It and the single-field `max_chars` accept 2 through 40000 UTF-16
 code units. `read_list_item_field` and `read_attachment` use that same chunk range.
 If a field's non-null `next_offset` equals its `offset`, the budget fitted only
 its metadata. Increase `max_bytes` or request fewer selections before continuing;
@@ -431,10 +431,18 @@ For an attachment, hash the full raw UTF-8 text instead. Offsets refer to
 returned text and never split a surrogate pair.
 
 For small bug reads, use `get_compact_bugs` or `search_bugs` with `view="compact"`.
-Passing `fields` or `max_bytes` selects compact output automatically. Explicit
-`view="summary"` conflicts with either option. Pass `fields=[]` for identity
+Passing `fields`, `max_chars_per_field` or `max_bytes` selects compact output
+automatically. Explicit `view="summary"` conflicts with any of them. Pass `fields=[]` for identity
 and revision alone. Omit `fields` for defaults.
-Both tools return selected metadata under a strict budget, defaulting to 16 KiB of
+Name report text in `fields` too, such as `fields=["title","failure"]`, to
+compare several bugs in one call. Defaults never include it. A text longer
+than `max_chars_per_field`, by default 1000 UTF-16 code units, is cut. `cut_fields` on a
+record lists every text that was cut, with its full `length`, `next_offset`
+and `hash`. Continue with `read_bug_fields`, passing the last two as `offset`
+and `expected_hash`. A record without `cut_fields` holds complete text.
+These records also carry `note_count`, because a note can correct the text.
+Use `read_bug_fields` for nested fields.
+Both tools return the selected fields under a strict budget, defaulting to 16 KiB of
 serialized result data. That includes continuation and lookup results, but not
 the surrounding MCP message. Large records become explicit stubs; full evidence
 remains available through the full readers. Exact compact reads retain input
@@ -452,6 +460,16 @@ For example, an accented letter matches the same letter typed with a separate
 combining accent. This does not strip accents or change stored text.
 Whole-word search distinguishes currency from concurrency but does not stem
 words or judge meaning.
+
+`search_bugs` returns matches in order of ledger ID and bug number, not by
+time. `sort="newest"` puts the latest filed bugs first. `sort="title_first"`
+puts bugs with a search term in the title first, latest filed first within each
+group, and needs `query` or `queries`. Sorting never drops a match. With a text
+search, `title_matches` beside `total` counts the matches with a term in the
+title. Repeat the same `sort` when paging. A bug that starts or stops matching
+between pages gives `CURSOR_STALE`, as it does without `sort`.
+Every page already reads all matches. Sorting also holds one small key per
+match in memory.
 
 Location checks compare physical paths. Separate Git worktrees count as
 different locations even at the same commit. To compare reports across

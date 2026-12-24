@@ -247,9 +247,9 @@ describe("validation, cursors and selected storage faults", () => {
   it.each(["B-0", "B-A--B-001", "B-REVIEW-9007199254740992", "bad"])("rejects malformed syntax %s in an otherwise unvisited tail", bug_id => {
     const prepare = vi.spyOn(db, "prepare"); expect(() => getCompactBugs(db, { references: [ref(a), ref("L-missing", bug_id)], max_bytes: 1 })).toThrowError(expect.objectContaining({ code: "INVALID_BUG_ID" })); expect(prepare).not.toHaveBeenCalled();
   });
-  it("accepts 100 repeated inputs without deduplication and rejects body projections", () => {
+  it("accepts 100 repeated inputs without deduplication and rejects nested and unknown fields", () => {
     expect(getCompactBugs(db, { references: Array.from({ length: 100 }, () => ref(a)), fields: [], max_bytes: 100_000 }).outcomes).toHaveLength(100);
-    for (const fields of [["evidence"], ["notes"], ["history"], ["excerpt"], ["file_hash"], null]) expect(() => getCompactBugs(db, { references: [ref(a)], fields } as unknown as CompactBugsArgs))
+    for (const fields of [["notes"], ["history"], ["excerpt"], ["file_hash"], null]) expect(() => getCompactBugs(db, { references: [ref(a)], fields } as unknown as CompactBugsArgs))
       .toThrowError(expect.objectContaining({ code: "INVALID_FIELDS" }));
   });
   it("rejects sparse arrays before database access", () => {
