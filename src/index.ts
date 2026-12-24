@@ -406,6 +406,7 @@ CHOOSE THE SMALLEST READ
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
 - add_bug_reference and list_bug_references handle directed bug references, even to archived targets. For undirected links use add_related_link, list_related_links and remove_related_link. Both ledgers must be open to add or remove a link.
 - hotspots requires group_by=file or group_by=dir and either ledger_id or project_key. It ranks by actionable count. Use rank_by=severity for critical bugs first, rank_by=filing_days for places where bugs recur on separate days (one scan's burst counts once), verdict to count only chosen verdicts, dir to drill down and depth to compare sibling directories. actionable_only=false counts even duplicates and refutations. Follow next_cursor for more places.
+- Recurring-defect check for one file: hotspots counts reports, and several reports can share one fix. Use distinct_fix_refs for the number of distinct fixes. To see which fixes changed the file, run search_bugs with file and fields [commit_hash, resolution], then git show --format= --unified=0 <commit> -- <file> for each commit; a commit with no hunks did not change the file. Hunk headers name the declaration ABOVE a change, so an insertion after a function is credited to that function: confirm by comparing the declaration's text at the commit and its parent.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
@@ -1317,6 +1318,7 @@ const hotspotEntry = z.strictObject({
   filing_days: placeCount.describe("Distinct UTC days on which the counted, unrefuted, non-duplicate reports here were filed. One scan's burst on one day counts once."),
   first_filed: z.string().optional().describe("Earliest of those days, YYYY-MM-DD. Absent when filing_days is 0."),
   last_filed: z.string().optional().describe("Latest of those days, YYYY-MM-DD. Absent when filing_days is 0."),
+  distinct_fix_refs: placeCount.describe("Distinct commit_hash values among the counted, unrefuted, non-duplicate reports here. Several reports closed by one commit count once. It does not say whether a commit changed this place; check with git show."),
 });
 server.registerTool("hotspots", {
   description: "Rank by actionable bug count. By default counts only OPEN, unrefuted, non-duplicate reports at their PRIMARY location; for a file's history pass actionable_only=false and include_additional=true. total_entries_all_outcomes and total_entries_with_additional say how many places those flags would add. Supply group_by=file or group_by=dir and either ledger_id or project_key. Each report counts once per place. Use rank_by=severity for urgent open bugs first, or rank_by=filing_days for places where bugs keep being found on separate days. Use verdict to count only, for example, confirmed reports. Paths can be historical. Check scan coverage with list_files.",
@@ -1330,7 +1332,7 @@ server.registerTool("hotspots", {
     verdict: z.array(lenientEnum(["confirmed", "partial", "pending", "refuted"])).min(1).max(4).optional().describe("Count only reports with one of these verdicts, for every counter. Omit for all verdicts. refuted requires actionable_only=false."),
     include_additional: z.boolean().optional().describe("Default false; include secondary locations as well as primary locations."),
     actionable_only: z.boolean().optional().describe("Default true; count only open, unrefuted, non-duplicate bugs. False includes all recorded bugs."),
-    fields: z.array(lenientEnum(["bug_count", "open", "fixed", "wont_fix", "refuted", "duplicates", "severity", "ledgers", "filing_days", "first_filed", "last_filed", "open_severity", "open_verdicts"])).min(1).max(13).optional()
+    fields: z.array(lenientEnum(["bug_count", "open", "fixed", "wont_fix", "refuted", "duplicates", "severity", "ledgers", "filing_days", "first_filed", "last_filed", "distinct_fix_refs", "open_severity", "open_verdicts"])).min(1).max(14).optional()
       .describe("Return only these columns per place, plus file or dir. Omit for all. Use it to rank many places within max_bytes."),
     top: z.number().int().min(1).max(500).optional().describe("Places per page. Default 25, maximum 500."),
     cursor: z.string().min(1).max(512).optional().describe("Pass next_cursor with the same scope, filters and ranking. Restart without it if results change."),

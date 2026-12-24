@@ -88,7 +88,7 @@ describe("hotspots as a heatmap", () => {
     expect(all.map(entry => entry.file)).toEqual(["src/queues/q.ts", "src/a.ts"]);
     const today = "2026-11-30";
     expect(all[1]).toEqual({ file: "src/a.ts", bug_count: 4, open: 1, fixed: 0, wont_fix: 0, refuted: 2, duplicates: 1, ledgers: 1,
-      severity: { critical: 1, high: 0, medium: 0, low: 0, informational: 0 }, filing_days: 1, first_filed: today, last_filed: today });
+      severity: { critical: 1, high: 0, medium: 0, low: 0, informational: 0 }, filing_days: 1, first_filed: today, last_filed: today, distinct_fix_refs: 0 });
     expect(all[0]).toMatchObject({ bug_count: 2, open: 1, fixed: 1, severity: { high: 1, low: 1 } });
     expect(hotspots(db, { ledger_id: id, group_by: "file" }).top).toMatchObject([{ file: "src/a.ts", bug_count: 1 }, { file: "src/queues/q.ts", bug_count: 1, fixed: 1 }]);
   });
@@ -292,5 +292,20 @@ describe("pointing a bug at its current location", () => {
     expect(slim.fields).toEqual(["bug_count", "filing_days"]);
     for (const row of slim.top as Top) expect(Object.keys(row).sort()).toEqual(["bug_count", "file", "filing_days"]);
     expect(() => hotspots(db, { ...base, fields: ["path"] })).toThrowError(expect.objectContaining({ field: "fields" }));
+  });
+
+  it("counts distinct fixes, so several reports closed by one commit count once", () => {
+    const id = ledger("fixes");
+    const [one, two, three] = [bug(id, "src/a.ts"), bug(id, "src/a.ts"), bug(id, "src/a.ts")];
+    const refuted = bug(id, "src/a.ts", { verdict: "refuted" });
+    for (const done of [one, two, three]) closeBug(db, { ledger_id: id, bug_id: done, actor_id: "a", resolution: "already_fixed" });
+    // Pin fix references directly: one and two share a commit (in different case), three has its own, the refuted one is ignored.
+    const update = db.prepare("UPDATE bugs SET commit_hash=? WHERE ledger_id=? AND seq=?");
+    const pin = (hash: string, bugId: string) => expect(update.run(hash, id, Number(bugId.replace(/^\D+/, ""))).changes).toBe(1);
+    pin("ABC123", one); pin("abc123", two); pin("def456", three); pin("fff999", refuted);
+    const row = (hotspots(db, { ledger_id: id, group_by: "file", actionable_only: false }).top as Top)[0];
+    expect(row).toMatchObject({ file: "src/a.ts", bug_count: 4, fixed: 3, distinct_fix_refs: 2 });
+    expect((hotspots(db, { ledger_id: id, group_by: "file", actionable_only: false, fields: ["distinct_fix_refs"] }).top as Top)[0])
+      .toEqual({ file: "src/a.ts", distinct_fix_refs: 2 });
   });
 });

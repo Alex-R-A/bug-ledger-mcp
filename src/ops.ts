@@ -2273,7 +2273,7 @@ interface HotspotArgs {
 
 // Optional per-place columns. The place itself (file or dir) is always returned.
 const HOTSPOT_FIELDS = ["bug_count", "open", "fixed", "wont_fix", "refuted", "duplicates", "severity", "ledgers",
-  "filing_days", "first_filed", "last_filed", "open_severity", "open_verdicts"] as const;
+  "filing_days", "first_filed", "last_filed", "distinct_fix_refs", "open_severity", "open_verdicts"] as const;
 
 interface HotspotEntry {
   bug_count: number; open: number; fixed: number; wont_fix: number; refuted: number; duplicates: number;
@@ -2284,6 +2284,7 @@ interface HotspotEntry {
   // UTC filing days of counted, unrefuted, non-duplicate reports. One scan that
   // files many reports on one day counts as one day, not as many recurrences.
   days: Set<string>;
+  fixRefs: Set<string>;
 }
 
 const HOTSPOT_VERDICTS = ["confirmed", "partial", "pending", "refuted"] as const;
@@ -2356,7 +2357,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
       let found = entries.get(key);
       if (!found) {
         found = { bug_count: 0, open: 0, fixed: 0, wont_fix: 0, refuted: 0, duplicates: 0,
-          severity: { ...zeroes }, ledgers: new Set(), days: new Set() };
+          severity: { ...zeroes }, ledgers: new Set(), days: new Set(), fixRefs: new Set() };
         if (rankBy === "severity") {
           found.open_severity = { ...zeroes };
           found.open_verdicts = { confirmed: 0, partial: 0, pending: 0 };
@@ -2368,9 +2369,9 @@ export function hotspots(db: Db, args: HotspotArgs) {
     // Places a default filter hides, so an empty or short answer is not read as
     // "nothing was reported here". Each set holds places, not reports.
     const hiddenAllOutcomes = new Set<string>(), hiddenWithAdditional = new Set<string>();
-    type Row = { seq: number; idx: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number; created_at: unknown };
+    type Row = { seq: number; idx: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number; created_at: unknown; commit_hash: string | null };
     const rows = db.prepare(`SELECT l.bug_seq AS seq, l.idx AS idx, ledger_absolute_location(?,l.path) AS path, b.resolution, b.verdict, b.severity,
-        b.duplicate_of_uid IS NOT NULL AS duplicate, b.created_at
+        b.duplicate_of_uid IS NOT NULL AS duplicate, b.created_at, b.commit_hash
       FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
       WHERE l.ledger_id = ? ORDER BY l.bug_seq, ${groupBy === "file" ? "l.idx" : "l.path"}`);
     for (const { id, repo_path } of ledgers) {
@@ -2399,6 +2400,10 @@ export function hotspots(db: Db, args: HotspotArgs) {
           const counted = !actionableOnly || (open && !refuted && !duplicate);
           if (counted) target.bug_count++;
           if (counted && !refuted && !duplicate && day !== undefined) target.days.add(day);
+          // A fix reference is shared by every report it closed, so distinct
+          // references count fixes rather than reports. Case is folded because
+          // hashes are hexadecimal; an abbreviated hash still counts separately.
+          if (counted && !refuted && !duplicate && current.commit_hash) target.fixRefs.add(current.commit_hash.trim().toLowerCase());
           // Each report counts once below: false alarms and repeats never inflate real reports.
           if (refuted) target.refuted++;
           else if (duplicate) target.duplicates++;
@@ -2460,7 +2465,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
     // Keep paths out of the cursor so long names cannot consume the page budget.
     function* summaries() {
       yield ledgers.map(({ id, repo_path }) => [id, repo_path]);
-      for (const [path, { ledgers: sources, days, ...counts }] of ranked) yield [path, counts, sources.size, [...days].sort()];
+      for (const [path, { ledgers: sources, days, fixRefs, ...counts }] of ranked) yield [path, counts, sources.size, [...days].sort(), [...fixRefs].sort()];
     }
     const fingerprint = cursor || ranked.length > top || args.max_bytes !== undefined
       ? metadataFingerprint(summaries()).fingerprint : undefined;
@@ -2473,10 +2478,11 @@ export function hotspots(db: Db, args: HotspotArgs) {
     }
     const positions = Array.from({ length: Math.min(top + 1, ranked.length - start) }, (_, i) => start + i);
     const page = positions.slice(0, top).map(i => {
-      const [path, { ledgers: sources, days, ...counts }] = ranked[i];
+      const [path, { ledgers: sources, days, fixRefs, ...counts }] = ranked[i];
       const sorted = [...days].sort();
       const full = { ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size,
-        filing_days: sorted.length, ...(sorted.length > 0 && { first_filed: sorted[0], last_filed: sorted[sorted.length - 1] }) };
+        filing_days: sorted.length, ...(sorted.length > 0 && { first_filed: sorted[0], last_filed: sorted[sorted.length - 1] }),
+        distinct_fix_refs: fixRefs.size };
       if (fields === undefined) return full;
       // The output schema marks every column optional, so a narrowed row stays valid.
       return Object.fromEntries(Object.entries(full).filter(([key]) =>
