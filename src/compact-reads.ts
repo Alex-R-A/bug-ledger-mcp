@@ -77,7 +77,7 @@ export function decodeCompactCursor(cursor: string | undefined, tool: string, sc
     throw new LedgerError("Invalid compact continuation cursor.", { code: "INVALID_CURSOR", field: "cursor" });
   }
   if (parsed.tool !== tool || parsed.scope !== scope) {
-    throw new LedgerError("The cursor belongs to a different compact request.", { code: "CURSOR_MISMATCH", field: "cursor" });
+    throw new LedgerError("The cursor belongs to a different request. Repeat every original argument with it, or restart without a cursor.", { code: "CURSOR_MISMATCH", field: "cursor" });
   }
   if (fingerprint !== undefined) {
     if (typeof parsed.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(parsed.fingerprint)) {

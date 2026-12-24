@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { Db } from "./db.js";
 import type { RecordEndpoint } from "./extended-ops.js";
 import { resolveBugRef } from "./identity.js";
-import { getLedger, makeCanonicalResolver, missingItem, TASK_NOTE_ORDER, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
+import { getLedger, makeCanonicalResolver, missingItem, projectLedgers, TASK_NOTE_ORDER, TASK_NOTE_ROLE, verifiedAttachmentBody } from "./ops.js";
 import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor, makeCompactPageSizer } from "./compact-reads.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
 import { canonicalTags, formatBugId, isDeferredJsonNumber, LedgerError, parseJsonArray, parseStoredJson } from "./util.js";
@@ -12,6 +12,7 @@ import { textMatcher } from "./text-search.js";
 
 export interface PriorWorkArgs {
   ledger_ids?: string[];
+  project_key?: string;
   seed?: RecordEndpoint;
   draft?: string;
   questions?: Question[];
@@ -241,13 +242,20 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   if (seed && draft !== undefined) fail("Use one seed or an unfiled draft.", "draft");
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail("limit must be 1..100.", "limit", "INVALID_LIMIT");
   if (data_mode !== "off" && data_mode !== "values") fail("Use off or values.", "data_mode");
-  const scopeIds = args.ledger_ids ?? (seed ? [seed.ledger_id] : []);
-  if (!scopeIds.length || scopeIds.length > 500) fail("Copy 1..500 ledger IDs from find_ledgers into ledger_ids. Only a seed can default to its owner.", "ledger_ids");
+  // A cursor holds a position, not the search. Sent alone, it must not be answered
+  // with advice for starting a new one.
+  const orResend = (advice: string) => args.cursor === undefined ? advice
+    : "Repeat every original argument together with the cursor. Only limit and max_bytes may change.";
+  if (args.ledger_ids && args.project_key !== undefined) fail("Pass ledger_ids or project_key, not both.", "project_key");
+  const project = args.project_key === undefined ? undefined : projectLedgers(db, args.project_key);
+  const scopeIds = args.ledger_ids ?? project?.ledger_ids ?? (seed ? [seed.ledger_id] : []);
+  if (project && scopeIds.length > 500) fail("This project has more than 500 ledgers. Pass up to 500 of them in ledger_ids.", "project_key");
+  if (!scopeIds.length || scopeIds.length > 500) fail(orResend("Pass project_key for every ledger of a project, or copy 1..500 ledger IDs from find_ledgers into ledger_ids. Only a seed can default to its owner."), "ledger_ids");
   const ledger_ids = [...new Set(scopeIds)].sort(), selected = new Set(ledger_ids);
   const paths = [...new Set(args.paths)], tags = canonicalTags(args.tags ?? []);
   const questions = args.questions ?? (draft === undefined ? [] : [draft]);
   if (!seed && !questions.length && !paths.length && !tags.length && !args.references?.length) {
-    fail("Supply questions, a draft phrase, paths, tags, references or a seed.", "questions");
+    fail(orResend("Supply questions, a draft phrase, paths, tags, references or a seed."), "questions");
   }
   if (paths.some(p => !p.trim()) || paths.length > 50 || tags.length > 50 || (args.references?.length ?? 0) > 50) {
     fail("Use up to 50 paths, 50 tags and 50 references.", "paths");
@@ -257,7 +265,7 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
   // line breaks to the paragraph scanner, which excludes blank separators.
   const single = query.terms.length === 1 && !/[\r\n]/.test(query.terms[0]) ? textMatcher(query.terms[0], whole_word) : undefined;
   const max_bytes = compactMaxBytes(args.max_bytes);
-  const scope = compactScope([1, ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word, search_task_notes]);
+  const scope = compactScope([1, project ? { project_key: project.project_key } : ledger_ids, seed, draft, questions, paths, tags, args.references, data_mode, whole_word, search_task_notes]);
   const start = decodeCompactCursor(args.cursor, tool, scope);
   const ledgers = new Map<string, ReturnType<typeof getLedger>>();
   const missing: string[] = [];
@@ -484,7 +492,8 @@ function searchSnapshot(db: Db, args: PriorWorkArgs) {
     if (candidate.proximity === "scattered") scattered++;
   }
   const common = {
-    ledger_ids, closed_ledger_ids, ...(origin ? { seed: origin, seed_links: seedLinks.slice(0, 8),
+    // A project can span many ledgers. Repeating their IDs on every page would crowd out results.
+    ...(project ? { project_key: project.project_key, ledger_count: ledger_ids.length } : { ledger_ids }), closed_ledger_ids, ...(origin ? { seed: origin, seed_links: seedLinks.slice(0, 8),
       omitted_seed_links: Math.max(0, seedLinks.length - 8), seed_citations: seedResult!.hit.citations,
       omitted_seed_citations: seedResult!.hit.omitted_citations } : {}),
     data_mode, whole_word, window_chars: WINDOW, paths, tags,

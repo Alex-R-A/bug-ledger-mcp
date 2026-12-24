@@ -84,7 +84,8 @@ async function setup(args) {
     else if (!args[i].startsWith("-") && client === undefined) client = args[i];
     else fail(`unexpected argument ${JSON.stringify(args[i])}.\n${usage}`);
   }
-  if (!clients.includes(client)) fail(`choose a client: ${clients.join(", ")}.\n${usage}`);
+  if (!clients.includes(client)) fail(`choose a client: ${clients.join(", ")}.\n`
+    + `For any other MCP client, add the entry yourself. See "Other MCP clients" in ${join(here, "..", "docs", "Technical Reference.md")}\n${usage}`);
   // npx runs from a cache that npm may delete, which would break the client's
   // saved server path later.
   if (server.split(/[\\/]/).includes("_npx")) {

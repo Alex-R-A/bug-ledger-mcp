@@ -4,7 +4,7 @@ import type { Db } from "./db.js";
 import { COMPACT_MAX_BYTES, compactJsonBytes, makeCompactPageSizer } from "./compact-reads.js";
 import { encodeBoundedCursor, noteWindow } from "./cursors.js";
 import { nextBugSeq, publicBugId, resolveBugSeq } from "./identity.js";
-import { bugSearchMatches, existingProjectKey, lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, missingItem, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE, noLedgersForKey, normalizeBugSearch } from "./ops.js";
+import { bugSearchMatches, existingProjectKey, lastItemLedger, makeReferenceReader, MAX_LIST_DEPTH, missingItem, projectLedgers, queryTimestamp, requireEditLogCapacity, requireOpenLedger, requireWorkHistory, jsonText, taskAttachmentCounts, TASK_NOTE_ORDER, TASK_NOTE_ROLE, noLedgersForKey, normalizeBugSearch } from "./ops.js";
 import { assertNotDeferredJsonNumber, assertWellFormedText, canonicalTags, formatBugId, isDeferredJsonNumber, itemTitle, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, nowIso, parseStoredJson, stringifyJsonValue } from "./util.js";
 import { executeWriteWithReceipt, prepareWriteRequest } from "./write-receipts.js";
 import { registerTextContains, textMatcher } from "./text-search.js";
@@ -273,7 +273,7 @@ export function editTask(db: Db, args: { item_id: string; list_id: string; expec
   }).immediate();
 }
 
-type TaskSearchArgs = { live?: boolean; list_id?: string; ledger_ids?: string[]; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
+type TaskSearchArgs = { live?: boolean; list_id?: string; ledger_ids?: string[]; project_key?: string; status?: "pending" | "done" | "all"; query?: string; tags?: string[]; assigned_to?: string | null;
   search_notes?: boolean; noted_since?: string;
   data_filter?: { path: string[]; equals: string | number | boolean | null };
   created_since?: string; completed_since?: string; include_data?: boolean; include_resolution?: boolean; include_list_revision?: boolean; limit?: number; cursor?: string; max_bytes?: number };
@@ -315,7 +315,9 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
   if (searchNotes) registerTextContains(db);
   return db.transaction(() => {
     const selected = selection(db, args.ledger_ids);
+    const projectKey = args.project_key === undefined ? undefined : projectLedgers(db, args.project_key).project_key;
     const scope = JSON.stringify({ ledger_ids: selected, status, query: args.query ?? null, tags: normalized, ...(args.live && { live: true }),
+      ...(projectKey !== undefined && { project_key: projectKey }),
       ...(args.list_id !== undefined && { list_id: args.list_id }),
       ...(searchNotes && { search_notes: true }),
       ...(notedSince && { noted_since: notedSince }),
@@ -325,6 +327,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     datedCursor(after);
     const where = ["i.kind='task'"], params: (string | number)[] = [];
     if (selected) { where.push(`l.ledger_id IN (${selected.map(() => "?").join(",")})`); params.push(...selected); }
+    if (projectKey !== undefined) { where.push("l.ledger_id IN (SELECT id FROM ledgers WHERE project_key COLLATE BINARY=?)"); params.push(projectKey); }
     if (args.list_id !== undefined) { where.push("i.list_id=?"); params.push(list(db, args.list_id).id); }
     // The writer's fixed-width UTC timestamps already sort in index order.
     // Probe only keys in this snapshot. Any other spelling (or invalid date)
@@ -332,7 +335,7 @@ export function searchTasks(db: Db, args: TaskSearchArgs): TaskSearchResult | Bu
     const liveAfter = args.live ? after : undefined;
     const instant = liveAfter && timestampSortKey(liveAfter[0]);
     const legacyAnchor = liveAfter && (instant === UNKNOWN_TIMESTAMP_SORT_KEY || new Date(instant!).toISOString() !== liveAfter[0]);
-    const mixed = legacyAnchor || db.prepare(`SELECT 1 FROM list_items i ${selected ? "JOIN lists l ON l.id=i.list_id" : ""}
+    const mixed = legacyAnchor || db.prepare(`SELECT 1 FROM list_items i ${selected || projectKey !== undefined ? "JOIN lists l ON l.id=i.list_id" : ""}
       WHERE ${where.join(" AND ")} AND (typeof(i.created_at)<>'text' OR
       i.created_at COLLATE BINARY IS NOT strftime('%Y-%m-%dT%H:%M:%fZ',i.created_at,'+0 seconds')) LIMIT 1`).get(...params);
     const order = mixed

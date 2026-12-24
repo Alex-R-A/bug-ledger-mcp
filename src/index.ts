@@ -53,6 +53,15 @@ const BUILD: { version: string; commit: string; built_at: string } = (() => {
   }
 })();
 
+/** The build now on disk, if an update replaced these files under this running server. */
+function installedBuild(): typeof BUILD | undefined {
+  try {
+    const { version, commit, built_at } = JSON.parse(readFileSync(new URL("./build-info.json", import.meta.url), "utf8")) as typeof BUILD;
+    if (![version, commit, built_at].every(value => typeof value === "string")) return undefined;
+    return version === BUILD.version && commit === BUILD.commit && built_at === BUILD.built_at ? undefined : { version, commit, built_at };
+  } catch { return undefined; } // Missing or half-written during an update.
+}
+
 const diagnosticContext: DiagnosticsContext = {
   build: BUILD,
   schema_version: SCHEMA_VERSION,
@@ -175,12 +184,22 @@ const storedWorkId = inputText.describe("Copy exactly, even empty or spaces. Nev
 const nullableNonBlank = nonBlank.nullable();
 const actor = nonBlank.describe("Stable caller-chosen agent identity. Case and spaces matter. Unauthenticated. Independent reviewers use distinct labels.");
 const writeRequestId = nonBlank.max(128).describe("New key per write, up to 128 UTF-16 units. Lost reply? Repeat the same tool with the original ledger, request_id, actor_id and arguments even after a move or closure. Switching ledgers starts a new write. Changed arguments cause REQUEST_ID_CONFLICT. Without a key, check state first.");
-const boundedJson = z.unknown().refine((value) => {
-  try {
-    const encoded = stringifyJsonValue(value, "value", true);
-    return encoded !== undefined && encoded.length <= MAX_FIELD_CHARS;
-  } catch { return false; }
-}, `Must be JSON-serializable, contain only finite numbers and safe integers, preserve the exact decimal value without negative zero, nest at most ${MAX_JSON_DEPTH} levels, and not exceed ${MAX_FIELD_CHARS} serialized characters. Send otherwise unrepresentable exact values as strings.`)
+const JSON_NUMBER_CODES = new Set(["INVALID_JSON_NUMBER", "UNSAFE_JSON_INTEGER", "UNREPRESENTABLE_JSON_NUMBER"]);
+const jsonProblem = (value: unknown): string | undefined => {
+  let encoded: string | undefined;
+  try { encoded = stringifyJsonValue(value, "The value", true); }
+  catch (error) {
+    if (!(error instanceof LedgerError)) return "Must be JSON-serializable.";
+    return JSON_NUMBER_CODES.has(error.code) ? "Contains a number that cannot be stored exactly. Use only finite numbers and safe integers that keep their exact decimal value, and send any other number as a string." : error.message;
+  }
+  if (encoded === undefined) return "Must be JSON-serializable.";
+  return encoded.length <= MAX_FIELD_CHARS ? undefined
+    : `Serialized length is ${encoded.length} characters and the limit is ${MAX_FIELD_CHARS}. Store long text with add_attachment and keep its attachment_id here.`;
+};
+const boundedJson = z.unknown().superRefine((value, ctx) => {
+  const message = jsonProblem(value);
+  if (message !== undefined) ctx.addIssue({ code: "custom", message });
+})
   .describe(`JSON up to ${MAX_FIELD_CHARS} serialized characters and ${MAX_JSON_DEPTH} nesting levels. Numeric values must retain their exact decimal value and integers must be safe; use strings for other exact values.`);
 const tag = inputText.refine(
   (value) => normalizeEnum(value).length > 0,
@@ -389,7 +408,7 @@ CHOOSE THE SMALLEST READ
 - find_ledgers: locate an existing audit before creating one. create_ledger starts an audit for one repository under a logical project_key.
 - ledger_summary: whole-ledger bug totals and current severity/confidence/category breakdowns; use severity_counts instead of fetching full reports to count severities. project_summary: totals over every ledger sharing a project_key. summarize_ledgers: combined selected-ledger bug totals and interval activity.
 - remaining_work: actionable bugs and pending tasks for exactly one ledger_id or project_key. assigned_to=null includes blocked bugs. If has_work_state or has_blocker is true, read work_state and blocking_reason with search_bugs before taking work. On remaining_work and list_items, max_bytes selects previews of the first nonblank line and limits the entire result_data including the cursor.
-- search_prior_work: compare earlier bugs and tasks before assigning work. Pass ledger_ids and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
+- search_prior_work: compare earlier bugs and tasks before assigning work. Pass project_key (or chosen ledger_ids) and questions such as ["save",{"alternatives":["retry","replay"]}]. A seed alone follows explicit leads in its ledger. Include other ledger IDs deliberately. Inspect the recorded decision, notes and links. Term indexes start at 0. total counts distinct records. visible counts records showing that match in excerpts on this page. A null next_cursor ends paging, even if evidence was clipped or sources were excluded.
 - search_prior_work includes bug and task notes. search_task_notes=false skips only task notes. For nested task strings repeat with data_mode=values and no cursor. To read a match, pass the excerpt's offset and expected_hash to its reader. Start at 0 for full context and follow next_offset. Read task notes with read_attachment(attachment_id=note_id) and bug notes with read_bug_note(note_id). For fields use read_list_item_field with item_id=record_id or read_bug_field with ledger_id and bug_id=record_id. Recheck current ownership.
 - list_bugs: one ledger's summaries and current bug revisions. search_bugs: cross-ledger text, note, tag, category, project, file/directory, status, date and work-field queries. To look for several words or phrases, pass them all in queries: matched_queries on each bug names the terms it contains, and query_totals counts bugs per term.
 - Use get_bugs for known IDs in one ledger. Pass ledger_id and a bug_ids array, even for one bug. If any ID may have moved or be missing, use get_bugs_across_ledgers with a references array of {ledger_id, bug_id} for per-address lookup errors. Set check_files=false on either tool to skip current-file access.
@@ -602,7 +621,7 @@ server.registerTool("how_to_use_this_mcp", {
 });
 
 server.registerTool("server_info", {
-  description: "Check the running version, schema, commit, build time and database path. Local builds can share a commit label. Compare built_at too.",
+  description: "Check the running version, schema, commit, build time and database path. Local builds can share a commit label. Compare built_at too. installed_build appears only when an update replaced this server's files after it started. Without it, the files at this path match the running server or could not be read; a release in another directory is never detected.",
   inputSchema: z.strictObject({}),
   outputSchema: z.strictObject({
     name: z.string(),
@@ -611,16 +630,23 @@ server.registerTool("server_info", {
     commit: z.string(),
     built_at: z.string(),
     db_path: z.string().describe("The database file this server process opened. Two sessions reporting different paths are not sharing data."),
+    installed_build: z.strictObject({ version: z.string(), commit: z.string(), built_at: z.string() }).optional()
+      .describe("The build now on disk at this server's path. This process still runs the older code above. A release installed in another directory is not detected."),
+    next_step: z.string().optional(),
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
-}, () => success({
-  name: "ledger",
-  version: BUILD.version,
-  schema_version: SCHEMA_VERSION,
-  commit: BUILD.commit,
-  built_at: BUILD.built_at,
-  db_path: DB_PATH,
-}));
+}, () => {
+  const installed = installedBuild();
+  return success({
+    name: "ledger",
+    version: BUILD.version,
+    schema_version: SCHEMA_VERSION,
+    commit: BUILD.commit,
+    built_at: BUILD.built_at,
+    db_path: DB_PATH,
+    ...(installed && { installed_build: installed, next_step: "This server started before its files were replaced. Restart the client to run installed_build." }),
+  });
+});
 
 server.registerTool("create_ledger", {
   description: "Start an audit for one repository under a shared project key. Records repository state and assigns an audit-specific bug prefix; use tags to classify individual findings. On LEDGER_NAME_TAKEN, continue in existing_ledger_id, or look it up with find_ledgers if that field is missing. Choose another name only for a separate audit.",
@@ -1024,7 +1050,7 @@ server.registerTool("read_bug_field", {
 }, args => run(() => readBugField(db, args)));
 
 server.registerTool("read_bug_fields", {
-  description: 'Read selected stored fields of one bug in one snapshot without current-file access. Pass selections like [{"field_path":["smallest_safe_fix"]}]. Unsupported root fields reject the batch. Use get_compact_bugs for metadata such as resolution, actionable or severity. Use list_bug_notes for recent notes. If non-null next_offset equals offset, increase max_bytes or request fewer selections. If one field still cannot progress at the maximum budget, use read_bug_field.',
+  description: 'Read selected stored fields of one bug in one snapshot without current-file access. Pass selections like [{"field_path":["smallest_safe_fix"]}]. Unsupported root fields reject the batch. Use get_compact_bugs for metadata such as resolution, actionable or severity. Notes can correct these fields without changing them or the revision: if note_count is above 0, read them with list_bug_notes. If non-null next_offset equals offset, increase max_bytes or request fewer selections. If one field still cannot progress at the maximum budget, use read_bug_field.',
   inputSchema: z.strictObject({ ledger_id: nonBlank, bug_id: bugId,
     selections: z.array(z.strictObject({
       field_path: z.array(z.string().max(MAX_FIELD_CHARS)).min(1).max(MAX_BUG_FIELD_PATH_SEGMENTS).describe(`Allowed roots: ${BUG_FIELD_ROOTS.join(", ")}. Literal nested JSON keys and array indices. ${notePathHelp}`),
@@ -1037,6 +1063,7 @@ server.registerTool("read_bug_fields", {
     max_bytes: z.number().int().min(1).max(1048576).optional().describe("Default 16384; strict UTF-8 budget over the complete serialized result_data, including identity, hashes and markers. For BUDGET_TOO_SMALL or non-null next_offset equal to offset, increase max_bytes or request fewer selections instead of retrying unchanged. If one selection still cannot progress or fit at the maximum budget, use read_bug_field."),
   }),
   outputSchema: z.strictObject({ ledger_id: z.string(), bug_id: z.string(), revision: z.number().int().min(1),
+    note_count: z.number().int().min(0).describe("All notes on this bug. Read them with list_bug_notes."),
     outcomes: z.array(z.discriminatedUnion("kind", [
       z.strictObject({ kind: z.literal("field"), input_index: z.number().int().min(0), field_path: z.array(z.string()),
         value_type: z.enum(["string", "object", "array", "number", "boolean", "null"]), value: z.string().max(MAX_FIELD_CHARS),
@@ -1287,7 +1314,7 @@ server.registerTool("correct_bug", {
 }, (args) => run(() => correctBug(db, args)));
 
 server.registerTool("append_bug_note", {
-  description: "Add attributed observations to an existing bug. The ledger must be open; if it is closed, call reopen_ledger first. Returns a note_id for read_bug_note; if a retry returns none, find the note with list_bug_notes. Does not advance the bug revision.",
+  description: "Add attributed observations to an existing bug. The ledger must be open; if it is closed, call reopen_ledger first. Returns note_id with the length and hash of the stored text, so there is no need to read the note back. If a retry returns no note_id, find the note with list_bug_notes. Does not advance the bug revision.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank,
     bug_id: bugId,
@@ -1299,6 +1326,8 @@ server.registerTool("append_bug_note", {
     bug_id: z.string(),
     ledger_id: z.string().optional(),
     note_id: bugNoteId.optional(),
+    length: z.number().int().min(0).optional().describe("Stored text length in UTF-16 units."),
+    hash: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("SHA-256 of JSON.stringify(stored text) in UTF-8, as in read_bug_note."),
     noted: z.literal(true),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -2052,7 +2081,7 @@ const bugChangeOutput = {
   last_changed_at: z.string().optional(),
 };
 server.registerTool("search_bugs", {
-  description: 'Find bugs across ledgers. fields or max_bytes implies compact output. Omit view or set it to compact. Use fields=[] for identity and revision only, fields=["resolution","actionable"] for status. Use file or dir with an absolute path or file URL. Relative paths work with ledger_ids=[one ledger ID]. Omit ledger_ids for all ledgers. Use query for one phrase or queries for several. Text search excludes attachment bodies. Filter with status, changed_since or actionable_only=true. total counts all matches. Follow canonical references for duplicates. Use read_bug_fields for prose and search_prior_work for decisions across bugs and tasks. Keep filters and fields unchanged when paging. Restart without a cursor on CURSOR_STALE or CURSOR_MISMATCH.',
+  description: 'Find bugs across ledgers. fields or max_bytes implies compact output. Omit view or set it to compact. Use fields=[] for identity and revision only, fields=["resolution","actionable"] for status. Use file or dir with an absolute path or file URL. Relative paths work with ledger_ids=[one ledger ID]. Omit ledger_ids for all ledgers. Use query for one phrase or queries for several. Text search excludes attachment bodies. Filter with status, changed_since or actionable_only=true. total counts all matches. Follow canonical references for duplicates. To see the matching text itself, or decisions across bugs and tasks, use search_prior_work. Use read_bug_fields for full prose. Keep filters and fields unchanged when paging. Restart without a cursor on CURSOR_STALE or CURSOR_MISMATCH.',
   inputSchema: z.strictObject({
     ledger_ids: ledgerSelection,
     project_key: storedLookupText.optional().describe("Only bugs in ledgers with this project_key. Combines with ledger_ids."),
@@ -2360,9 +2389,10 @@ const priorEndpoint = relatedEndpoint.safeExtend({
   kind: lenientEnum(["bug","item"]).describe("Use bug for a finding or item for a task leaf. A nested-list container cannot be searched as a task."),
 });
 server.registerTool("search_prior_work", {
-  description: "Search bugs and tasks, including closed work, resolutions and notes. Excludes other attachment bodies and removed tasks. Find removed task notes with list_attachments. Set search_task_notes=false to skip task notes. Use questions and data_mode=values for nested task strings. Pass ledger_ids as an array of 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
+  description: "Search bugs and tasks, including closed work, resolutions and notes. Excludes other attachment bodies and removed tasks. Find removed task notes with list_attachments. Set search_task_notes=false to skip task notes. Use questions and data_mode=values for nested task strings. Pass project_key for all ledgers of a project, or ledger_ids as 1-500 exact IDs from find_ledgers. Only a seed can default to its own ledger. Supply questions, a draft, paths, tags, references or a seed. Check cited sources and omissions. A miss cannot rule out overlap.",
   inputSchema: z.strictObject({
-    ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Required unless a seed supplies its ledger. Links never widen it."),
+    ledger_ids: z.array(nonBlank).min(1).max(500).optional().describe("Exact selection. Pass ledger_ids or project_key, not both; both together is refused. Links never widen it."),
+    project_key: storedLookupText.optional().describe("Every ledger with this project_key, open or closed. Refused together with ledger_ids."),
     seed: priorEndpoint.optional().describe("Bug or task leaf excluded from totals. Page results for direct links, direct duplicates and ID mentions in the selected ledgers. seed_links previews up to eight links. For duplicate chains use search_bugs with fields=[\"duplicate_of\"]."),
     draft: nonBlank.optional().describe("Unfiled text. Without questions it is one literal phrase up to 275 characters. With questions only those terms and explicit IDs from the draft are used. Omit with seed."),
     questions: z.array(z.union([priorTerm, z.strictObject({ label: nonBlank.max(120).optional(),
@@ -2376,10 +2406,11 @@ server.registerTool("search_prior_work", {
     data_mode: lenientEnum(["off", "values"]).optional().describe("Default off. Repeat without cursor using values to search nested data strings on every selected task, including earlier misses."),
     limit: z.number().int().min(1).max(100).optional().describe("Default 20 records. The byte limit can shorten a page."),
     max_bytes: z.number().int().min(1).max(1048576).optional().describe("Hard UTF-8 result budget including cursor. Default 16384. Increase on BUDGET_TOO_SMALL."),
-    cursor: z.string().max(512).optional().describe("Continue the same search. Only limit and max_bytes may change. Restart on CURSOR_STALE or CURSOR_MISMATCH."),
+    cursor: z.string().max(512).optional().describe("Continue the same search. Send it with every original argument. Only limit and max_bytes may change. On CURSOR_STALE or CURSOR_MISMATCH, restart without a cursor."),
   }),
   outputSchema: z.strictObject({
-    ledger_ids: priorStrings, closed_ledger_ids: priorStrings, seed: priorAddress.optional(), seed_links: z.array(priorLink).optional(),
+    ledger_ids: priorStrings.optional().describe("Omitted when project_key made the selection."), project_key: z.string().optional(), ledger_count: priorCount.optional(),
+    closed_ledger_ids: priorStrings, seed: priorAddress.optional(), seed_links: z.array(priorLink).optional(),
     omitted_seed_links: priorCount.optional(), seed_citations: z.array(priorCitation).optional(), omitted_seed_citations: priorCount.optional(),
     data_mode: z.enum(["off", "values"]), data_hint: z.string().optional(), whole_word: z.boolean(), window_chars: priorCount, paths: priorStrings, tags: priorStrings,
     excluded: priorStrings, total: priorCount, text_hits: priorCount, additional: priorCount, together: priorCount, scattered: priorCount,
@@ -2411,6 +2442,7 @@ server.registerTool("search_tasks", {
       equals: z.union([z.string().max(MAX_FIELD_CHARS), z.number(), z.boolean(), z.null()]).describe("Exact JSON scalar. Null matches explicit null only. Strings are case sensitive."),
     }).optional().describe('Example {"path":["priority"],"equals":"P1"}. Works with include_data=false. Missing fields never match.'),
     list_id:storedWorkId.optional().describe("Direct tasks of one list, excluding nested lists. Also applies ledger_ids if supplied."),
+    project_key:storedLookupText.optional().describe("Only tasks in ledgers with this project_key. With ledger_ids too, only ledgers in both are searched."),
     ledger_ids:ledgerSelection,status:lenientEnum(["pending","done","all"]).optional().describe("Default all; pending includes legacy non-done tasks. Search results report those tasks as pending."),query:nonBlank.optional().describe("Case-insensitive substring of task content or note text. Excludes task data and other attachments."),tags:z.array(storedTag).optional().describe("All normalized requested tags must match."),assigned_to:nullableNonBlank.optional().describe("Task assignee only. Null includes unassigned tasks in assigned lists. Labels match literally and in trimmed form. Omit for all assignees."),
     created_since:zonedTimestamp.optional().describe("Inclusive task-creation bound. ISO 8601 with seconds, timezone and at most millisecond precision."),completed_since:zonedTimestamp.optional().describe("Inclusive completion bound for tasks done now. ISO 8601 with seconds, timezone and at most millisecond precision. Excludes later reopened tasks and conflicts with status=pending."),include_data:z.boolean().optional().describe("Default false; true includes stored task data independently of include_resolution. Identity stubs omit all bodies."),
     noted_since:notedSince, search_notes:z.boolean().optional().describe("Default true. Set false to match query against task content alone. False conflicts with noted_since."),

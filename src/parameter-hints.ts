@@ -7,6 +7,8 @@ const ALIASES: Record<string, string[]> = {
   query: ["name_fragment", "title_fragment"], name_contains: ["name_fragment"], title_fragment: ["query"],
   file: ["path"], summary: ["title"],
   verdict_rationale: ["rationale"], rationale: ["verdict_rationale"],
+  reason: ["rationale", "resolution_reason", "override_reason"], note: ["text"], reporter: ["reporter_actor"],
+  limit: ["top"], top: ["limit"],
 };
 
 type Shape = Record<string, unknown>;
@@ -39,9 +41,14 @@ export function unknownParameterMessage(keys: readonly string[], shape: Shape | 
   const hints = keys.slice(0, 5).map(key => {
     const label = JSON.stringify(key.slice(0, 64));
     if (key === "max_bytes" && names.includes("max_chars")) return `${label} is unsupported. max_chars counts UTF-16 units and cannot enforce a byte limit.`;
+    const perValue = names.find(name => name.startsWith("max_chars_per_"));
+    if (key === "max_chars" && perValue) return `${label}: use ${perValue}. max_bytes limits the whole reply.`;
     if (key === "max_chars" && names.includes("max_bytes")) return `${label} is unsupported. Choose max_bytes in UTF-8 bytes for the serialized result_data.`;
     if ((key === "fields" || key === "sections") && names.includes("selections")) {
       return `${label} is unsupported. Pass one object per field, e.g. "selections":[{"field_path":["title"]}].`;
+    }
+    if (key === "bug_ids" && Object.hasOwn(shapeOf(shape.references) ?? {}, "bug_id")) {
+      return `${label} is unsupported. Pass one object per bug, e.g. "references":[{"ledger_id":"L-...","bug_id":"B-..."}].`;
     }
     if (key === "resolution" && names.includes("status") && names.includes("commit_hash")) {
       return `${label} is unsupported. status accepts open, closed or all. For an exact resolution use list_bugs with one ledger_id and actionable_only=false.`;

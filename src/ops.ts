@@ -319,6 +319,14 @@ export function noLedgersForKey(key: string): LedgerError {
   );
 }
 
+/** Every ledger of one project, for searches scoped by project_key. */
+export function projectLedgers(db: Db, input: string): { project_key: string; ledger_ids: string[] } {
+  const key = existingProjectKey(db, input);
+  const ledger_ids = (db.prepare("SELECT id FROM ledgers WHERE project_key COLLATE BINARY=? ORDER BY id").all(key) as { id: string }[]).map(row => row.id);
+  if (!ledger_ids.length) throw noLedgersForKey(key);
+  return { project_key: key, ledger_ids };
+}
+
 export function createLedger(db: Db, args: { project_key: string; repo_path: string; name: string; tags?: string[]; model?: string; bug_prefix?: string }) {
   requireRawText(args, ["project_key", "repo_path", "name", "model"]);
   const normalizedProjectKey = projectKey(args.project_key);
@@ -2246,7 +2254,11 @@ export function appendBugNote(db: Db, args: { ledger_id: string; bug_id: string;
   if (!args.text.trim()) throw new LedgerError("Note text must be non-empty.");
   const request = prepareWriteRequest({ ledger_id: args.ledger_id, operation: "append_bug_note", actor_id: args.actor_id,
     request_id: args.request_id, payload: { bug_id: args.bug_id, text: args.text, force: args.force, reason: args.reason } });
-  return executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
+  // Callers opened the note again just to confirm what was stored. Hash the row,
+  // not args.text, and read it before the commit so a saved note cannot fail here.
+  const storedText = (id: string) => (db.prepare("SELECT text FROM bug_notes WHERE note_id=?").get(id) as { text: string } | undefined)?.text;
+  let text: string | undefined;
+  const result = executeWriteWithReceipt(db, request, () => immediateTx(db, () => {
     getLedger(db, args.ledger_id);
     const seq = resolveBugSeq(db, args.ledger_id, args.bug_id);
     const ledger = requireOpenLedger(db, args.ledger_id, args);
@@ -2254,9 +2266,18 @@ export function appendBugNote(db: Db, args: { ledger_id: string; bug_id: string;
     const noteId = `N-${randomBytes(16).toString("hex")}`;
     db.prepare("INSERT INTO bug_notes (ledger_id, bug_seq, created_at, actor, text, note_id) VALUES (?,?,?,?,?,?)")
       .run(ledger.id, seq, nowIso(), args.actor_id, args.text, noteId);
+    text = storedText(noteId);
     if (args.force) logEdit(db, ledger.id, seq, args.actor_id, "note", null, "forced", args);
     return { ledger_id: ledger.id, bug_id: publicBugId(db, ledger.id, seq), note_id: noteId, noted: true };
   }));
+  // A replayed receipt skips the write. Receipts keep their old shape.
+  if (text === undefined && result.note_id !== undefined) text = storedText(result.note_id);
+  return text === undefined ? result : { ...result, length: text.length, hash: bugNoteHash(text) };
+}
+
+/** The hash both note readers return: the complete JSON string, quotes and escapes included. */
+export function bugNoteHash(text: string): string {
+  return createHash("sha256").update(JSON.stringify(text), "utf8").digest("hex");
 }
 
 // ---------- hotspots ----------
@@ -5637,7 +5658,7 @@ export function searchBugs(db: Db, args: BugSearchArgs) {
     if (args.cursor !== undefined) {
       const cursor = decodeWorkCursor(args.cursor, "search_bugs");
       if (cursor.scope !== scope) {
-        throw new LedgerError("The search cursor does not match these filters.", { code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh" });
+        throw new LedgerError("The search cursor does not match these filters. Repeat every original argument with it, or restart without a cursor.", { code: "CURSOR_MISMATCH", field: "cursor", retry: "after_refresh" });
       }
       if (cursor.fingerprint === undefined) {
         throw new LedgerError("This cursor was made by an older server version. Restart search_bugs without a cursor.", { code: "INVALID_CURSOR", field: "cursor", retry: "after_refresh" });

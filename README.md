@@ -80,7 +80,8 @@ release's command to add clients. Your global command may still run the old copy
 For a first install, use macOS or Linux and Node.js 22.14 or newer
 (23.6 or newer on Node 23). Close the client you want to connect. Replace
 `claude` below with `codex`, `gemini`, `antigravity` or `opencode` as needed.
-Codex needs its CLI on your PATH.
+Codex needs its CLI on your PATH. For any other client, see
+[Other MCP clients](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#other-mcp-clients).
 
 The npm package includes dependencies and native helpers for macOS and
 glibc Linux on arm64 and x64. On Alpine, run `bug-ledger-mcp build-native`

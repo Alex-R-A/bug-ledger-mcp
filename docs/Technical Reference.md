@@ -11,6 +11,9 @@ Use `server_info` in the connected client to identify the running server.
 `bug-ledger-mcp --version` prints the local package version. With the 0.6.0
 CLI, `bug-ledger-mcp --commit` prints the commit stamped into that copy's
 last build without opening a database. These three copies can differ.
+If an update replaced the files under a running server, `server_info` adds
+`installed_build`. Restart the client to load it. A release installed in
+another directory is not reported there. Check that with `doctor --running-commit`.
 For the guide shipped with a global npm install, open
 `$(npm root -g)/bug-ledger-mcp/docs/Technical Reference.md`. After a
 side-by-side update, use the guide in the new release's
@@ -420,6 +423,8 @@ its metadata. Increase `max_bytes` or request fewer selections before continuing
 repeating the same read unchanged cannot make progress.
 If one selection still cannot progress or fit at the maximum budget, use
 `read_bug_field` for that field instead.
+`note_count` is the number of notes on the bug. A note can correct a field
+without changing it or the revision, so read the notes when it is above 0.
 Typed-field hashes cover the full JSON value. For a bug note, compute SHA-256
 over the UTF-8 bytes of `JSON.stringify(text)`, including quotes and escapes.
 For an attachment, hash the full raw UTF-8 text instead. Offsets refer to
@@ -689,8 +694,11 @@ A correction can restore an actionable bug in a closed ledger. Check
 ### Find prior decisions before assigning work
 
 Use `search_prior_work` to check a proposed change across bugs and tasks.
-Select up to 500 exact `ledger_ids`, including closed audits. To search
-a project, page through `list_project_ledgers` first. A `seed` identifies
+Pass `project_key` to search every audit with that key, open or closed, or
+select up to 500 exact `ledger_ids`. Ledgers linked to a project only through
+its `project_id` have another key: get their IDs from `list_project_ledgers`.
+With `project_key`, the answer gives `ledger_count` instead of repeating every
+ID. A `seed` identifies
 one bug or task leaf by `ledger_id`, `kind` (`bug` or `item`) and
 `record_id`. With no explicit selection it searches only the seed ledger.
 It excludes the seed from results and checks direct links and explicit ID
@@ -804,8 +812,10 @@ note or `include_text:false`
 for an index of IDs, authors, times and sizes. Use `read_bug_note` with the
 returned ID for bounded text, or use `["notes","0","text"]` to select the first
 note by its current position. New `append_bug_note` calls return a stable ID
-that follows the bug on a move. An old retry can still return its original
-response without that ID.
+that follows the bug on a move, with the `length` and `hash` of the stored text.
+Compare them instead of reading the note back. `hash` is the one `read_bug_note`
+returns: SHA-256 of `JSON.stringify(text)`. An old retry can still return its
+original response without those fields.
 
 For the latest ledger handoff, call `list_ledger_notes` with `order:"newest"`
 and `limit:1`. Use `include_text:false` for IDs, authors and timestamps only.
@@ -940,8 +950,8 @@ Neither removed items nor nested lists have a task status. Completing
 a task leaves its queue entry unchanged.
 
 Use `list_id` in `search_tasks` for direct tasks in one list, excluding nested
-lists. Use `queue_id` in `find_queue_items` for one queue. Both filters apply
-alongside `ledger_ids`. Keep the same filters on subsequent pages.
+lists. Use `project_key` for every ledger of one project. Use `queue_id` in
+`find_queue_items` for one queue. These filters apply alongside `ledger_ids`. Keep the same filters on subsequent pages.
 
 Starting with a bug or task, use `find_queue_items` with a `reference` containing
 `kind` (`bug` or `item`), current `ledger_id` and `record_id`. Omit `ledger_ids`
@@ -1104,6 +1114,46 @@ Setup refuses to run from an `npx` cache because npm may delete
 that copy. Before writing a new registration, setup starts the selected
 server on the chosen database and checks its build, schema and database path.
 Restart the client and compare its `server_info` with `bug-ledger-mcp doctor`.
+
+### Other MCP clients
+
+`setup` edits the settings of Claude Code, Codex, Gemini CLI, Antigravity and
+OpenCode. For any other local client that can start a stdio server, add the
+entry yourself. These commands print the two paths:
+
+```sh
+node -p process.execPath
+echo "$(npm root -g)/bug-ledger-mcp/dist/index.js"
+```
+
+```json
+{
+  "mcpServers": {
+    "ledger": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/bug-ledger-mcp/dist/index.js"],
+      "env": {
+        "LEDGER_DB": "/absolute/path/to/ledger.db",
+        "LEDGER_REQUIRE_EXISTING_DB": "1"
+      }
+    }
+  }
+}
+```
+
+The settings file and the outer key differ between clients. Check the
+client's own documentation.
+
+To share findings with your other clients, use the `database` path from
+`doctor`. For a first install without a supported client, choose a new file
+in an existing directory outside the installation. Leave out
+`LEDGER_REQUIRE_EXISTING_DB` for the first start, which creates the database.
+Then add it, so that a missing file is reported instead of replaced by an
+empty one. Restart the client and check the path in `server_info`.
+
+`doctor`, `upgrade`, `rollback` and `repair-node` do not see an entry that you
+added by hand. After changing the release or the Node version, correct its
+paths yourself. `backup` needs at least one client registered by `setup`.
 
 ### Global settings
 

@@ -3,7 +3,7 @@ import { compactMaxBytes, compactScope, decodeCompactCursor, encodeCompactCursor
 import { noteWindow } from "./cursors.js";
 import type { Db } from "./db.js";
 import { BUG_NOTE_ID_PATTERN, bugNotFoundError, isBugReference, resolveBugSeq } from "./identity.js";
-import { getLedger } from "./ops.js";
+import { bugNoteHash, getLedger } from "./ops.js";
 import { CREATED_AT_FALLBACK, CREATED_AT_INSTANT, registerTimestampSortKey } from "./timestamps.js";
 import { LedgerError, MAX_FIELD_CHARS, assertNotDeferredJsonNumber, assertWellFormedText, formatBugId, isDeferredJsonNumber, parseStoredJson, stringifyJsonValue } from "./util.js";
 
@@ -53,6 +53,7 @@ export type BugFieldErrorOutcome = NoteMetadata & {
 };
 export interface ReadBugFieldsResult extends Identity {
   revision: number;
+  note_count: number;
   outcomes: (BugFieldOutcome | BugFieldErrorOutcome)[];
   budget_scope: "result_data";
   max_bytes: number;
@@ -137,14 +138,17 @@ function maxFieldChars(value: number | undefined, field: string): number {
   return chars;
 }
 
+function countBugNotes(db: Db, ledgerId: string, seq: number): number {
+  return (db.prepare("SELECT COUNT(*) AS count FROM bug_notes WHERE ledger_id=? AND bug_seq=?").get(ledgerId, seq) as { count: number }).count;
+}
+
 // The caller owns the snapshot. Each selected JSON root and note row is loaded
 // once, without reading unrelated bug columns or unselected note bodies.
-function fieldLoader(db: Db, seq: number, identity: Identity, selections: BugFieldSelection[], rootValue: (root: string) => unknown) {
+function fieldLoader(db: Db, seq: number, identity: Identity, selections: BugFieldSelection[], rootValue: (root: string) => unknown, noteCount?: number) {
   const parsedRoots = new Map<string, unknown>();
   const fields = new Map<string, StoredField>();
   const notes = new Map<number, Record<string, unknown> | undefined>();
   const noteColumns = new Map<number, Set<string>>();
-  let noteCount: number | undefined;
   for (const { field_path: path } of selections) {
     if (path[0] !== "notes" || (path[2] !== undefined && !noteFields.has(path[2]))) continue;
     const index = Number(path[1]), columns = noteColumns.get(index) ?? new Set<string>();
@@ -159,8 +163,7 @@ function fieldLoader(db: Db, seq: number, identity: Identity, selections: BugFie
     let tail = path.slice(1);
     let noteMetadata: NoteMetadata = {};
     if (root === "notes") {
-      noteCount ??= (db.prepare("SELECT COUNT(*) AS count FROM bug_notes WHERE ledger_id=? AND bug_seq=?")
-        .get(identity.ledger_id, seq) as { count: number }).count;
+      noteCount ??= countBugNotes(db, identity.ledger_id, seq);
       const noteIndex = Number(path[1]);
       noteMetadata = { note_count: noteCount, note_index: noteIndex };
       if (noteIndex >= noteCount) missingField(identity, noteMetadata);
@@ -272,7 +275,7 @@ function noteChunk(text: string, identity: Identity, selection: FieldContinuatio
   if (typeof text !== "string") {
     throw new LedgerError("Stored note text is not a string.", { code: "INVALID_STORED_FIELD", field: "text", extra: identity });
   }
-  const hash = createHash("sha256").update(JSON.stringify(text), "utf8").digest("hex");
+  const hash = bugNoteHash(text);
   const offset = checkContinuation({ value_type: "string", displayed: text, hash }, selection, identity);
   const end = chunkEnd(text, offset, maxChars);
   return { value: text.slice(offset, end), length: text.length, hash, offset, next_offset: end < text.length ? end : null };
@@ -426,7 +429,10 @@ export function readBugFields(db: Db, args: ReadBugFieldsArgs): ReadBugFieldsRes
     if (!Number.isSafeInteger(bug.revision) || (bug.revision as number) < 1) {
       throw new LedgerError("The selected bug has an invalid stored revision.", { code: "INVALID_STORED_FIELD", field: "revision", extra: identity });
     }
-    const load = fieldLoader(db, seq, identity, selections, root => bug[root]);
+    // Notes correct a report without changing its fields or revision, so a reader
+    // of the fields alone cannot otherwise tell that they exist.
+    const note_count = countBugNotes(db, args.ledger_id, seq);
+    const load = fieldLoader(db, seq, identity, selections, root => bug[root], note_count);
     const pending: { outcome: BugFieldOutcome; displayed: string; end: number; bytes: number }[] = [];
     const outcomes = selections.map((selection, input_index): BugFieldOutcome | BugFieldErrorOutcome => {
       try {
@@ -455,7 +461,7 @@ export function readBugFields(db: Db, args: ReadBugFieldsArgs): ReadBugFieldsRes
         return outcome;
       }
     });
-    const result: ReadBugFieldsResult = { ...identity, revision: bug.revision as number, outcomes, budget_scope: "result_data", max_bytes: maxBytes };
+    const result: ReadBugFieldsResult = { ...identity, revision: bug.revision as number, note_count, outcomes, budget_scope: "result_data", max_bytes: maxBytes };
     let remaining = maxBytes - jsonBytes(result);
     const tooSmall = (): never => { throw new LedgerError("max_bytes cannot fit the selected field metadata.", { code: "BUDGET_TOO_SMALL", field: "max_bytes" }); };
     if (remaining < 0) tooSmall();
