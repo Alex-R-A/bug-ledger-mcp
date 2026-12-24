@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   accessSync, closeSync, constants, copyFileSync, fchmodSync, fstatSync, fsyncSync, linkSync,
   lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync,
-  realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";
@@ -771,12 +771,40 @@ async function verifyLedger(database, backup, deep = false, checkLegacy) {
     } catch (error) {
       stop(`Backup retained at ${verified}. Directory synchronization failed. Durability is unconfirmed. ${error.message}`);
     }
-    console.error(`Backed up ${database} (schema ${schema}, ${count} ${count === 1 ? "ledger" : "ledgers"}).${size} Earlier backups are retained.`);
+    const removed = pruneBackups(base, dir);
+    console.error(`Backed up ${database} (schema ${schema}, ${count} ${count === 1 ? "ledger" : "ledgers"}).${size} ` +
+      `Kept the ${KEPT_BACKUPS} newest verified backups` + (removed ? `; removed ${removed} older.` : "."));
     console.log("Verified Ledger backup: " + verified);
     return { file: verified, schema, ledgers: count };
   } finally {
     try { db?.close(); } finally { guard.release(); }
   }
+}
+
+// Each full backup is the size of the database (about 2 GB on 2026-12-24), so
+// keeping every one filled the disk. The owner chose to keep the two newest.
+// Only folders this command made (ledger-<milliseconds>-<random>) that hold a
+// finished ledger.db are counted or removed; anything else in the folder, such
+// as a copy a person put there, is never touched. Runs only after the new
+// backup is verified and synced, and a failed removal never fails the backup.
+const KEPT_BACKUPS = 2;
+function pruneBackups(base, newest) {
+  let removed = 0;
+  try {
+    const finished = readdirSync(base)
+      .map(name => ({ name, match: /^ledger-(\d{13})-[A-Za-z0-9]{6}$/.exec(name) }))
+      .filter(({ name, match }) => match && optionalStat(join(base, name, "ledger.db")))
+      .sort((a, b) => Number(b.match[1]) - Number(a.match[1]) || (a.name < b.name ? 1 : -1));
+    if (!finished.some(({ name }) => join(base, name) === newest)) return 0;
+    for (const { name } of finished.slice(KEPT_BACKUPS)) {
+      if (join(base, name) === newest) continue;
+      try { rmSync(join(base, name), { recursive: true, force: true }); removed++; }
+      catch (error) { console.error(`Warning: could not remove old backup ${join(base, name)}: ${error.message}`); }
+    }
+  } catch (error) {
+    console.error(`Warning: old backups were not checked: ${error.message}`);
+  }
+  return removed;
 }
 
 // A probe uses a temporary database, so it cannot spot a real database in

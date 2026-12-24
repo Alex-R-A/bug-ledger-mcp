@@ -1440,9 +1440,13 @@ For a standalone backup at any time, run `"$ledger" backup`. Even after a
 client stops the server, the [write-ahead log](https://www.sqlite.org/wal.html)
 can contain committed work missing from the main file. The command includes
 those writes and checks schema, integrity, foreign keys and ledger count.
-Keep verified files under `~/.ledger/backups/`.
-Each backup and release switch retains earlier snapshots. Allow for that
-growth. The 0.6.0 CLI reports the new file's size in bytes on stderr when
+Verified backups are kept under `~/.ledger/backups/`. Each backup is a full
+copy of the database, so after every new backup is verified, Ledger keeps the
+two newest backup folders it made (`ledger-<milliseconds>-<random>` with a
+finished `ledger.db`) and removes older ones. It never removes anything when the
+new backup fails verification, and it never touches other files or folders
+there, such as a copy you saved yourself; keep a copy you want to last under its
+own name. The CLI reports the new file's size in bytes on stderr when
 available. Actual disk usage can differ. The verified path stays on stdout.
 
 The 0.6.0 CLI closes the source connection before verifying the copy. It can
