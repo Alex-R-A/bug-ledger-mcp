@@ -405,7 +405,7 @@ CHOOSE THE SMALLEST READ
 - find_similar_to_bug: compare one qualified seed against exactly ledger_ids by title tokens or stored location overlap. search_attachments: find attachment names within exactly ledger_ids, optionally one owner, without reading bodies.
 - find_similar_to_draft: before filing, compare a proposed title or resolved line locations against reports in ledgers with the context ledger's original project_key. It does not search ledgers that are linked only through a project_id; for those, get the ledger IDs from list_project_ledgers(project_id) and pass them to search_bugs. No bug is created; candidate scores are not proof of duplication.
 - add_bug_reference and list_bug_references handle directed bug references, even to archived targets. For undirected links use add_related_link, list_related_links and remove_related_link. Both ledgers must be open to add or remove a link.
-- hotspots requires group_by=file or group_by=dir and either ledger_id or project_key. It ranks by actionable count. Use rank_by=severity for critical bugs first, dir to drill down and depth to compare sibling directories. actionable_only=false counts even duplicates and refutations. Follow next_cursor for more places.
+- hotspots requires group_by=file or group_by=dir and either ledger_id or project_key. It ranks by actionable count. Use rank_by=severity for critical bugs first, rank_by=filing_days for places where bugs recur on separate days (one scan's burst counts once), verdict to count only chosen verdicts, dir to drill down and depth to compare sibling directories. actionable_only=false counts even duplicates and refutations. Follow next_cursor for more places.
 - list_files: audit coverage inventory, separate from bug/task completion. tag_cloud: discover normalized bug/task tags and usage counts.
 
 IDENTITY AND SETUP
@@ -1314,16 +1314,20 @@ const hotspotEntry = z.strictObject({
   open_verdicts: z.strictObject({ confirmed: placeCount, partial: placeCount, pending: placeCount }).optional()
     .describe("Open actionable bugs by verdict when rank_by=severity."),
   ledgers: placeCount.describe("Ledgers with a report here."),
+  filing_days: placeCount.describe("Distinct UTC days on which the counted, unrefuted, non-duplicate reports here were filed. One scan's burst on one day counts once."),
+  first_filed: z.string().optional().describe("Earliest of those days, YYYY-MM-DD. Absent when filing_days is 0."),
+  last_filed: z.string().optional().describe("Latest of those days, YYYY-MM-DD. Absent when filing_days is 0."),
 });
 server.registerTool("hotspots", {
-  description: "Rank by actionable bug count. Supply group_by=file or group_by=dir and either ledger_id or project_key. Each report counts once per place. Use rank_by=severity for urgent open bugs first. Paths can be historical. Check scan coverage with list_files.",
+  description: "Rank by actionable bug count. Supply group_by=file or group_by=dir and either ledger_id or project_key. Each report counts once per place. Use rank_by=severity for urgent open bugs first, or rank_by=filing_days for places where bugs keep being found on separate days. Use verdict to count only, for example, confirmed reports. Paths can be historical. Check scan coverage with list_files.",
   inputSchema: z.strictObject({
     ledger_id: nonBlank.optional().describe("One ledger. Use this or project_key."),
     project_key: storedLookupText.optional().describe("Every ledger with this project_key. Files and directories are then absolute paths."),
     dir: nonBlank.optional().describe("Absolute directory path or file URL. With ledger_id, relative paths use repo_path. Recorded paths take precedence over current symlink targets."),
     depth: z.number().int().min(1).max(100).optional().describe("With group_by=dir: compare directories this many levels below dir, or below the repository root. Each location then counts in one directory only. Without it, parent directories are listed along with their children."),
     group_by: lenientEnum(["file", "dir"]),
-    rank_by: lenientEnum(["count", "severity"]).optional().describe("Default count. Severity compares open critical counts first, then high, medium, low and informational. Count breaks ties. Includes open_severity and open_verdicts."),
+    rank_by: lenientEnum(["count", "severity", "filing_days"]).optional().describe("Default count. Severity compares open critical counts first, then high, medium, low and informational. Count breaks ties. Includes open_severity and open_verdicts. filing_days ranks by distinct filing days first, then by count."),
+    verdict: z.array(lenientEnum(["confirmed", "partial", "pending", "refuted"])).min(1).max(4).optional().describe("Count only reports with one of these verdicts, for every counter. Omit for all verdicts."),
     include_additional: z.boolean().optional().describe("Default false; include secondary locations as well as primary locations."),
     actionable_only: z.boolean().optional().describe("Default true; count only open, unrefuted, non-duplicate bugs. False includes all recorded bugs."),
     top: z.number().int().min(1).max(500).optional().describe("Places per page. Default 25, maximum 500."),
@@ -1332,7 +1336,8 @@ server.registerTool("hotspots", {
   }).refine(args => (args.ledger_id === undefined) !== (args.project_key === undefined), "Pass exactly one of ledger_id or project_key."),
   outputSchema: z.strictObject({
     group_by: z.enum(["file", "dir"]),
-    rank_by: z.enum(["count", "severity"]),
+    rank_by: z.enum(["count", "severity", "filing_days"]),
+    verdict: z.array(z.enum(["confirmed", "partial", "pending", "refuted"])).optional().describe("The verdict filter applied, sorted, when one was given."),
     ...workBudgetOutput,
     actionable_only: z.boolean(),
     ledgers: z.number().int().min(1).describe("How many ledgers were searched."),

@@ -92,11 +92,15 @@ describe("the heatmap", () => {
   const ancestors = (path: string, root: string) => { const list: string[] = []; for (let dir = dirname(path); ; dir = dirname(dir)) { list.unshift(dir); if (dir === root) return list; } };
   const answer = (bugs: Known[], options: { actionableOnly: boolean; additional: boolean; places: (path: string) => string[] }) => {
     const totals = new Map<string, Record<string, number> & { severity?: never }>(), severities = new Map<string, Record<string, number>>(), sources = new Map<string, Set<string>>();
+    // Every report here is filed during this run, so a place with a counted, unrefuted, non-duplicate report has one filing day.
+    const today = new Date().toISOString().slice(0, 10), filed = new Set<string>();
     for (const bug of bugs) for (const place of new Set((options.additional ? bug.paths : bug.paths.slice(0, 1)).flatMap(options.places))) {
       const total = totals.get(place) ?? {}; for (const [name, value] of Object.entries(score(bug, options.actionableOnly))) total[name] = (total[name] ?? 0) + value; totals.set(place, total as never); sources.set(place, (sources.get(place) ?? new Set()).add(bug.ledger));
       const severity = severities.get(place) ?? Object.fromEntries(SEVERITIES.map(name => [name, 0])); if (bug.verdict !== "refuted" && !bug.duplicate) severity[bug.severity]++; severities.set(place, severity);
+      if ((!options.actionableOnly || actionable(bug)) && bug.verdict !== "refuted" && !bug.duplicate) filed.add(place);
     }
-    return new Map([...totals].filter(([, total]) => total.bug_count > 0).map(([place, total]) => [place, { ...total, severity: severities.get(place), ledgers: sources.get(place)!.size }]));
+    return new Map([...totals].filter(([, total]) => total.bug_count > 0).map(([place, total]) => [place, { ...total, severity: severities.get(place), ledgers: sources.get(place)!.size,
+      ...(filed.has(place) ? { filing_days: 1, first_filed: today, last_filed: today } : { filing_days: 0 }) }]));
   };
   it("gives the counts worked out by hand for every grouping, scope and depth", () => {
     const shop = known.filter(bug => bug.ledger !== ledgers.three.id), under = (dir: string) => (path: string) => path.startsWith(`${dir}/`);

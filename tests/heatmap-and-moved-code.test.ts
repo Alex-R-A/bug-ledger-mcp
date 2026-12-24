@@ -84,8 +84,9 @@ describe("hotspots as a heatmap", () => {
     closeBug(db, { ledger_id: id, bug_id: fixed, actor_id: "a", resolution: "already_fixed" });
     const all = hotspots(db, { ledger_id: id, group_by: "file", actionable_only: false }).top as Top;
     expect(all.map(entry => entry.file)).toEqual(["src/queues/q.ts", "src/a.ts"]);
+    const today = new Date().toISOString().slice(0, 10);
     expect(all[1]).toEqual({ file: "src/a.ts", bug_count: 4, open: 1, fixed: 0, wont_fix: 0, refuted: 2, duplicates: 1, ledgers: 1,
-      severity: { critical: 1, high: 0, medium: 0, low: 0, informational: 0 } });
+      severity: { critical: 1, high: 0, medium: 0, low: 0, informational: 0 }, filing_days: 1, first_filed: today, last_filed: today });
     expect(all[0]).toMatchObject({ bug_count: 2, open: 1, fixed: 1, severity: { high: 1, low: 1 } });
     expect(hotspots(db, { ledger_id: id, group_by: "file" }).top).toMatchObject([{ file: "src/a.ts", bug_count: 1 }, { file: "src/queues/q.ts", bug_count: 1, fixed: 1 }]);
   });
@@ -123,6 +124,62 @@ describe("hotspots as a heatmap", () => {
     for (const args of [{}, { ledger_id: id, project_key: "shop" }]) expect(() => hotspots(db, { group_by: "file", ...args })).toThrowError(expect.objectContaining({ code: "HOTSPOT_SCOPE_REQUIRED" }));
     expect(() => hotspots(db, { project_key: "shop", group_by: "file", dir: "src" })).toThrowError(expect.objectContaining({ code: "INVALID_PATH" }));
     expect(() => hotspots(db, { project_key: "none", group_by: "file" })).toThrowError(expect.objectContaining({ code: "PROJECT_NOT_FOUND" }));
+  });
+});
+
+describe("hotspots by filing day", () => {
+  // Fixture-only: rewrite filing times in this test's temporary database.
+  const filedOn = (title: string, at: string) => db.prepare("UPDATE bugs SET created_at=? WHERE title=?").run(at, title);
+  const titled = (ledger_id: string, path: string, at: string, changes: Partial<AddBugArgs> = {}) => {
+    const title = `filed ${count++}`;
+    const id = bug(ledger_id, path, { title, ...changes });
+    filedOn(title, at);
+    return id;
+  };
+
+  it("counts one scan's burst as one day and ranks recurring places first", () => {
+    const id = ledger("days"), args = { ledger_id: id, group_by: "file", actionable_only: false };
+    for (let n = 0; n < 4; n++) titled(id, "src/a.ts", `2026-12-02T0${n}:00:00.000Z`);
+    for (const day of ["2026-09-01", "2026-10-15", "2026-12-20"]) titled(id, "src/queues/q.ts", `${day}T12:00:00.000Z`);
+    expect((hotspots(db, args).top as Top)[0]).toMatchObject({ file: "src/a.ts", bug_count: 4, filing_days: 1, first_filed: "2026-12-02", last_filed: "2026-12-02" });
+    expect(hotspots(db, { ...args, rank_by: "filing_days" })).toMatchObject({ rank_by: "filing_days", top: [
+      { file: "src/queues/q.ts", bug_count: 3, filing_days: 3, first_filed: "2026-09-01", last_filed: "2026-12-20" },
+      { file: "src/a.ts", filing_days: 1 },
+    ] });
+  });
+
+  it("keeps refuted and duplicate reports out of filing days even when they are counted", () => {
+    const id = ledger("noise"), args = { ledger_id: id, group_by: "file", actionable_only: false };
+    const first = titled(id, "src/a.ts", "2026-11-01T00:00:00.000Z");
+    titled(id, "src/a.ts", "2026-11-02T00:00:00.000Z", { verdict: "refuted" });
+    const repeat = titled(id, "src/a.ts", "2026-11-03T00:00:00.000Z");
+    editBug(db, { ledger_id: id, bug_id: repeat, actor_id: "a", ...duplicateEditArgs(db, id, repeat, first) });
+    expect((hotspots(db, args).top as Top)[0]).toMatchObject({ bug_count: 3, refuted: 1, duplicates: 1, filing_days: 1, first_filed: "2026-11-01" });
+  });
+
+  it("filters every counter by verdict, echoes the filter and binds it to the cursor", () => {
+    const id = ledger("verdicts"), args = { ledger_id: id, group_by: "file", actionable_only: false };
+    titled(id, "src/a.ts", "2026-11-01T00:00:00.000Z");
+    titled(id, "src/a.ts", "2026-11-02T00:00:00.000Z", { verdict: "partial" });
+    titled(id, "src/a.ts", "2026-11-03T00:00:00.000Z", { verdict: "refuted" });
+    titled(id, "src/queues/q.ts", "2026-11-04T00:00:00.000Z", { verdict: "partial" });
+    const confirmed = hotspots(db, { ...args, verdict: ["confirmed"] });
+    expect(confirmed).toMatchObject({ verdict: ["confirmed"], total_entries: 1, top: [{ file: "src/a.ts", bug_count: 1, refuted: 0, filing_days: 1 }] });
+    expect(hotspots(db, { ...args, verdict: ["partial", "confirmed", "partial"] })).toMatchObject({ verdict: ["confirmed", "partial"], total_entries: 2 });
+    expect(hotspots(db, args)).not.toHaveProperty("verdict");
+    expect(() => hotspots(db, { ...args, verdict: [] })).toThrowError(expect.objectContaining({ code: "INVALID_FILTER" }));
+    expect(() => hotspots(db, { ...args, verdict: ["certain"] })).toThrowError(expect.objectContaining({ code: "INVALID_ENUM" }));
+    const page = hotspots(db, { ...args, verdict: ["confirmed", "partial"], top: 1 });
+    expect(page.next_cursor).toEqual(expect.any(String));
+    expect(() => hotspots(db, { ...args, verdict: ["confirmed"], cursor: page.next_cursor! })).toThrowError(expect.objectContaining({ code: "CURSOR_MISMATCH" }));
+    expect(hotspots(db, { ...args, verdict: ["partial", "confirmed"], cursor: page.next_cursor! }).top).toMatchObject([{ file: "src/queues/q.ts" }]);
+  });
+
+  it("leaves the day unknown for an unreadable filing time instead of failing", () => {
+    const id = ledger("legacy"), args = { ledger_id: id, group_by: "file", actionable_only: false };
+    titled(id, "src/a.ts", "not a time");
+    expect((hotspots(db, args).top as Top)[0]).toMatchObject({ file: "src/a.ts", bug_count: 1, filing_days: 0 });
+    expect((hotspots(db, args).top as Top)[0]).not.toHaveProperty("first_filed");
   });
 });
 

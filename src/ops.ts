@@ -2264,6 +2264,7 @@ interface HotspotArgs {
   rank_by?: string;
   include_additional?: boolean;
   actionable_only?: boolean;
+  verdict?: string[];
   top?: number;
   cursor?: string;
   max_bytes?: number;
@@ -2275,7 +2276,12 @@ interface HotspotEntry {
   open_severity?: HotspotEntry["severity"];
   open_verdicts?: Record<"confirmed" | "partial" | "pending", number>;
   ledgers: Set<string>;
+  // UTC filing days of counted, unrefuted, non-duplicate reports. One scan that
+  // files many reports on one day counts as one day, not as many recurrences.
+  days: Set<string>;
 }
+
+const HOTSPOT_VERDICTS = ["confirmed", "partial", "pending", "refuted"] as const;
 
 export function hotspots(db: Db, args: HotspotArgs) {
   if ((args.ledger_id === undefined) === (args.project_key === undefined)) {
@@ -2298,7 +2304,12 @@ export function hotspots(db: Db, args: HotspotArgs) {
   registerLocationPath(db);
   return readSnapshot(db, () => {
     const groupBy = parseEnum(args.group_by, ["file", "dir"], "group_by");
-    const rankBy = args.rank_by === undefined ? "count" : parseEnum(args.rank_by, ["count", "severity"], "rank_by");
+    const rankBy = args.rank_by === undefined ? "count" : parseEnum(args.rank_by, ["count", "severity", "filing_days"], "rank_by");
+    const verdicts = args.verdict === undefined ? undefined
+      : [...new Set(args.verdict.map(value => parseEnum(value, HOTSPOT_VERDICTS, "verdict")))].sort();
+    if (verdicts !== undefined && verdicts.length === 0) {
+      throw new LedgerError("verdict must name at least one verdict.", { code: "INVALID_FILTER", field: "verdict" });
+    }
     const top = boundedReadLimit(args.top, HOTSPOT_TOP_DEFAULT, "top");
     const actionableOnly = args.actionable_only !== false;
     if (args.depth !== undefined && (groupBy !== "dir" || !Number.isSafeInteger(args.depth) || args.depth < 1)) {
@@ -2316,7 +2327,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
       if (inputDir!.split(sep).includes("..") || !recorded.get(ledger?.id ?? project, `${scopeDir}/`)) scopeDir = physicalDir;
     }
     const scope = createHash("sha256").update(JSON.stringify(["hotspots", ledger?.id, project, scopeDir,
-      args.depth, groupBy, rankBy, actionableOnly, !!args.include_additional])).digest("hex");
+      args.depth, groupBy, rankBy, actionableOnly, !!args.include_additional, verdicts ?? null])).digest("hex");
     const cursor = args.cursor === undefined ? undefined : decodeWorkCursor(args.cursor, "hotspots");
     if (cursor && cursor.scope !== scope) {
       throw new LedgerError("The hotspots cursor does not match these filters or ranking.", {
@@ -2335,7 +2346,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
       let found = entries.get(key);
       if (!found) {
         found = { bug_count: 0, open: 0, fixed: 0, wont_fix: 0, refuted: 0, duplicates: 0,
-          severity: { ...zeroes }, ledgers: new Set() };
+          severity: { ...zeroes }, ledgers: new Set(), days: new Set() };
         if (rankBy === "severity") {
           found.open_severity = { ...zeroes };
           found.open_verdicts = { confirmed: 0, partial: 0, pending: 0 };
@@ -2344,9 +2355,9 @@ export function hotspots(db: Db, args: HotspotArgs) {
       }
       return found;
     };
-    type Row = { seq: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number };
+    type Row = { seq: number; path: string; resolution: string; verdict: string; severity: string; duplicate: number; created_at: unknown };
     const rows = db.prepare(`SELECT l.bug_seq AS seq, ledger_absolute_location(?,l.path) AS path, b.resolution, b.verdict, b.severity,
-        b.duplicate_of_uid IS NOT NULL AS duplicate
+        b.duplicate_of_uid IS NOT NULL AS duplicate, b.created_at
       FROM bug_locations l JOIN bugs b ON b.ledger_id = l.ledger_id AND b.seq = l.bug_seq
       WHERE l.ledger_id = ?${args.include_additional ? "" : " AND l.idx = 0"} ORDER BY l.bug_seq, ${groupBy === "file" ? "l.idx" : "l.path"}`);
     for (const { id, repo_path } of ledgers) {
@@ -2355,11 +2366,17 @@ export function hotspots(db: Db, args: HotspotArgs) {
       const places = new Set<string>();
       const flush = () => {
         if (!current) return;
+        if (verdicts !== undefined && !verdicts.includes(current.verdict)) { places.clear(); return; }
+        // A malformed legacy timestamp leaves the day unknown instead of failing the ranking.
+        const instant = timestampMillis(current.created_at);
+        const day = instant === undefined ? undefined : new Date(instant).toISOString().slice(0, 10);
         for (const place of places) {
           const target = entry(place);
           target.ledgers.add(id);
           const refuted = current.verdict === "refuted", duplicate = current.duplicate === 1, open = current.resolution === "open";
-          if (!actionableOnly || (open && !refuted && !duplicate)) target.bug_count++;
+          const counted = !actionableOnly || (open && !refuted && !duplicate);
+          if (counted) target.bug_count++;
+          if (counted && !refuted && !duplicate && day !== undefined) target.days.add(day);
           // Each report counts once below: false alarms and repeats never inflate real reports.
           if (refuted) target.refuted++;
           else if (duplicate) target.duplicates++;
@@ -2404,6 +2421,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
     const real = (value: HotspotEntry) => actionableOnly ? value.open : value.open + value.fixed + value.wont_fix;
     const ranked = [...entries.entries()].filter(([, value]) => value.bug_count > 0)
       .sort(([, a], [, b]) => {
+        if (rankBy === "filing_days" && b.days.size !== a.days.size) return b.days.size - a.days.size;
         if (a.open_severity && b.open_severity) {
           for (const level of SEVERITIES) {
             const diff = b.open_severity[level] - a.open_severity[level];
@@ -2417,7 +2435,7 @@ export function hotspots(db: Db, args: HotspotArgs) {
     // Keep paths out of the cursor so long names cannot consume the page budget.
     function* summaries() {
       yield ledgers.map(({ id, repo_path }) => [id, repo_path]);
-      for (const [path, { ledgers: sources, ...counts }] of ranked) yield [path, counts, sources.size];
+      for (const [path, { ledgers: sources, days, ...counts }] of ranked) yield [path, counts, sources.size, [...days].sort()];
     }
     const fingerprint = cursor || ranked.length > top || args.max_bytes !== undefined
       ? metadataFingerprint(summaries()).fingerprint : undefined;
@@ -2430,13 +2448,15 @@ export function hotspots(db: Db, args: HotspotArgs) {
     }
     const positions = Array.from({ length: Math.min(top + 1, ranked.length - start) }, (_, i) => start + i);
     const page = positions.slice(0, top).map(i => {
-      const [path, { ledgers: sources, ...counts }] = ranked[i];
-      return { ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size };
+      const [path, { ledgers: sources, days, ...counts }] = ranked[i];
+      const sorted = [...days].sort();
+      return { ...(groupBy === "file" ? { file: label(path) } : { dir: label(path) }), ...counts, ledgers: sources.size,
+        filing_days: sorted.length, ...(sorted.length > 0 && { first_filed: sorted[0], last_filed: sorted[sorted.length - 1] }) };
     });
     return workPage(positions, page, args.max_bytes,
       last => encodeBoundedCursor({ version: 1, scope, after: String(last + 1), fingerprint }, 512),
       (returned, next_cursor) => ({
-        group_by: groupBy, rank_by: rankBy, actionable_only: actionableOnly, ledgers: ledgers.length,
+        group_by: groupBy, rank_by: rankBy, actionable_only: actionableOnly, ...(verdicts !== undefined && { verdict: verdicts }), ledgers: ledgers.length,
         total_entries: ranked.length, returned, next_cursor, top: page.slice(0, returned),
         ...(args.max_bytes !== undefined && { max_bytes: args.max_bytes, budget_scope: "result_data" as const }),
       }));
