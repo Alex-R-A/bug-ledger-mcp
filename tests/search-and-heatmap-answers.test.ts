@@ -94,14 +94,19 @@ describe("the heatmap", () => {
     const totals = new Map<string, Record<string, number> & { severity?: never }>(), severities = new Map<string, Record<string, number>>(), sources = new Map<string, Set<string>>();
     // Filing days come from each report's stored filing time, so a run that crosses midnight UTC still agrees.
     const filedAt = new Map(bugs.map(bug => [knownKey(bug), String((getBug(db, { ledger_id: bug.ledger, bug_id: bug.id }) as { created_at: string }).created_at).slice(0, 10)]));
-    const filed = new Map<string, Set<string>>();
+    const filed = new Map<string, Set<string>>(), fixes = new Map<string, Set<string>>();
+    // Fix references come from each report's stored commit_hash, case-folded.
+    const fixOf = new Map(bugs.map(bug => [knownKey(bug), (getBug(db, { ledger_id: bug.ledger, bug_id: bug.id }) as { commit_hash?: string | null }).commit_hash?.trim().toLowerCase() || undefined]));
     for (const bug of bugs) for (const place of new Set((options.additional ? bug.paths : bug.paths.slice(0, 1)).flatMap(options.places))) {
       const total = totals.get(place) ?? {}; for (const [name, value] of Object.entries(score(bug, options.actionableOnly))) total[name] = (total[name] ?? 0) + value; totals.set(place, total as never); sources.set(place, (sources.get(place) ?? new Set()).add(bug.ledger));
       const severity = severities.get(place) ?? Object.fromEntries(SEVERITIES.map(name => [name, 0])); if (bug.verdict !== "refuted" && !bug.duplicate) severity[bug.severity]++; severities.set(place, severity);
-      if ((!options.actionableOnly || actionable(bug)) && bug.verdict !== "refuted" && !bug.duplicate) filed.set(place, (filed.get(place) ?? new Set()).add(filedAt.get(knownKey(bug))!));
+      if ((!options.actionableOnly || actionable(bug)) && bug.verdict !== "refuted" && !bug.duplicate) {
+        filed.set(place, (filed.get(place) ?? new Set()).add(filedAt.get(knownKey(bug))!));
+        const fix = fixOf.get(knownKey(bug)); if (fix) fixes.set(place, (fixes.get(place) ?? new Set()).add(fix));
+      }
     }
     return new Map([...totals].filter(([, total]) => total.bug_count > 0).map(([place, total]) => [place, { ...total, severity: severities.get(place), ledgers: sources.get(place)!.size,
-      ...(filed.has(place) ? (days => ({ filing_days: days.length, first_filed: days[0], last_filed: days[days.length - 1] }))([...filed.get(place)!].sort()) : { filing_days: 0 }) }]));
+      ...(filed.has(place) ? (days => ({ filing_days: days.length, first_filed: days[0], last_filed: days[days.length - 1] }))([...filed.get(place)!].sort()) : { filing_days: 0 }), distinct_fix_refs: fixes.get(place)?.size ?? 0 }]));
   };
   it("gives the counts worked out by hand for every grouping, scope and depth", () => {
     const shop = known.filter(bug => bug.ledger !== ledgers.three.id), under = (dir: string) => (path: string) => path.startsWith(`${dir}/`);
