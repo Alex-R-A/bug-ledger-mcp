@@ -734,6 +734,60 @@ export function setBugWork(db: Db, args: {
   });
 }
 
+export const ASSIGN_BUGS_MAX = 1000;
+
+/** One advisory assignment or work state for many bugs of one ledger, all or nothing:
+ * a stale revision anywhere refuses the whole batch and names every stale bug. */
+export function assignBugs(db: Db, args: {
+  ledger_id: string;
+  bugs: { bug_id: string; expected_revision: number }[];
+  actor_id: string;
+  assigned_to?: string | null;
+  work_state?: string | null;
+}) {
+  requireWorkActor(args.actor_id);
+  if (!Array.isArray(args.bugs) || args.bugs.length < 1 || args.bugs.length > ASSIGN_BUGS_MAX) {
+    throw new LedgerError(`bugs must list between 1 and ${ASSIGN_BUGS_MAX} bugs.`, { code: "INVALID_BATCH", field: "bugs" });
+  }
+  if (args.assigned_to === undefined && args.work_state === undefined) {
+    throw new LedgerError("Provide assigned_to, work_state or both.", { code: "EMPTY_CHANGE_SET" });
+  }
+  return db.transaction(() => {
+    getLedger(db, args.ledger_id);
+    const seen = new Set<number>();
+    const entries = args.bugs.map(entry => {
+      const seq = resolveBugSeq(db, args.ledger_id, entry.bug_id);
+      if (seen.has(seq)) {
+        throw new LedgerError("A bug is listed twice in bugs.", { code: "DUPLICATE_BUG_IN_BATCH", field: "bugs",
+          extra: { bug_id: publicBugId(db, args.ledger_id, seq) } });
+      }
+      seen.add(seq);
+      return { seq, expected: entry.expected_revision };
+    });
+    const stale = entries.flatMap(({ seq, expected }) => {
+      try { requireBugRevision(db, args.ledger_id, seq, expected, "bugs"); return []; }
+      catch (error) {
+        if (!(error instanceof LedgerError) || error.code !== "REVISION_CONFLICT") throw error;
+        return [{ bug_id: publicBugId(db, args.ledger_id, seq), expected_revision: expected,
+          current_revision: (error.extra as { current_revision: number }).current_revision }];
+      }
+    });
+    if (stale.length > 0) {
+      throw new LedgerError(`${stale.length} of ${entries.length} bugs changed since they were read, so nothing was assigned. Read them again and decide before retrying.`, {
+        code: "REVISION_CONFLICT", field: "bugs", retry: "after_refresh", extra: { stale_bugs: stale, suggested_tools: ["get_compact_bugs"] },
+      });
+    }
+    const bugs = entries.map(({ seq, expected }) => {
+      const bug_id = publicBugId(db, args.ledger_id, seq);
+      const { changed } = setBugWorkFields(db, { ledger_id: args.ledger_id, bug_id, actor_id: args.actor_id,
+        ...(args.assigned_to === undefined ? {} : { assigned_to: args.assigned_to }),
+        ...(args.work_state === undefined ? {} : { work_state: args.work_state }) });
+      return { bug_id, revision: changed.length > 0 ? incrementBugRevision(db, args.ledger_id, seq) : expected, changed };
+    });
+    return { changed_count: bugs.filter(bug => bug.changed.length > 0).length, bugs };
+  }).immediate();
+}
+
 export function appendNoteIntent(db: Db, args: {
   ledger_id: string;
   request_id?: string;

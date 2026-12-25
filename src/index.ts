@@ -15,7 +15,7 @@ import {
 } from "./ops.js";
 import {
   appendNoteIntent, closeLedgerIntent, correctBug, createLedgerIntent, getBugs,
-  markDuplicate, reopenBug, reopenLedgerIntent, reportBug, resolveBug, setBugWork, verifyBug,
+  assignBugs, markDuplicate, reopenBug, reopenLedgerIntent, reportBug, resolveBug, setBugWork, verifyBug,
 } from "./workflow.js";
 import {
   CATEGORIES, CONFIDENCES, LedgerError, MAX_FIELD_CHARS, MAX_JSON_DEPTH, MAX_NORMALIZED_LOOKUP_CHARS, RESOLUTIONS, SEVERITIES, VERDICTS, assertWellFormedText, newLedgerId, normalizeEnum, sqliteLockKind, stringifyJsonValue,
@@ -2028,6 +2028,18 @@ server.registerTool("read_attachment", {
   }),
   annotations: { readOnlyHint: true, openWorldHint: false },
 }, (args) => run(() => readAttachment(db, args)));
+
+server.registerTool("assign_bugs", {
+  description: "Give many bugs of one ledger the same advisory assignee, work state or both, in one call. Pass each bug with the revision you read. All or nothing: if any bug changed since it was read, nothing is assigned and the error lists every stale bug with its current revision; an unknown or repeated bug also refuses the batch. The answer gives each bug's new revision. assigned_to and work_state are free text. Assignment is only a label: any agent can still work on or close the bug. Omitted fields stay unchanged; null clears a field. For one bug, or to set blocking_reason, use set_bug_work.",
+  inputSchema: z.strictObject({
+    ledger_id: nonBlank, actor_id: actor,
+    bugs: z.array(z.strictObject({ bug_id: bugId, expected_revision: expectedRevision })).min(1).max(1000),
+    assigned_to: nullableNonBlank.optional(), work_state: nullableNonBlank.optional(),
+  }),
+  outputSchema: z.strictObject({ changed_count: z.number().int().min(0),
+    bugs: z.array(z.strictObject({ bug_id: z.string(), revision: z.number().int().min(1), changed: z.array(z.string()) })) }),
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+}, (args) => run(() => assignBugs(db, args)));
 
 server.registerTool("set_bug_work", {
   description: "Record advisory bug assignment, work state or blocking reason independently of verdict/resolution. Omitted fields stay unchanged; null clears a field. Requires at least one work field and the current bug revision.",
