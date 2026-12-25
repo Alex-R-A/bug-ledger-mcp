@@ -1005,15 +1005,26 @@ async function maintenance(action, args, all, registered, shared) {
   const original = statSync(shared.database, { bigint: true });
   const { file, schema } = await verifyLedger(shared.database, true);
   await probeRelease(registered, target, info, schema, file);
+  // An open client saves its own settings at any time, also while the backup and
+  // probe ran. Work from the settings as they are now, and refuse only if a
+  // Ledger registration is no longer the one that was checked.
+  const latest = await inventory();
+  for (const [index, item] of all.entries()) {
+    const now = latest[index];
+    if (now.saved.path !== item.saved.path || !isDeepStrictEqual([now.entry, now.disabled], [item.entry, item.disabled])) {
+      stop(item.harness + ": Ledger registration changed during verification. No clients changed.");
+    }
+  }
+  const switching = latest.filter(item => own(item, "entry"));
   // The original file can still exist after a client's database symlink moves.
-  for (const item of registered) {
-    if (savedPaths(item, all, action).database !== shared.database) {
+  for (const item of switching) {
+    if (savedPaths(item, latest, action).database !== shared.database) {
       stop(item.harness + ": registered database path changed during verification. No clients changed.");
     }
   }
   const current = statSync(shared.database, { bigint: true });
   if (current.dev !== original.dev || current.ino !== original.ino) stop("Database replaced during upgrade. No clients changed.");
-  const changed = updateClients(all, registered, target);
+  const changed = updateClients(latest, switching, target);
   const release = info.commit === "unknown" ? JSON.stringify(target) + " (commit unknown)" : info.commit;
   console.log("Updated " + changed + (changed === 1 ? " client" : " clients") + " to " + release + "." + restart);
   if (previous?.info) console.log("To switch back, run rollback --server " + shellQuote(shared.server));

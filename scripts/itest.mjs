@@ -148,7 +148,7 @@ try {
     "how_to_use_this_mcp", "server_info", "create_ledger", "find_ledgers", "ledger_summary",
     "close_ledger", "reopen_ledger", "report_bug", "append_bug_locations", "list_bugs", "get_bugs", "read_bug_field", "read_bug_fields", "list_bug_notes", "read_bug_note", "get_bugs_across_ledgers", "get_compact_bugs", "verify_bug",
     "mark_duplicate", "resolve_bug", "reopen_bug", "correct_bug", "append_bug_note", "hotspots",
-    "find_overlapping_bugs", "find_similar_titles", "add_files", "assign_files", "mark_files_done", "reset_files",
+    "find_overlapping_bugs", "find_similar_titles", "add_files", "assign_files", "assign_bugs", "mark_files_done", "reset_files",
     "list_files", "create_list", "add_list_item", "move_list_item", "remove_list_item", "remove_list",
     "mark_list_items_done", "reopen_list_items", "list_items", "project_summary", "remaining_work",
     "create_project", "find_projects", "get_project", "update_project", "append_project_note", "list_project_notes",
