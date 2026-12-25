@@ -378,6 +378,25 @@ function requireFeedback(db: Db, feedbackId: string, full = false): Row {
   if (!row) fail("MCP feedback not found.", "FEEDBACK_NOT_FOUND", "feedback_id");
   return row;
 }
+// Reads accept a unique prefix of an id from its start, at least through the first
+// block (F- and 8 hex digits), because agents quote ids that way. Writes keep the full id.
+const FEEDBACK_ID_PREFIX = /^F-[0-9a-f]{8}[0-9a-f-]*$/;
+function resolveFeedbackIdForRead(db: Db, feedbackId: string): string {
+  if (db.prepare("SELECT 1 FROM mcp_feedback WHERE id=?").get(feedbackId)) return feedbackId;
+  // Ids are "F-" and a lowercase UUID; accept the hex part in either case.
+  const prefix = /^f-/i.test(feedbackId) ? `F-${feedbackId.slice(2).toLowerCase()}` : feedbackId;
+  if (FEEDBACK_ID_PREFIX.test(prefix)) {
+    const matches = (db.prepare("SELECT id FROM mcp_feedback WHERE substr(id,1,?)=? ORDER BY id LIMIT 11")
+      .all(prefix.length, prefix) as Row[]).map(row => String(row.id));
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      fail("Several feedback tickets start with this text; pass one complete feedback_id.", "FEEDBACK_ID_AMBIGUOUS", "feedback_id",
+        { matching_feedback_ids: matches.slice(0, 10), more_matches: matches.length > 10 });
+    }
+  }
+  fail("No feedback ticket has this id or starts with it. Pass the complete feedback_id from list_mcp_feedback, or its first block, such as F-7a3c53e6.",
+    "FEEDBACK_NOT_FOUND", "feedback_id");
+}
 function historyEvent(row: Row): McpFeedbackHistoryEvent {
   return stored(row, () => {
     const at = text(row.at, "history.at", 29);
@@ -415,7 +434,8 @@ export function getMcpFeedback(db: Db, args: GetMcpFeedbackArgs): McpFeedbackDet
   const input = object(args, "feedback", ["feedback_id", "history_limit", "history_cursor", "before_note_id", "expected_note_count"]);
   const before = input.before_note_id === undefined ? undefined : text(input.before_note_id, "before_note_id");
   const expected = input.expected_note_count === undefined ? undefined : integer(input.expected_note_count, "expected_note_count", 0);
-  const feedbackId = text(input.feedback_id, "feedback_id"), limit = integer(input.history_limit === undefined ? 20 : input.history_limit, "history_limit", 1, 100);
+  const feedbackId = resolveFeedbackIdForRead(db, text(input.feedback_id, "feedback_id"));
+  const limit = integer(input.history_limit === undefined ? 20 : input.history_limit, "history_limit", 1, 100);
   const scope = writeRequestFingerprint({ tool: "get_mcp_feedback_history", feedback_id: feedbackId });
   const continuation = readCursor(input.history_cursor, scope, "history_cursor");
   return db.transaction(() => {

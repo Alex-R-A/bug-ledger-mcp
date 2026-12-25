@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDb, SCHEMA_VERSION, type Db } from "../src/db.js";
-import { getMcpFeedback, listMcpFeedback, MCP_FEEDBACK_MAX_BYTES, reportMcpFeedback, triageMcpFeedback,
+import { appendMcpFeedbackNote, getMcpFeedback, listMcpFeedback, MCP_FEEDBACK_MAX_BYTES, reportMcpFeedback, triageMcpFeedback,
   type FeedbackServerContext, type McpFeedbackStatus, type ReportMcpFeedbackArgs } from "../src/product-feedback.js";
 
 let directory: string, database: string, db: Db;
@@ -355,6 +355,39 @@ describe("manual triage and retained history", () => {
     const saved = report(); triage(saved.feedback_id, "accepted", 1); triage(saved.feedback_id, "deferred", 2);
     db.prepare("DELETE FROM mcp_feedback_history WHERE revision_after=2").run();
     expect(() => getMcpFeedback(db, { feedback_id: saved.feedback_id })).toThrowError(expect.objectContaining({ code: "INVALID_STORED_DATA", field: "history.revision_after" }));
+  });
+
+  it("reads a ticket by a unique start of its id, at least the first block, and never writes by one", () => {
+    const saved = report();
+    const block = saved.feedback_id.slice(0, 10);   // "F-" and 8 hex digits
+    const read = getMcpFeedback(db, { feedback_id: block });
+    expect(read.feedback_id).toBe(saved.feedback_id);
+    expect(getMcpFeedback(db, { feedback_id: block.toUpperCase() }).feedback_id).toBe(saved.feedback_id);
+    expect(getMcpFeedback(db, { feedback_id: `f-${block.slice(2)}` }).feedback_id).toBe(saved.feedback_id);
+    expect(getMcpFeedback(db, { feedback_id: saved.feedback_id.slice(0, 20) }).feedback_id).toBe(saved.feedback_id);
+    // Shorter than the first block, or not from the start: not accepted, even when unique.
+    for (const partial of [saved.feedback_id.slice(0, 9), saved.feedback_id.slice(2, 14)]) {
+      expect(() => getMcpFeedback(db, { feedback_id: partial })).toThrowError(expect.objectContaining({ code: "FEEDBACK_NOT_FOUND" }));
+    }
+    // Writes still need the complete id.
+    expect(() => triage(block, "accepted", 1)).toThrowError(expect.objectContaining({ code: "FEEDBACK_NOT_FOUND" }));
+    expect(() => appendMcpFeedbackNote(db, { feedback_id: block, actor_id: "a", model: "m", text: "t", request_id: "r-prefix" }))
+      .toThrowError(expect.objectContaining({ code: "FEEDBACK_NOT_FOUND" }));
+    // A history cursor taken with the short form continues with it.
+    triage(saved.feedback_id, "accepted", 1); triage(saved.feedback_id, "resolved", 2);
+    const first = getMcpFeedback(db, { feedback_id: block, history_limit: 1 });
+    expect(getMcpFeedback(db, { feedback_id: block, history_limit: 1, history_cursor: first.history.next_cursor! }).history.events
+      .map(row => row.revision_after)).toEqual([3]);
+  });
+
+  it("lists the matches and opens none when a start of an id fits several tickets", () => {
+    const one = report({ request_id: "prefix-one" }), two = report({ request_id: "prefix-two" });
+    db.prepare("UPDATE mcp_feedback SET id=? WHERE id=?").run("F-aaaaaaaa-1111-4111-8111-111111111111", one.feedback_id);
+    db.prepare("UPDATE mcp_feedback SET id=? WHERE id=?").run("F-aaaaaaaa-2222-4222-8222-222222222222", two.feedback_id);
+    expect(() => getMcpFeedback(db, { feedback_id: "F-aaaaaaaa" })).toThrowError(expect.objectContaining({
+      code: "FEEDBACK_ID_AMBIGUOUS",
+      extra: expect.objectContaining({ matching_feedback_ids: ["F-aaaaaaaa-1111-4111-8111-111111111111", "F-aaaaaaaa-2222-4222-8222-222222222222"] }) }));
+    expect(getMcpFeedback(db, { feedback_id: "F-aaaaaaaa-2" }).feedback_id).toBe("F-aaaaaaaa-2222-4222-8222-222222222222");
   });
 
   it("rejects unknown feedback, unsafe revisions and unbounded or blank triage reasons", () => {
