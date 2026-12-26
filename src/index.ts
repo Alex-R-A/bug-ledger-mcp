@@ -934,7 +934,7 @@ const reportInput = z.strictObject({
   severity,
   confidence,
   categories: z.array(category).min(1).describe("Controlled defect classifications from the advertised enum. Use tags for free-form topics."),
-  tags: z.array(tag).optional().describe("Separate searchable labels, for example [\"pipeline\",\"api\"]. Normalization deduplicates spelling variants."),
+  tags: z.array(tag).optional().describe("Separate searchable labels, for example [\"pipeline\",\"api\"]. Normalization lowercases and turns spaces and dashes into underscores. For the language a bug is about, add one tag per language, named by its full common name: javascript, typescript, python, csharp, cpp, go; not js, ts, py, jsx, tsx, or combined tags such as js_ts. Check tag_cloud for an existing spelling before adding a new one."),
   false_positive_risk: nonBlank.optional(),
   possible_duplicate_note: nonBlank.optional(),
   actor_id: actor,
@@ -1299,7 +1299,7 @@ const correctionChanges = z.strictObject({
   duplicate_of: qualifiedBugInput.nullable().optional().describe("Qualified duplicate target, including another ledger; null clears duplicate status. Setting a target requires top-level expected_target_revision."),
   title: nonBlank.optional(),
   evidence: nonBlank.optional().describe("Replace existing evidence text. Use append_bug_note to add observations without overwriting it."),
-  tags: z.array(tag).optional().describe("Replace the normalized bug-tag set; [] clears all bug tags."),
+  tags: z.array(tag).optional().describe("Replace the normalized bug-tag set; [] clears all bug tags. For the language a bug is about, add one tag per language, named by its full common name: javascript, typescript, python, csharp, cpp, go; not js, ts, py, jsx, tsx, or combined tags such as js_ts. Check tag_cloud for an existing spelling before adding a new one."),
   false_positive_risk: nullableNonBlank.optional(),
   possible_duplicate_note: nullableNonBlank.optional(),
 }).refine(
