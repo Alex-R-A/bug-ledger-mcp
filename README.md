@@ -4,7 +4,7 @@
 the fix tomorrow.** Bug Ledger keeps the report, source lines, review and
 fix commit together, even after the chat ends.
 
-[Install](#install) | [Try a two-agent audit](#start-with-a-two-agent-audit) | [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups) | [npm package](https://www.npmjs.com/package/bug-ledger-mcp)
+[Install](#install) | [Try a two-agent audit](#start-with-a-two-agent-audit) | [Updates and backups](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#updates-and-backups) | [Release notes](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Release%20Notes.md) | [npm package](https://www.npmjs.com/package/bug-ledger-mcp)
 
 Claude Code, Codex, Antigravity, OpenCode and other local MCP
 clients share one SQLite database under the same operating-system account
