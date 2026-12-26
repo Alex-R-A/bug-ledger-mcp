@@ -1,6 +1,6 @@
 # Release Notes
 
-## Next release
+## 0.7.1
 
 - The package no longer bundles its dependencies. npm installs the MCP SDK,
   better-sqlite3, jsonc-parser and zod at install time, pinned to the exact
