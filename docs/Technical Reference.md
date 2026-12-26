@@ -1441,8 +1441,8 @@ client stops the server, the [write-ahead log](https://www.sqlite.org/wal.html)
 can contain committed work missing from the main file. The command includes
 those writes and checks schema, integrity, foreign keys and ledger count.
 Verified backups are kept under `~/.ledger/backups/`. Each backup is a full
-copy of the database, so after every new backup is verified, Ledger keeps the
-two newest backup folders it made (`ledger-<milliseconds>-<random>` with a
+copy of the database, so after every new backup is verified, Ledger keeps only
+the newest backup folder it made (`ledger-<milliseconds>-<random>` with a
 finished `ledger.db`) and removes older ones. It never removes anything when the
 new backup fails verification, and it never touches other files or folders
 there, such as a copy you saved yourself; keep a copy you want to last under its

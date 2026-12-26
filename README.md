@@ -104,7 +104,7 @@ from the same installation with the same profile settings to share that file.
 Restart the client and ask the agent to call `server_info`. Compare its
 database path and commit with `doctor`. If you expected existing work and
 the path or ledger count looks wrong, stop before filing anything.
-`bug-ledger-mcp backup` saves a verified copy of the registered database and keeps the two newest such copies.
+`bug-ledger-mcp backup` saves a verified copy of the registered database and keeps only the newest such copy.
 
 The [technical reference](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md)
 covers source builds, [file uploads](https://github.com/Alex-R-A/bug-ledger-mcp/blob/main/docs/Technical%20Reference.md#upload-evidence-from-a-file)

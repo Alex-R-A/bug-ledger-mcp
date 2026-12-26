@@ -464,14 +464,13 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     expect(ok(run(["backup"]))).toContain("Verified Ledger backup");
   });
 
-  it("keeps the two newest verified backups and never touches other files in the backup folder", () => {
+  it("keeps only the newest verified backup and never touches other files in the backup folder", () => {
     ok(run(["setup", "claude"]));
     const base = join(home, ".ledger/backups");
     const made = () => readdirSync(base).filter(name => /^ledger-\d{13}-[A-Za-z0-9]{6}$/.test(name)).sort();
     ok(run(["backup"]));
-    ok(run(["backup"]));
-    expect(made()).toHaveLength(2);
-    const [oldest, second] = made();
+    expect(made()).toHaveLength(1);
+    const [oldest] = made();
     // Things this command did not make, or did not finish, stay whatever their age.
     mkdirSync(join(base, "manual-before-upgrade"));
     writeFileSync(join(base, "manual-before-upgrade/ledger.db"), "kept by a person");
@@ -481,14 +480,13 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
     const third = ok(run(["backup"]));
     expect(third).toContain("Verified Ledger backup");
     const after = made();
-    expect(after).toHaveLength(3);   // two finished plus the unfinished one
+    expect(after).toHaveLength(2);   // the new one plus the unfinished one
     expect(after).not.toContain(oldest);
-    expect(after).toContain(second);
     expect(existsSync(join(base, "manual-before-upgrade/ledger.db"))).toBe(true);
     expect(existsSync(join(base, "copy.db"))).toBe(true);
     expect(existsSync(join(base, "ledger-1000000000000-unfini/ledger.partial"))).toBe(true);
     const finished = after.filter(name => existsSync(join(base, name, "ledger.db")));
-    expect(finished).toHaveLength(2);
+    expect(finished).toHaveLength(1);
   });
 
   it("shows both paths and avoids suggesting rollback to an incomplete release", () => {
@@ -933,7 +931,7 @@ LEDGER_REQUIRE_EXISTING_DB = "1"
       const backup = run(["backup"]);
       const path = ok(backup).trim().split("Verified Ledger backup: ")[1];
       expect(backup.stderr).toContain(`Backed up ${defaultDatabase()} (schema 20, 0 ledgers)`);
-      expect(backup.stderr).toContain(`Snapshot size is ${statSync(path).size} bytes. Kept the 2 newest verified backups.`);
+      expect(backup.stderr).toContain(`Snapshot size is ${statSync(path).size} bytes. Kept only the newest verified backup.`);
       expect(backup.stdout.trim()).toBe("Verified Ledger backup: " + path);
       const copy = new Database(path, { fileMustExist: true, readonly: true });
       try { expect(copy.prepare("SELECT id FROM example").pluck().get()).toBe(7); }

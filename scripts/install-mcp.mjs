@@ -773,7 +773,7 @@ async function verifyLedger(database, backup, deep = false, checkLegacy) {
     }
     const removed = pruneBackups(base, dir);
     console.error(`Backed up ${database} (schema ${schema}, ${count} ${count === 1 ? "ledger" : "ledgers"}).${size} ` +
-      `Kept the ${KEPT_BACKUPS} newest verified backups` + (removed ? `; removed ${removed} older.` : "."));
+      "Kept only the newest verified backup" + (removed ? `; removed ${removed} older.` : "."));
     console.log("Verified Ledger backup: " + verified);
     return { file: verified, schema, ledgers: count };
   } finally {
@@ -782,12 +782,13 @@ async function verifyLedger(database, backup, deep = false, checkLegacy) {
 }
 
 // Each full backup is the size of the database (about 2 GB on 2026-12-24), so
-// keeping every one filled the disk. The owner chose to keep the two newest.
+// keeping every one filled the disk. The owner chose to keep the two newest,
+// and on 2026-12-25 only the newest: "All I want is a very good latest backup."
 // Only folders this command made (ledger-<milliseconds>-<random>) that hold a
 // finished ledger.db are counted or removed; anything else in the folder, such
 // as a copy a person put there, is never touched. Runs only after the new
 // backup is verified and synced, and a failed removal never fails the backup.
-const KEPT_BACKUPS = 2;
+const KEPT_BACKUPS = 1;
 function pruneBackups(base, newest) {
   let removed = 0;
   try {
