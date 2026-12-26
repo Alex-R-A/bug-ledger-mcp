@@ -36,7 +36,7 @@ inspect its tool inputs and call `how_to_use_this_mcp` with `section:"index"`.
 ## Command guide
 
 Run these commands in a terminal. Use the [tool index](#tool-index) for
-actions inside a connected app. The table describes the 0.6.0 CLI.
+actions inside a connected app. The table describes the 0.7.0 CLI.
 
 | Goal | Command or instructions | What to check |
 | --- | --- | --- |
